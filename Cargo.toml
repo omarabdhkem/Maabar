@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/maabar-core", "crates/maabar-cli", "crates/maabar-tests"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.90"
+
+[workspace.dependencies]
+# The engine. Pinned by commit, never by branch: the block entry convention and
+# the cross-function call path are both moving, and every number in this
+# repository was measured at the commit named here.
+translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "b150ae1bd498872addfcf23082e54d020714deaa" }
+thiserror = "2"
