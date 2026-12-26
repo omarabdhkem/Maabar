@@ -1,0 +1,11 @@
+[package]
+name = "maabar-tests"
+description = "Milestone 1 tests: the translated path and the refused path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+maabar-core = { path = "../maabar-core" }
+translation-core.workspace = true
