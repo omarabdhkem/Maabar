@@ -32,7 +32,10 @@ fn guest(name: &str) -> Vec<u8> {
     let root = repository_root();
     let path = root.join("guest/bin").join(format!("{name}.elf"));
     BUILD.call_once(|| {
-        let status = Command::new(root.join("scripts/build-guest.sh"))
+        // Through `sh`, not by executing the file: a clone may not carry the
+        // executable bit, and the build must not depend on it.
+        let status = Command::new("sh")
+            .arg(root.join("scripts/build-guest.sh"))
             .current_dir(&root)
             .status()
             .expect(
