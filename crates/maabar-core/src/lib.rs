@@ -1,0 +1,28 @@
+//! The guest side of the Barzek seam.
+//!
+//! Maabar owns everything that is a machine rather than a translator: the guest
+//! ELF loader and address space, the execution loop, the guest state handed to
+//! and taken back from the engine at every boundary, the refusal report, and,
+//! later, syscalls, the device and file model and threading.
+//!
+//! Barzek owns decode, lowering, the code cache, executable memory, the
+//! interpreter fallback and the refusal vocabulary. Nothing here decodes an
+//! instruction: the engine is asked what a body means, and this crate decides
+//! which bodies make up a unit, where they live, and what to do when the engine
+//! refuses one.
+
+pub mod elf;
+pub mod entry;
+pub mod error;
+pub mod exec;
+pub mod report;
+pub mod space;
+pub mod state;
+
+pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol};
+pub use entry::{call_translated, Fault, NativeRun};
+pub use error::MaabarError;
+pub use exec::{run_image, run_image_with_budget, Backend, Run};
+pub use report::Refusal;
+pub use space::{AddressSpace, STACK_SIZE};
+pub use state::GuestState;
