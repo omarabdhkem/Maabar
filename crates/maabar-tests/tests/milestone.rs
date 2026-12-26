@@ -1,0 +1,125 @@
+//! Milestone 1: the seam between the emulator and the engine, both halves.
+//!
+//! Half one: a freestanding AArch64 ELF whose entry calls a second function,
+//! loaded by this emulator's own loader, translated by the engine, with the
+//! guest X0 compared against the same computation on the host.
+//!
+//! Half two: a function the engine refuses is caught, reported with its symbol,
+//! its offending word and its offset, handed to the interpreter backend, and
+//! still returns the correct value.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Once;
+
+use maabar_core::{run_image, Backend, Fault, Image};
+
+static BUILD: Once = Once::new();
+
+/// What the guest computes, computed on the host: 1 + 2 + ... + 10.
+fn host_sum(limit: u64) -> u64 {
+    (1..=limit).sum()
+}
+
+fn repository_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repository root")
+}
+
+fn guest(name: &str) -> Vec<u8> {
+    let root = repository_root();
+    let path = root.join("guest/bin").join(format!("{name}.elf"));
+    BUILD.call_once(|| {
+        let status = Command::new(root.join("scripts/build-guest.sh"))
+            .current_dir(&root)
+            .status()
+            .expect(
+                "run scripts/build-guest.sh (needs rustc with the aarch64-unknown-none target)",
+            );
+        assert!(status.success(), "guest fixture build failed");
+    });
+    std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+#[test]
+fn loader_reads_the_freestanding_image() {
+    let image = Image::parse(&guest("sum_bl")).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    let names: Vec<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
+    assert_eq!(names, ["_start", "accumulate"]);
+    assert_eq!(image.entry, image.symbol_address("_start").expect("_start"));
+    assert_eq!(bodies[0].bytes.len(), 28, "_start is seven instructions");
+    assert_eq!(bodies[1].bytes.len(), 20, "accumulate is five instructions");
+}
+
+#[test]
+fn translated_path_matches_the_host() {
+    let image = Image::parse(&guest("sum_bl")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.backend, Backend::Translator, "the bl fixture must lower");
+    assert_eq!(run.fault, Fault::None, "the block must return, not fault");
+    assert!(run.block_bytes > 0);
+    assert!(run.refusal.is_none());
+    assert_eq!(run.x0, host_sum(10));
+    assert_eq!(run.x0, 55);
+}
+
+#[test]
+fn the_two_engine_paths_agree_on_the_same_unit() {
+    use translation_core::{
+        InterpreterBackend, MAX_EXECUTION_STEPS, TranslationUnit, TranslatorBackend, UnitBody,
+    };
+
+    let image = Image::parse(&guest("sum_bl")).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    let unit_bodies: Vec<UnitBody<'_>> = bodies
+        .iter()
+        .map(|body| UnitBody {
+            address: body.address,
+            code: body.bytes.as_slice(),
+        })
+        .collect();
+    let unit = TranslationUnit::new(&unit_bodies, image.entry);
+
+    let translated = TranslatorBackend::new()
+        .translate_unit(&unit)
+        .expect("translator");
+    assert!(translated.code().is_some());
+
+    let interpreted = InterpreterBackend::new()
+        .translate_unit(&unit)
+        .expect("interpreter");
+    let plan = interpreted.execution_plan().expect("plan").clone();
+
+    let mut space = maabar_core::AddressSpace::from_image(&image).expect("space");
+    let state = plan
+        .execute_with_state([0; 6], space.memory_mut(), MAX_EXECUTION_STEPS)
+        .expect("interpreted run");
+    assert_eq!(state.result, host_sum(10));
+}
+
+#[test]
+fn refused_function_is_named_and_interpreted() {
+    let image = Image::parse(&guest("sum_blr")).expect("parse");
+    let callee = image.symbol_address("accumulate").expect("accumulate");
+    // X2 carries the resolved address of `accumulate`, as a loader would give it.
+    let run = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect("run");
+
+    assert_eq!(run.backend, Backend::Interpreter, "blr must be refused");
+    let refusal = run.refusal.expect("a refusal to report");
+    assert_eq!(refusal.symbol, "_start");
+    assert_eq!(refusal.word, 0xd63f_0040, "the word is `blr x2`");
+    assert_eq!(refusal.offset, 16, "the fifth instruction of _start");
+    assert_eq!(refusal.guest_address(), image.entry + 16);
+    assert!(!refusal.is_ambiguous());
+
+    assert_eq!(run.x0, host_sum(10), "the interpreter still returns the value");
+}
+
+#[test]
+fn a_file_that_is_not_an_image_is_refused() {
+    let error = Image::parse(b"not an elf at all").expect_err("must not parse");
+    assert!(matches!(error, maabar_core::ElfError::Truncated { .. }));
+}
