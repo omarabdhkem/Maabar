@@ -1,0 +1,11 @@
+[package]
+name = "maabar-core"
+description = "The guest side of the Barzek seam: ELF loader, address space, execution loop, guest state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+translation-core.workspace = true
+thiserror.workspace = true
