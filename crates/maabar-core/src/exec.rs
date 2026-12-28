@@ -1,40 +1,80 @@
 //! The execution loop.
 //!
-//! One run is: take the image's function bodies, hand them to the engine as one
-//! translation unit entered at the requested symbol, translate the unit, and
-//! call it. When the engine refuses a word or a register, the emulator names the
-//! symbol and the offset, then asks the interpreter backend for the same unit
-//! and runs that instead. Both paths are compared on the guest `X0` they leave.
+//! One run is: hand the image's function bodies to the engine as a code map,
+//! let the engine's runtime enter the unit at the requested symbol, and read
+//! back what the chain left. The runtime translates a call target when it first
+//! executes and caches it, so a body the chain never reaches is never translated
+//! and a body the engine refuses costs only the call that reaches it.
 //!
-//! A translated block that faults leaves a fault code and no address, so a guest
+//! A block that leaves early leaves a fault code and no address, so a guest
 //! fault is located by running the same unit again through the interpreter on a
-//! fresh address space and taking the address from its error. The emulator
-//! reports a located fault with its address and a fault it could not reproduce
-//! without one; it never guesses.
+//! fresh address space, and an exception instruction is located by matching its
+//! encoding against the emulator's own bodies. The emulator reports what it
+//! located and says so plainly when it could not locate it; it never guesses.
 
 use std::fmt;
 use std::sync::Arc;
 
 use translation_core::arm64::ExceptionKind;
 use translation_core::{
-    ExecutableCode, InterpreterBackend, ReferenceInterpreter, TranslationError, TranslationUnit,
-    TranslatorBackend, UnitBody, MAX_EXECUTION_STEPS,
+    CodeMap, GuestContext, InterpreterBackend, ReferenceInterpreter, TranslationError,
+    TranslationRuntime, TranslationUnit, UnitBody, MAX_EXECUTION_STEPS,
 };
 
 use crate::elf::{FunctionBody, Image};
-use crate::entry::{call_translated, Fault};
 use crate::error::MaabarError;
 use crate::report::{Exception, Refusal};
 use crate::space::AddressSpace;
 use crate::state::GuestState;
 
-/// Which engine backend produced the result.
+/// Fault code the engine stores for `SVC #imm`.
+///
+/// The engine names these constants internally and exports only the memory and
+/// step-budget ones, so the emulator mirrors the numbers here. The tests
+/// `an_exit_status_comes_from_a_supervisor_call`, `a_breakpoint_is_reported`
+/// and `a_halt_is_reported` measure them against a running block, which is what
+/// keeps the mirror honest.
+pub const EXCEPTION_FAULT: u64 = 4;
+/// See [`EXCEPTION_FAULT`]: the code for `BRK #imm`.
+pub const BREAKPOINT_FAULT: u64 = 5;
+/// See [`EXCEPTION_FAULT`]: the code for `HLT #imm`.
+pub const HALT_FAULT: u64 = 6;
+
+/// How a run left the translated code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    /// The translator lowered the unit to x86_64 and the emulator called it.
-    Translator,
-    /// The engine's bounded reference interpreter executed the unit.
-    Interpreter,
+pub enum Fault {
+    /// The chain ran to its end.
+    None,
+    /// A guest memory access or branch target was outside the address space.
+    GuestFault,
+    /// The chain exhausted the step budget.
+    StepBudget,
+    /// The guest executed `SVC #imm` and the engine surfaced it.
+    SupervisorCall,
+    /// The guest executed `BRK #imm`.
+    Breakpoint,
+    /// The guest executed `HLT #imm`.
+    Halt,
+    /// A call target could not be translated: the engine refused it, or the
+    /// address is outside every region the map holds.
+    CallTarget,
+    /// The engine stored a fault code this emulator does not know.
+    Unknown(u64),
+}
+
+impl Fault {
+    fn from_code(code: u64) -> Self {
+        match code {
+            0 => Self::None,
+            translation_core::GUEST_MEMORY_FAULT => Self::GuestFault,
+            translation_core::STEP_BUDGET_FAULT => Self::StepBudget,
+            translation_core::CALL_TARGET_FAULT => Self::CallTarget,
+            EXCEPTION_FAULT => Self::SupervisorCall,
+            BREAKPOINT_FAULT => Self::Breakpoint,
+            HALT_FAULT => Self::Halt,
+            other => Self::Unknown(other),
+        }
+    }
 }
 
 /// A guest memory fault the emulator could put an address on.
@@ -63,37 +103,23 @@ pub struct Run {
     pub entry: String,
     /// Guest address of that symbol.
     pub entry_address: u64,
-    /// Bodies that made up the unit, by symbol.
+    /// Bodies the code map carried, by symbol.
     pub bodies: Vec<String>,
-    /// Which backend ran it.
-    pub backend: Backend,
     /// Guest `X0` on exit.
     pub x0: u64,
     /// Guest state on exit.
     pub state: GuestState,
-    /// How the run left, for the translated path; [`Fault::None`] for the
-    /// interpreter, which returns an error instead of a fault code.
+    /// How the run left.
     pub fault: Fault,
-    /// The refusal that sent the run to the interpreter, if any.
-    pub refusal: Option<Refusal>,
-    /// Size of the translated x86_64 block, when one was produced.
-    pub block_bytes: usize,
-    /// Where a translated guest fault happened, when the interpreter reproduced
-    /// it. `None` when the run did not fault, or when the fault could not be
-    /// located.
+    /// Where a guest fault happened, when the interpreter reproduced it.
     pub guest_fault: Option<GuestFault>,
     /// The exception instruction the run stopped on, when it stopped on one.
     pub exception: Option<Exception>,
     /// The status a guest asked for with `exit` or `exit_group`.
     pub exit: Option<u8>,
-}
-
-impl Run {
-    /// Whether the interpreter ran this unit because the translator refused it.
-    #[must_use]
-    pub fn fell_back(&self) -> bool {
-        self.refusal.is_some()
-    }
+    /// How many call targets the runtime translated, which is a cache miss
+    /// count: a second run of the same image translates nothing new.
+    pub translations: usize,
 }
 
 /// Run an image, entered at `entry_symbol` or at the image's own entry point.
@@ -101,25 +127,12 @@ impl Run {
 /// # Errors
 ///
 /// Returns [`MaabarError`] when the image cannot be mapped, the entry symbol is
-/// missing, both engine backends refuse the same body, or execution fails.
+/// missing, a body cannot go into the code map, a call target is refused by the
+/// engine, or the guest asks for a supervisor call the emulator does not answer.
 pub fn run_image(
     image: &Image,
     entry_symbol: Option<&str>,
     arguments: [u64; 6],
-) -> Result<Run, MaabarError> {
-    run_image_with_budget(image, entry_symbol, arguments, MAX_EXECUTION_STEPS)
-}
-
-/// Run an image with an explicit interpreter step budget.
-///
-/// # Errors
-///
-/// As [`run_image`].
-pub fn run_image_with_budget(
-    image: &Image,
-    entry_symbol: Option<&str>,
-    arguments: [u64; 6],
-    step_budget: usize,
 ) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
@@ -140,125 +153,84 @@ pub fn run_image_with_budget(
         .unwrap_or_else(|| format!("0x{entry_address:x}"));
 
     let mut space = AddressSpace::from_image(image)?;
-    let unit_bodies: Vec<UnitBody<'_>> = bodies
-        .iter()
-        .map(|body| UnitBody {
-            address: body.address,
-            code: body.bytes.as_slice(),
-        })
-        .collect();
-    let unit = TranslationUnit::new(&unit_bodies, entry_address);
+    let mut map = CodeMap::new();
+    for body in &bodies {
+        map.insert(body.address, body.bytes.clone())
+            .map_err(|error| MaabarError::CodeMap {
+                address: body.address,
+                error,
+            })?;
+    }
+    let runtime = TranslationRuntime::new(map);
+    let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
+    let mut registers = [0u64; 31];
+    registers[..arguments.len()].copy_from_slice(&arguments);
+    let mut context = GuestContext {
+        registers,
+        sp: space.stack_pointer(),
+        flags: 0,
+        fault: 0,
+        memory: space.memory_mut(),
+        steps: MAX_EXECUTION_STEPS as u64,
+        thread_pointer,
+        exception: 0,
+    };
+    let x0 = runtime.call(entry_address, &mut context);
+    let state = GuestState {
+        registers: context.registers,
+        sp: context.sp,
+        flags: context.flags,
+        thread_pointer: context.thread_pointer,
+    };
+    let fault = Fault::from_code(context.fault);
     let body_names: Vec<String> = bodies.iter().map(|body| body.name.clone()).collect();
+    let translations = runtime.translations();
 
-    match TranslatorBackend::new().translate_unit(&unit) {
-        Ok(block) => {
-            let Some(code) = block.code() else {
-                return Err(MaabarError::WrongRepresentation {
-                    kind: "interpreted",
-                });
-            };
-            let executable = ExecutableCode::from_code(code)?;
-            let state = GuestState::at_entry(space.stack_pointer(), arguments)
-                .with_thread_pointer(thread_pointer(&space));
-            let run = call_translated(&executable, &state, space.memory_mut());
-            let guest_fault = match run.fault {
-                Fault::GuestFault => localise(image, entry_address, arguments, step_budget),
-                Fault::None
-                | Fault::StepBudget
-                | Fault::SupervisorCall
-                | Fault::Breakpoint
-                | Fault::Halt
-                | Fault::Unknown(_) => None,
-            };
-            let (exception, exit) = match exception_kind(run.fault) {
-                Some(kind) => {
-                    let exception = attribute_exception(&bodies, kind, run.exception as u16);
-                    let exit = dispatch(&exception, &run.state)?;
-                    (Some(exception), exit)
-                }
-                None => (None, None),
-            };
-            Ok(Run {
-                entry,
-                entry_address,
-                bodies: body_names,
-                backend: Backend::Translator,
-                x0: run.x0,
-                state: run.state,
-                fault: run.fault,
-                refusal: None,
-                block_bytes: code.len(),
-                guest_fault,
-                exception,
-                exit,
-            })
+    let (guest_fault, exception, exit) = match fault {
+        Fault::GuestFault => (
+            localise(image, entry_address, arguments, MAX_EXECUTION_STEPS),
+            None,
+            None,
+        ),
+        Fault::SupervisorCall | Fault::Breakpoint | Fault::Halt => {
+            let kind = exception_kind(fault).expect("the three exception faults");
+            let exception = attribute_exception(&bodies, kind, context.exception as u16);
+            let exit = dispatch(&exception, &state)?;
+            (None, Some(exception), exit)
         }
-        Err(error @ (TranslationError::UnsupportedInstruction { .. }
-        | TranslationError::UnsupportedRegister { .. })) => {
-            let refusal = attribute(&bodies, &error);
-            let interpreted = InterpreterBackend::new().translate_unit(&unit);
-            let interpreted = match interpreted {
-                Ok(interpreted) => interpreted,
-                Err(second) => {
-                    return Err(MaabarError::Refused {
+        Fault::CallTarget => {
+            let error = runtime
+                .refusal()
+                .unwrap_or(TranslationError::CallTargetOutsideImage { target: 0 });
+            return Err(match &error {
+                TranslationError::UnsupportedInstruction { .. }
+                | TranslationError::UnsupportedRegister { .. }
+                | TranslationError::IndirectCall { .. } => {
+                    let refusal = attribute(&bodies, &error);
+                    MaabarError::Refused {
                         symbol: refusal.symbol.clone(),
                         guest_address: refusal.guest_address(),
-                        error: second,
-                    });
+                        error,
+                    }
                 }
-            };
-            let Some(plan) = interpreted.execution_plan() else {
-                return Err(MaabarError::WrongRepresentation { kind: "native" });
-            };
-            let plan: Arc<ReferenceInterpreter> = Arc::clone(plan);
-            let state = match plan.execute_with_state(arguments, space.memory_mut(), step_budget) {
-                Ok(state) => state,
-                Err(TranslationError::MemoryOutOfBounds { address, width }) => {
-                    return Err(MaabarError::GuestMemoryFault { address, width });
-                }
-                Err(TranslationError::GuestException { kind, immediate }) => {
-                    let exception = attribute_exception(&bodies, kind, immediate);
-                    let exit = dispatch(&exception, &GuestState::at_entry(0, arguments))?;
-                    return Ok(Run {
-                        entry,
-                        entry_address,
-                        bodies: body_names,
-                        backend: Backend::Interpreter,
-                        x0: 0,
-                        state: GuestState::at_entry(space.stack_pointer(), arguments)
-                            .with_thread_pointer(thread_pointer(&space)),
-                        fault: Fault::None,
-                        refusal: Some(refusal),
-                        block_bytes: 0,
-                        guest_fault: None,
-                        exception: Some(exception),
-                        exit,
-                    });
-                }
-                Err(error) => return Err(MaabarError::Engine(error)),
-            };
-            Ok(Run {
-                entry,
-                entry_address,
-                bodies: body_names,
-                backend: Backend::Interpreter,
-                x0: state.result,
-                state: GuestState::from_execution_state(state),
-                fault: Fault::None,
-                refusal: Some(refusal),
-                block_bytes: 0,
-                guest_fault: None,
-                exception: None,
-                exit: None,
-            })
+                _ => MaabarError::Engine(error),
+            });
         }
-        Err(error) => Err(MaabarError::Engine(error)),
-    }
-}
+        Fault::None | Fault::StepBudget | Fault::Unknown(_) => (None, None, None),
+    };
 
-/// The initial thread's `TPIDR_EL0`, which is the thread-local block's end.
-fn thread_pointer(space: &AddressSpace) -> u64 {
-    space.layout().tls.map_or(0, |tls| tls.thread_pointer)
+    Ok(Run {
+        entry,
+        entry_address,
+        bodies: body_names,
+        x0,
+        state,
+        fault,
+        guest_fault,
+        exception,
+        exit,
+        translations,
+    })
 }
 
 /// The exception kind a fault code names, if it names one.
@@ -289,8 +261,6 @@ fn dispatch(exception: &Exception, state: &GuestState) -> Result<Option<u8>, Maa
     }
     let number = state.registers[8];
     match number {
-        // exit and exit_group: the status is the low byte of X0, as the kernel
-        // takes it, and the run ends here.
         93 | 94 => Ok(Some((state.registers[0] & 0xff) as u8)),
         _ => Err(MaabarError::UnimplementedSyscall {
             number,
@@ -309,11 +279,7 @@ fn dispatch(exception: &Exception, state: &GuestState) -> Result<Option<u8>, Maa
 /// emulator builds the word the instruction must be and looks for it in its own
 /// bodies. One match is the answer; several are reported as candidates, because
 /// picking the first would be a guess.
-fn attribute_exception(
-    bodies: &[FunctionBody],
-    kind: ExceptionKind,
-    immediate: u16,
-) -> Exception {
+fn attribute_exception(bodies: &[FunctionBody], kind: ExceptionKind, immediate: u16) -> Exception {
     let word = Exception {
         kind,
         immediate,
@@ -336,10 +302,7 @@ fn attribute_exception(
         .collect();
     let (symbol, address) = match matches.as_slice() {
         [(body, offset)] => (Some(body.name.clone()), Some(body.address + *offset as u64)),
-        _ => (
-            matches.first().map(|(body, _)| body.name.clone()),
-            None,
-        ),
+        _ => (matches.first().map(|(body, _)| body.name.clone()), None),
     };
     Exception {
         kind,
@@ -353,50 +316,22 @@ fn attribute_exception(
     }
 }
 
-/// Find the guest address of a fault the translated block reported without one.
-///
-/// The engine's guest-fault code carries no address, so the emulator runs the
-/// same unit through the reference interpreter on a fresh address space and
-/// takes the address from the interpreter's own error. `None` means the
-/// interpreter did not reproduce a memory fault, and the emulator reports the
-/// fault without an address rather than inventing one.
-fn localise(
-    image: &Image,
-    entry_address: u64,
-    arguments: [u64; 6],
-    step_budget: usize,
-) -> Option<GuestFault> {
-    let bodies = image.function_bodies().ok()?;
-    let unit_bodies: Vec<UnitBody<'_>> = bodies
-        .iter()
-        .map(|body| UnitBody {
-            address: body.address,
-            code: body.bytes.as_slice(),
-        })
-        .collect();
-    let unit = TranslationUnit::new(&unit_bodies, entry_address);
-    let interpreted = InterpreterBackend::new().translate_unit(&unit).ok()?;
-    let plan: Arc<ReferenceInterpreter> = Arc::clone(interpreted.execution_plan()?);
-    let mut space = AddressSpace::from_image(image).ok()?;
-    match plan.execute_with_state(arguments, space.memory_mut(), step_budget) {
-        Err(TranslationError::MemoryOutOfBounds { address, width }) => {
-            Some(GuestFault { address, width })
-        }
-        _ => None,
-    }
-}
-
-/// Name the body a refused word or register belongs to.
+/// Name the body a refused word, register or indirect call belongs to.
 ///
 /// The engine's refusal carries a body-relative offset and no body identity, so
 /// the emulator matches it back against its own bodies: by word and offset for
-/// an unsupported instruction, by offset alone for an unsupported register. One
-/// match is the answer; several matches are reported as candidates rather than
+/// an unsupported instruction, by offset alone for a register or a call through
+/// one. One match is the answer; several are reported as candidates rather than
 /// resolved by picking the first.
 fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
     let (word, offset, register) = match error {
         TranslationError::UnsupportedInstruction { word, offset } => (Some(*word), *offset, None),
-        TranslationError::UnsupportedRegister { register, offset } => (None, *offset, Some(*register)),
+        TranslationError::UnsupportedRegister { register, offset } => {
+            (None, *offset, Some(*register))
+        }
+        TranslationError::IndirectCall {
+            register, offset, ..
+        } => (None, *offset, Some(*register)),
         _ => (None, 0, None),
     };
     let matches: Vec<&FunctionBody> = bodies
@@ -430,5 +365,38 @@ fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
         register,
         offset,
         candidates: matches.iter().map(|body| body.name.clone()).collect(),
+    }
+}
+
+/// Find the guest address of a fault the translated block reported without one.
+///
+/// The engine's guest-fault code carries no address, so the emulator runs the
+/// same unit through the reference interpreter on a fresh address space and
+/// takes the address from the interpreter's own error. `None` means the
+/// interpreter did not reproduce a memory fault, and the emulator reports the
+/// fault without an address rather than inventing one.
+fn localise(
+    image: &Image,
+    entry_address: u64,
+    arguments: [u64; 6],
+    step_budget: usize,
+) -> Option<GuestFault> {
+    let bodies = image.function_bodies().ok()?;
+    let unit_bodies: Vec<UnitBody<'_>> = bodies
+        .iter()
+        .map(|body| UnitBody {
+            address: body.address,
+            code: body.bytes.as_slice(),
+        })
+        .collect();
+    let unit = TranslationUnit::new(&unit_bodies, entry_address);
+    let interpreted = InterpreterBackend::new().translate_unit(&unit).ok()?;
+    let plan: Arc<ReferenceInterpreter> = Arc::clone(interpreted.execution_plan()?);
+    let mut space = AddressSpace::from_image(image).ok()?;
+    match plan.execute_with_state(arguments, space.memory_mut(), step_budget) {
+        Err(TranslationError::MemoryOutOfBounds { address, width }) => {
+            Some(GuestFault { address, width })
+        }
+        _ => None,
     }
 }

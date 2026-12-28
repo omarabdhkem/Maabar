@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use maabar_core::{run_image, Backend, Fault, Image, MaabarError};
+use maabar_core::{run_image, Fault, Image, MaabarError};
 use translation_core::TranslationError;
 
 static BUILD: Once = Once::new();
@@ -62,10 +62,11 @@ fn loader_reads_the_freestanding_image() {
 fn translated_path_matches_the_host() {
     let image = Image::parse(&guest("sum_bl")).expect("parse");
     let run = run_image(&image, None, [0; 6]).expect("run");
-    assert_eq!(run.backend, Backend::Translator, "the bl fixture must lower");
-    assert_eq!(run.fault, Fault::None, "the block must return, not fault");
-    assert!(run.block_bytes > 0);
-    assert!(run.refusal.is_none());
+    assert_eq!(run.fault, Fault::None, "the chain must return, not fault");
+    assert_eq!(
+        run.translations, 1,
+        "the caller and its callee are one unit, entered once"
+    );
     assert_eq!(run.x0, host_sum(10));
     assert_eq!(run.x0, 55);
 }
@@ -115,14 +116,25 @@ fn an_indirect_call_is_refused_by_the_engine_by_name() {
     let error = run_image(&image, None, [0, 0, callee, 0, 0, 0])
         .expect_err("the translator refuses a call through a register");
     match error {
-        MaabarError::Engine(TranslationError::IndirectCall {
-            mnemonic,
-            register,
-            offset,
-        }) => {
-            assert_eq!(mnemonic, "BLR");
-            assert_eq!(register, 2, "the register the loader filled");
-            assert_eq!(offset, 16, "the fifth instruction of _start");
+        MaabarError::Refused {
+            symbol,
+            guest_address,
+            error,
+        } => {
+            assert_eq!(symbol, "_start", "the refusal is attributed to the caller");
+            assert_eq!(guest_address, image.entry + 16);
+            match error {
+                TranslationError::IndirectCall {
+                    mnemonic,
+                    register,
+                    offset,
+                } => {
+                    assert_eq!(mnemonic, "BLR");
+                    assert_eq!(register, 2, "the register the loader filled");
+                    assert_eq!(offset, 16, "the fifth instruction of _start");
+                }
+                other => panic!("expected an indirect call, got {other:?}"),
+            }
         }
         other => panic!("expected the indirect call's refusal, got {other:?}"),
     }

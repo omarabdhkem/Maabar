@@ -2,11 +2,22 @@
 
 use thiserror::Error;
 
+use translation_core::CodeMapError;
+
 use crate::elf::ElfError;
 
 /// Everything that can stop a run before or during guest execution.
 #[derive(Debug, Error)]
 pub enum MaabarError {
+    /// A body could not go into the code map the runtime reads.
+    #[error("guest code at 0x{address:x} does not fit the code map: {error}")]
+    CodeMap {
+        /// Guest address of the body.
+        address: u64,
+        /// The map's own reason.
+        error: CodeMapError,
+    },
+
     /// The guest image could not be read.
     #[error("guest image: {0}")]
     Elf(#[from] ElfError),

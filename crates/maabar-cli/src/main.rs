@@ -117,27 +117,16 @@ fn main() -> ExitCode {
         Err(error) => return fail(&format!("{error}")),
     };
     println!(
-        "entry {} at 0x{:x}, unit of {} bodies: {}",
+        "entry {} at 0x{:x}, code map of {} bodies: {}",
         run.entry,
         run.entry_address,
         run.bodies.len(),
         run.bodies.join(", ")
     );
-    if let Some(refusal) = &run.refusal {
-        println!("refused: {refusal}");
-        if refusal.is_ambiguous() {
-            println!("  ambiguous: also in {}", refusal.candidates.join(", "));
-        }
-    }
-    match run.backend {
-        maabar_core::Backend::Translator => {
-            println!(
-                "backend translator, {} bytes of x86_64, fault {:?}",
-                run.block_bytes, run.fault
-            );
-        }
-        maabar_core::Backend::Interpreter => println!("backend interpreter"),
-    }
+    println!(
+        "runtime translated {} target(s), fault {:?}",
+        run.translations, run.fault
+    );
     if let Some(exception) = &run.exception {
         println!("exception: {exception}");
     }

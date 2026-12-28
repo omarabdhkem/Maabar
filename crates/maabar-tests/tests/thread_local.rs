@@ -14,7 +14,7 @@ mod common;
 
 use common::{elf, image, Load, PF_R, PF_W, PF_X};
 
-use maabar_core::{run_image, AddressSpace, Backend, Fault, Image, RegionKind};
+use maabar_core::{run_image, AddressSpace, Fault, Image, RegionKind};
 
 #[test]
 fn the_thread_local_block_carries_the_images_bytes() {
@@ -71,7 +71,6 @@ fn a_guest_addresses_the_block_from_the_thread_pointer() {
     let pointer = space.layout().tls.expect("block").thread_pointer;
 
     let run = run_image(&image, None, [pointer, 0, 0, 0, 0, 0]).expect("run");
-    assert_eq!(run.backend, Backend::Translator);
     assert_eq!(run.fault, Fault::None);
     assert_eq!(
         run.x0, 55,
@@ -172,7 +171,6 @@ fn the_guest_reads_the_thread_pointer_the_loader_built() {
     assert_ne!(block.thread_pointer, 0, "the loader built a block");
 
     let run = run_image(&image, None, [0; 6]).expect("run");
-    assert_eq!(run.backend, Backend::Translator);
     assert_eq!(
         run.x0, block.thread_pointer,
         "TPIDR_EL0 reads the pointer the emulator set from the loader's block"

@@ -11,7 +11,7 @@ mod common;
 use common::{elf, image, Load, PF_R, PF_W, PF_X};
 
 use maabar_core::{
-    run_image, AddressSpace, Backend, Fault, Image, RegionKind, ENGINE_REGION_LIMIT, PAGE_SIZE,
+    run_image, AddressSpace, Fault, Image, RegionKind, ENGINE_REGION_LIMIT, PAGE_SIZE,
     STACK_SIZE,
 };
 
@@ -112,7 +112,6 @@ fn a_store_into_a_mapped_data_segment_is_read_back() {
     let image = image("store_data");
     let slot = image.symbol_address("SLOT").expect("SLOT");
     let run = run_image(&image, None, [slot, 0, 0, 0, 0, 0]).expect("run");
-    assert_eq!(run.backend, Backend::Translator);
     assert_eq!(run.fault, Fault::None);
     assert_eq!(run.guest_fault, None);
     assert_eq!(run.x0, 55, "15 from the file plus the 40 the guest stored");
@@ -123,7 +122,6 @@ fn a_store_into_zero_filled_memory_is_read_back() {
     let image = image("store_bss");
     let slot = image.symbol_address("slot").expect("slot");
     let run = run_image(&image, None, [slot, 0, 0, 0, 0, 0]).expect("run");
-    assert_eq!(run.backend, Backend::Translator);
     assert_eq!(run.fault, Fault::None);
     assert_eq!(run.x0, 55, "0 from the zero fill plus the 55 the guest stored");
 }
@@ -134,7 +132,6 @@ fn a_guest_can_spill_to_the_stack() {
     let space = AddressSpace::from_image(&image).expect("space");
     let top = space.layout().stack_top;
     let run = run_image(&image, None, [0; 6]).expect("run");
-    assert_eq!(run.backend, Backend::Translator);
     assert_eq!(run.fault, Fault::None);
     assert_eq!(run.x0, 55, "the value the guest stored through SP");
     assert_eq!(run.state.sp, top, "the guest put SP back");
@@ -146,7 +143,6 @@ fn a_store_below_the_stack_names_its_address() {
     let space = AddressSpace::from_image(&image).expect("space");
     let guard = space.layout().guard_base;
     let run = run_image(&image, None, [guard, 0, 0, 0, 0, 0]).expect("run");
-    assert_eq!(run.backend, Backend::Translator);
     assert_eq!(run.fault, Fault::GuestFault);
     assert_eq!(
         run.guest_fault,

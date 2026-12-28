@@ -12,7 +12,6 @@
 //! refuses one.
 
 pub mod elf;
-pub mod entry;
 pub mod error;
 pub mod exec;
 pub mod report;
@@ -20,11 +19,9 @@ pub mod space;
 pub mod state;
 
 pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol, ThreadLocalStorage};
-pub use entry::{
-    call_translated, Fault, NativeRun, BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT,
-};
+pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
 pub use error::MaabarError;
-pub use exec::{run_image, run_image_with_budget, Backend, GuestFault, Run};
+pub use exec::{run_image, Fault, GuestFault, Run};
 pub use report::{Exception, Refusal};
 pub use space::{
     AddressSpace, Layout, Region, RegionKind, TlsBlock, ENGINE_REGION_LIMIT, PAGE_SIZE, STACK_SIZE,
