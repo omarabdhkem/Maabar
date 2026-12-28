@@ -10,7 +10,7 @@ mod common;
 
 use common::guest;
 
-use maabar_core::{run_image, Fault, Image};
+use maabar_core::{run_image, run_image_with_slots, Fault, Image};
 use translation_core::{CodeMap, GuestContext, TranslationRuntime};
 
 /// A runtime over the image's bodies, and a context pointing at a fresh address
@@ -85,5 +85,36 @@ fn the_engine_sets_the_chain_allowance() {
     assert!(
         bodies.len() >= 2,
         "the fixture is a caller and a callee, so the budget of 3 could not have covered it"
+    );
+}
+
+#[test]
+fn a_slot_the_loader_binds_makes_a_plt_call_run() {
+    // The fixture's `_start` reaches its callee through a slot, the way a PLT
+    // stub does. The engine reads the target from the map, so the loader binding
+    // the slot is what makes the call resolve, and the call then runs like any
+    // other.
+    let image = Image::parse(&guest("plt_call")).expect("parse");
+    let slot = image.symbol_address("slot").expect("slot");
+    let callee = image.symbol_address("accumulate").expect("accumulate");
+    let run = run_image_with_slots(&image, None, [0; 6], &[(slot, callee)]).expect("run");
+    assert_eq!(run.fault, Fault::None);
+    assert_eq!(run.x0, 55, "the callee summed 1..=10");
+    assert_eq!(run.translations, 1, "the stub and its callee are one unit");
+}
+
+#[test]
+fn a_plt_call_with_no_slot_is_refused_by_the_slot_address() {
+    let image = Image::parse(&guest("plt_call")).expect("parse");
+    let slot = image.symbol_address("slot").expect("slot");
+    let error = run_image(&image, None, [0; 6]).expect_err("an unbound slot is refused");
+    let text = error.to_string();
+    assert!(
+        text.contains(&format!("0x{slot:x}")),
+        "the refusal names the slot: {text}"
+    );
+    assert!(
+        text.contains("did not bind"),
+        "and says the loader is what is missing: {text}"
     );
 }

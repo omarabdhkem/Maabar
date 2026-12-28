@@ -9,7 +9,7 @@ target=aarch64-unknown-none
 out=${1:-guest/bin}
 mkdir -p "$out"
 
-for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_write breakpoint halt refused_adr; do
+for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_write breakpoint halt refused_adr plt_call; do
     extra=""
     case "$name" in
         # The fixtures with a section nothing in .text references keep it by
@@ -18,6 +18,10 @@ for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read
         # section and the fixture has no data segment to store into, or no
         # thread-local storage to initialise.
         store_data|store_bss|tls_read|thread_pointer) extra="-C link-arg=--no-gc-sections" ;;
+        # The PLT-shaped fixture needs its adrp/add pair kept as a pair as well
+        # as its slot kept: lld relaxes the pair into nop/adr when the target is
+        # close, and ADR is not decoded, so the call would never reach the slot.
+        plt_call) extra="-C link-arg=--no-gc-sections -C link-arg=--no-relax" ;;
     esac
     rustc \
         --target "$target" \

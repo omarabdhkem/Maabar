@@ -134,6 +134,28 @@ pub fn run_image(
     entry_symbol: Option<&str>,
     arguments: [u64; 6],
 ) -> Result<Run, MaabarError> {
+    run_image_with_slots(image, entry_symbol, arguments, &[])
+}
+
+/// Run an image with the code map's slots filled in.
+///
+/// A slot is an address whose contents the engine resolves statically: a
+/// `ldr` through a page address computed by `adrp` and `add`, followed by a
+/// branch through the register it loaded, is how a PLT stub calls a function it
+/// does not name. The engine reads the target from the map rather than from
+/// guest memory, so a loader that fills the slot in the map is what makes that
+/// call resolve. Without it the call is refused, because a target that arrives
+/// in a register at run time is not something the engine resolves.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn run_image_with_slots(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
@@ -160,6 +182,10 @@ pub fn run_image(
                 address: body.address,
                 error,
             })?;
+    }
+    let mut map = map;
+    for (address, target) in slots {
+        map.insert_slot(*address, *target);
     }
     let runtime = TranslationRuntime::new(map);
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);

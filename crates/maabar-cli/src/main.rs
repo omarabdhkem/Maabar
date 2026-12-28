@@ -3,18 +3,22 @@
 use std::process::ExitCode;
 
 use maabar_core::{
-    run_image, AddressSpace, Fault, Image, MaabarError, RegionKind,
+    run_image_with_slots, AddressSpace, Fault, Image, MaabarError, RegionKind,
 };
 
 const USAGE: &str = "\
-usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]... [--layout]
+usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
+              [--slot SLOT=SYMBOL]... [--layout]
 
 Runs the image's function bodies as one translation unit through the engine.
 With no --entry, the image's own entry point is used. --arg, --arg-symbol and
 --arg-tls fill X0..X5 in the order they appear, up to six: --arg-symbol resolves
 a name from the image's own symbol table and --arg-tls the initial thread's
 thread pointer, the way a loader hands a guest an address.
---layout prints the address space the image produces and does not run it.";
+--slot fills a slot in the code map: the address of the object named on the left
+holds the address of the symbol on the right, which is what makes a PLT-shaped
+call resolve. --layout prints the address space the image produces and does not
+run it.";
 
 enum Argument {
     Value(u64),
@@ -28,6 +32,7 @@ fn main() -> ExitCode {
     let mut entry = None;
     let mut layout = false;
     let mut pending: Vec<Argument> = Vec::new();
+    let mut slot_names: Vec<(String, String)> = Vec::new();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--entry" => match arguments.next() {
@@ -61,6 +66,15 @@ fn main() -> ExitCode {
                 }
                 pending.push(Argument::ThreadPointer);
             }
+            "--slot" => match arguments.next() {
+                Some(pair) => match pair.split_once('=') {
+                    Some((slot, target)) if !slot.is_empty() && !target.is_empty() => {
+                        slot_names.push((slot.to_owned(), target.to_owned()));
+                    }
+                    _ => return fail(&format!("`{pair}` is not SLOT=SYMBOL")),
+                },
+                None => return fail("--slot needs SLOT=SYMBOL"),
+            },
             "--layout" => layout = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -112,7 +126,17 @@ fn main() -> ExitCode {
             },
         };
     }
-    let run = match run_image(&image, entry.as_deref(), registers) {
+    let mut slots = Vec::with_capacity(slot_names.len());
+    for (slot_name, target_name) in &slot_names {
+        let Some(address) = image.symbol_address(slot_name) else {
+            return fail(&format!("no symbol named `{slot_name}` in the image"));
+        };
+        let Some(target) = image.symbol_address(target_name) else {
+            return fail(&format!("no symbol named `{target_name}` in the image"));
+        };
+        slots.push((address, target));
+    }
+    let run = match run_image_with_slots(&image, entry.as_deref(), registers, &slots) {
         Ok(run) => run,
         Err(error) => return fail(&format!("{error}")),
     };
