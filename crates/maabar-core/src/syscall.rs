@@ -51,6 +51,7 @@ pub fn call(number: u64) -> Option<Call> {
         160 => "uname",
         163 => "getrlimit",
         169 => "gettimeofday",
+        179 => "sysinfo",
         261 => "prlimit64",
         23 => "dup",
         24 => "dup3",
@@ -323,6 +324,7 @@ pub fn answer(
         163 => Ok(Answer::Return(getrlimit(arguments, memory))),
         169 => Ok(Answer::Return(gettimeofday(arguments, memory))),
         261 => Ok(Answer::Return(prlimit64(arguments, memory))),
+        179 => Ok(Answer::Return(sysinfo(arguments, memory))),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         218 => Ok(Answer::Return(1)),
@@ -477,6 +479,116 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
 /// there is no `/proc`, and a guest that asks what it was started as gets the same
 /// answer a process on a kernel without `/proc` gets.
 ///
+/// `sysinfo(buffer)`: the host's numbers, which is what a process on this machine
+/// can truthfully report.
+///
+/// Nothing here is about the guest: `totalram` and `freeram` are the host's memory,
+/// `uptime` is the host's uptime, `loads` are its load averages scaled by 65536 as
+/// the ABI requires, and `procs` is the number of processes the host has. That is
+/// the same thing a guest would read on a real kernel, because on a real kernel the
+/// kernel is the host. `mem_unit` is 1, so every number is in bytes, and the high
+/// memory fields are zero because this architecture has none.
+fn sysinfo(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    use crate::layout::{SYSINFO, SYSINFO_SIZE, field};
+    let mut bytes = vec![0u8; SYSINFO_SIZE];
+    let host = HostFacts::read();
+    let put = |bytes: &mut Vec<u8>, name: &str, value: u64, width: usize| {
+        if let Some(at) = field(SYSINFO, name) {
+            let start = at.offset;
+            let raw = value.to_le_bytes();
+            bytes[start..start + width].copy_from_slice(&raw[..width]);
+        }
+    };
+    put(&mut bytes, "uptime", host.uptime_seconds, 8);
+    for (index, load) in host.loads.iter().enumerate() {
+        if let Some(at) = field(SYSINFO, "loads") {
+            let start = at.offset + index * 8;
+            bytes[start..start + 8].copy_from_slice(&load.to_le_bytes());
+        }
+    }
+    put(&mut bytes, "totalram", host.total_bytes, 8);
+    put(&mut bytes, "freeram", host.free_bytes, 8);
+    put(&mut bytes, "procs", host.processes, 2);
+    put(&mut bytes, "mem_unit", 1, 4);
+    for (index, byte) in bytes.iter().enumerate() {
+        if memory
+            .write_width(arguments[0] + index as u64, 1, u64::from(*byte))
+            .is_err()
+        {
+            return negated(EFAULT);
+        }
+    }
+    0
+}
+
+/// What the host says about itself, for [`sysinfo`].
+///
+/// Every field is read from `/proc`, and a field the host does not publish stays
+/// zero rather than being filled with a plausible number: a guest reading zero
+/// memory knows it was not told, while a guest reading a made-up figure would
+/// believe it.
+#[derive(Debug, Default, Clone, Copy)]
+struct HostFacts {
+    /// Seconds since the host booted, from `/proc/uptime`.
+    uptime_seconds: u64,
+    /// Load averages for one, five and fifteen minutes, scaled by 65536.
+    loads: [u64; 3],
+    /// Total memory in bytes, from `MemTotal`.
+    total_bytes: u64,
+    /// Available memory in bytes, from `MemAvailable`.
+    free_bytes: u64,
+    /// How many processes the host has.
+    processes: u64,
+}
+
+impl HostFacts {
+    /// Read what `/proc` publishes, and nothing that it does not.
+    fn read() -> Self {
+        let mut facts = Self::default();
+        if let Ok(text) = std::fs::read_to_string("/proc/uptime") {
+            if let Some(seconds) = text.split_whitespace().next() {
+                facts.uptime_seconds = seconds
+                    .split('.')
+                    .next()
+                    .and_then(|whole| whole.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
+            for (index, field) in text.split_whitespace().take(3).enumerate() {
+                let scaled = field
+                    .parse::<f64>()
+                    .map(|value| (value * 65536.0) as u64)
+                    .unwrap_or(0);
+                facts.loads[index] = scaled;
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            let read = |name: &str| -> u64 {
+                text.lines()
+                    .find(|line| line.starts_with(name))
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|kilobytes| kilobytes * 1024)
+                    .unwrap_or(0)
+            };
+            facts.total_bytes = read("MemTotal:");
+            facts.free_bytes = read("MemAvailable:");
+        }
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            facts.processes = entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry.file_name().to_str().is_some_and(|name| {
+                        name.chars().all(|character| character.is_ascii_digit())
+                    })
+                })
+                .count() as u64;
+        }
+        facts
+    }
+}
+
 /// `lseek(fd, offset, whence)`: a stream cannot be seeked, and says `ESPIPE`.
 ///
 /// That is the answer a pipe gives, and it is the true one here: the descriptors
@@ -1354,6 +1466,27 @@ mod tests {
         assert_eq!(
             read(&[0, 0x30_0000, 4, 0, 0, 0], &memory, &process),
             negated(EBADF)
+        );
+    }
+
+    #[test]
+    fn sysinfo_reports_the_hosts_numbers_in_the_bytes_the_abi_asks_for() {
+        use crate::layout::{SYSINFO, field};
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x30_0000, vec![0u8; 0x1000])
+            .expect("map");
+        assert_eq!(sysinfo(&[0x30_0000, 0, 0, 0, 0, 0], &mut memory), 0);
+        let total_at = field(SYSINFO, "totalram").expect("totalram").offset as u64;
+        let unit_at = field(SYSINFO, "mem_unit").expect("mem_unit").offset as u64;
+        assert_eq!(
+            memory.read_width(0x30_0000 + unit_at, 4).expect("unit"),
+            1,
+            "mem_unit is 1, so every number is in bytes"
+        );
+        assert!(
+            memory.read_width(0x30_0000 + total_at, 8).expect("total") > 0,
+            "the host publishes MemTotal, so the guest is told it"
         );
     }
 

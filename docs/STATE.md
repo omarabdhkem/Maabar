@@ -32,7 +32,7 @@ README.
 `set_tid_address`, `ioctl`, `prctl`, `mprotect`, `sigaltstack`, `rt_sigaction`, and the descriptor
 and identity calls: `close`, `read`, `dup`, `dup3`, `fcntl`, `fstat`, `newfstatat`, `lseek`, `getcwd`,
 `uname`, `getrlimit`, `prlimit64`, `gettimeofday`, `clock_gettime`, `rt_sigprocmask`,
-`set_robust_list`, `ppoll`, `openat` and `readlinkat`. The heap grows up from the first page after the image; an anonymous mapping grows
+`set_robust_list`, `ppoll`, `openat`, `readlinkat` and `sysinfo`. The heap grows up from the first page after the image; an anonymous mapping grows
 down from the page below the thread block. Everything else refuses by number, including `futex`,
 `tgkill`, `munmap` and `mremap`: a futex that returns success in a process with one thread is a lie
 that hides a real concurrency bug, and there is no unmap to promise.
@@ -48,7 +48,10 @@ told it has 8 MB and faulting at 64 KB would size a thread's stack wrong. `clock
 `gettimeofday` are the host's clock, and `rt_sigprocmask` keeps the mask and delivers nothing.
 `openat` and `readlinkat` are `ENOENT` for every path, because no path names anything here and handing
 back a descriptor on an invented `/dev/null` would tell the guest it had opened a file it never had.
-`ppoll` reports the readiness this process really has - standard output and standard error writable,
+`sysinfo` reports the host's own numbers - memory, uptime, load averages scaled by 65536, the
+process count - because on a real kernel the kernel is the host; `mem_unit` is 1, so every number is
+in bytes, and the high-memory fields are zero because this architecture has none. `ppoll` reports the
+readiness this process really has - standard output and standard error writable,
 standard input never readable, a descriptor that is not open `POLLNVAL` - and refuses only the case
 with no answer: nothing ready and an infinite timeout, which cannot be waited out by a process whose
 streams cannot become ready.

@@ -167,6 +167,93 @@ pub const TIMEVAL: &[Field] = &[
     },
 ];
 
+/// `struct sysinfo`, 112 bytes on AArch64.
+///
+/// The field order is the one in the kernel's own header
+/// (<https://github.com/torvalds/linux/blob/master/include/uapi/linux/sysinfo.h>).
+/// The two gaps are explicit: `procs` and `pad` are 16-bit, so `totalhigh` starts
+/// at 88, and `_f` is `20 - 2*8 - 4` bytes, which is nothing at all on this
+/// architecture.
+pub const SYSINFO_SIZE: usize = 112;
+/// `struct sysinfo` fields.
+pub const SYSINFO: &[Field] = &[
+    Field {
+        name: "uptime",
+        offset: 0,
+        size: 8,
+    },
+    Field {
+        name: "loads",
+        offset: 8,
+        size: 24,
+    },
+    Field {
+        name: "totalram",
+        offset: 32,
+        size: 8,
+    },
+    Field {
+        name: "freeram",
+        offset: 40,
+        size: 8,
+    },
+    Field {
+        name: "sharedram",
+        offset: 48,
+        size: 8,
+    },
+    Field {
+        name: "bufferram",
+        offset: 56,
+        size: 8,
+    },
+    Field {
+        name: "totalswap",
+        offset: 64,
+        size: 8,
+    },
+    Field {
+        name: "freeswap",
+        offset: 72,
+        size: 8,
+    },
+    Field {
+        name: "procs",
+        offset: 80,
+        size: 2,
+    },
+    Field {
+        name: "pad",
+        offset: 82,
+        size: 2,
+    },
+    Field {
+        name: "__pad_totalhigh",
+        offset: 84,
+        size: 4,
+    },
+    Field {
+        name: "totalhigh",
+        offset: 88,
+        size: 8,
+    },
+    Field {
+        name: "freehigh",
+        offset: 96,
+        size: 8,
+    },
+    Field {
+        name: "mem_unit",
+        offset: 104,
+        size: 4,
+    },
+    Field {
+        name: "_f",
+        offset: 108,
+        size: 4,
+    },
+];
+
 /// `struct pollfd`: a descriptor, the events asked for, and the ones that happened.
 pub const POLLFD_SIZE: usize = 8;
 /// `struct pollfd` fields.
@@ -339,6 +426,7 @@ mod tests {
         tiles(IOVEC, IOVEC_SIZE);
         tiles(TIMEVAL, TIMEVAL_SIZE);
         tiles(POLLFD, POLLFD_SIZE);
+        tiles(SYSINFO, SYSINFO_SIZE);
         tiles(RLIMIT, RLIMIT_SIZE);
         assert_eq!(
             (field(TIMEVAL, "tv_usec").expect("tv_usec").offset, 8),
