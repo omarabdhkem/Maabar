@@ -1224,8 +1224,8 @@ mod attribution_tests {
         );
         assert_eq!(
             refusal.symbol.as_deref(),
-            Some("second+0x8"),
-            "named by the function and the offset the word sits at"
+            Some("second"),
+            "named by the body the word sits in"
         );
         assert_eq!(refusal.address, Some(0x2000), "the entry the word is in");
         assert_eq!(refusal.offset, 8);
@@ -1249,7 +1249,7 @@ mod attribution_tests {
                 offset: 0,
             },
         );
-        assert_eq!(refusal.candidates, vec!["first+0x4", "second+0x4"]);
+        assert_eq!(refusal.candidates, vec!["first", "second"]);
     }
 }
 
