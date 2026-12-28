@@ -547,7 +547,7 @@ pub fn run_image_watching(
                     | TranslationError::UnsupportedRegister { .. }
                     | TranslationError::IndirectCall { .. } => {
                         if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
-                            eprintln!("refusal while translating entry 0x{entry_point:x}");
+                            eprintln!("refusal during the chain entered at 0x{entry_point:x}");
                         }
                         let refusal = attribute(&segments, &bodies, entry_point, &error);
                         MaabarError::Refused {
