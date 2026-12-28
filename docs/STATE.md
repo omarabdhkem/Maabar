@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:05 EET
+# State, 28 December 2026, 11:09 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `e910508`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `83e33b3`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `e910508`,
-  pinning the engine at `6009909`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `83e33b3`,
+  pinning the engine at `5fe2379`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -221,7 +221,11 @@ what each entry used, summed from the engine's own countdown, since the engine r
 per entry). At this head the run uses **553 steps over two entries** against an allowance of
 1,000,000 per entry: it is the fall-off-the-end guard, not the step budget. What would name the site
 is the address the block was continuing at when the guard fired, or the body it was in; the
-interpreter replay does not reproduce the fault, which fits a guard that only translated code has. Census at this head: 4263 bodies, 74230 words, 2681 refused
+interpreter replay does not reproduce the fault at all - the reference interpreter runs the same
+unit and returns a state rather than faulting - so the two backends disagree about this run, and
+that disagreement is the finding. `5fe2379` does not change it: its `emit_invalid_branch_fault`
+emits the fault with no address on purpose, and the emulator's `Run::chain_exit` will print the
+address the day the engine puts one there. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
