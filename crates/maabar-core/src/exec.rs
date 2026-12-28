@@ -793,14 +793,40 @@ fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
             u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word
         })
         .collect();
-    match matches.first() {
-        Some(body) => Refusal {
+    if let Some(body) = matches.first() {
+        return Refusal {
             symbol: Some(body.name.clone()),
             address: Some(body.address),
             word: Some(word),
             register,
             offset,
             candidates: matches.iter().map(|body| body.name.clone()).collect(),
+        };
+    }
+    // The engine's offset is relative to a body it does not name, so a word that
+    // sits further into its body than that offset never matches above. Search the
+    // bodies for the word at any aligned offset instead of reporting an
+    // unattributable refusal: one occurrence names the body and the address, and
+    // several are reported as candidates rather than resolved by picking one.
+    let mut found: Vec<(&FunctionBody, usize)> = Vec::new();
+    for body in bodies {
+        for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
+            if u32::from_le_bytes(*chunk) == word {
+                found.push((body, index * 4));
+            }
+        }
+    }
+    match found.first() {
+        Some((body, at)) => Refusal {
+            symbol: Some(body.name.clone()),
+            address: Some(body.address),
+            word: Some(word),
+            register,
+            offset: *at,
+            candidates: found
+                .iter()
+                .map(|(body, at)| format!("{}+0x{at:x}", body.name))
+                .collect(),
         },
         None => Refusal {
             symbol: None,
@@ -937,5 +963,57 @@ mod map_tests {
             vec![0x1000, 0x2000, 0x2008],
             "a tail branch into another function names an entry in that function"
         );
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+
+    fn body(address: u64, name: &str, words: &[u32]) -> FunctionBody {
+        FunctionBody {
+            name: name.to_string(),
+            address,
+            bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_word_past_the_reported_offset_still_names_its_body() {
+        // The engine's offset is relative to a body it does not name, so a word at
+        // offset 0 of that body arrives here as an offset that matches no body's
+        // first word. The body is named by finding the word, not by giving up.
+        let bodies = [
+            body(0x1000, "first", &[0xd503_201f, 0xd503_201f]),
+            body(0x2000, "second", &[0xd503_201f, 0xd503_201f, 0xf27e_001f]),
+        ];
+        let refusal = attribute(
+            &bodies,
+            &TranslationError::UnsupportedInstruction {
+                word: 0xf27e_001f,
+                offset: 0,
+            },
+        );
+        assert_eq!(refusal.symbol.as_deref(), Some("second"));
+        assert_eq!(refusal.address, Some(0x2000), "the body, not the word");
+        assert_eq!(refusal.offset, 8);
+        assert_eq!(refusal.guest_address(), Some(0x2008));
+        assert_eq!(refusal.candidates.len(), 1);
+    }
+
+    #[test]
+    fn a_word_in_two_bodies_reports_both_rather_than_picking_one() {
+        let bodies = [
+            body(0x1000, "first", &[0xd503_201f, 0xf27e_001f]),
+            body(0x2000, "second", &[0xd503_201f, 0xf27e_001f]),
+        ];
+        let refusal = attribute(
+            &bodies,
+            &TranslationError::UnsupportedInstruction {
+                word: 0xf27e_001f,
+                offset: 0,
+            },
+        );
+        assert_eq!(refusal.candidates, vec!["first+0x4", "second+0x4"]);
     }
 }
