@@ -638,8 +638,14 @@ pub fn run_image_watching(
         let _ = map.insert(address, (word as u32).to_le_bytes().to_vec());
         let step = TranslationRuntime::new(map);
         let mut memory = snapshot.memory.clone();
+        let mut registers = snapshot.registers;
+        if let Ok(value) = std::env::var("MAABAR_STEP_X0")
+            && let Ok(value) = u64::from_str_radix(value.trim_start_matches("0x"), 16)
+        {
+            registers[0] = value;
+        }
         let mut context = GuestContext {
-            registers: snapshot.registers,
+            registers,
             sp: snapshot.sp,
             flags: snapshot.flags,
             fault: 0,
@@ -653,12 +659,13 @@ pub fn run_image_watching(
         };
         let next = step.call(address, &mut context);
         eprintln!(
-            "step probe 0x{address:x} word 0x{:08x}: fault {} fault_address 0x{:x} valid {} next 0x{next:x} sp 0x{:x} x30 0x{:x}",
+            "step probe 0x{address:x} word 0x{:08x}: fault {} fault_address 0x{:x} valid {} next 0x{next:x} sp 0x{:x} x0 0x{:x} x30 0x{:x}",
             word as u32,
             context.fault,
             context.fault_address,
             context.fault_address_valid,
             context.sp,
+            context.registers[0],
             context.registers[30]
         );
     }
