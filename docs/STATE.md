@@ -1,4 +1,4 @@
-# State, 28 December 2026, 13:00 EET
+# State, 28 December 2026, 13:31 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table`; every number here was measured on the head named
@@ -38,6 +38,27 @@ healthy throughout (`0x7ffefffffe50` at the stop).
 6. **Two readings of the guest that were wrong.** The argument block does not carry the end of the mapped
    region, and the auxiliary-vector walk is not skipped - its stores land in `libc.auxv`
    (`AT_PHDR` = `0x200040`, `AT_PHENT` = `0x38`). Both are recorded below with their evidence.
+
+### Withdrawn: the x20 reproduction was a fixture error
+
+An engine-side report that a pair store and restore lost `x20` was a fault in its own fixtures, not in the
+engine, and it is recorded here so nobody picks it up as evidence. Three separate errors: a branch
+displacement that aimed sixteen instructions past its target, a test that had lost its `#[test]` attribute
+so `--ignored` collected one test rather than two, and a third case that stored to the very offset it then
+restored from. With those fixed the engine's pair store and restore are clean at `27c083d`, and the
+stack-pointer ring shows a carried body entering on the caller's frame. There is no stale-stack-pointer
+class either.
+
+The lesson is the one this document keeps repeating: a fixture that cannot fail proves nothing, and a
+reproduction that has not been shown to fail on the unfixed head is a hypothesis, not evidence.
+
+### What the register actually points at
+
+`X19 = 0x7ffeffffffb8` is inside `__init_libc`'s frame, at offset `0x178` from its base `0x7ffefffffe40`,
+and the slot it names holds `0x224b08` - a code address, the saved link register of a frame record whose
+saved frame pointer sits in the slot below it at `0x7ffeffffffb0` (`0x7ffeffffffd0`). So the register holds
+the address of the saved-link-register half of a frame record, which is a structure a backtrace walker
+would legitimately point at, not a corrupted copy of anything.
 
 ### The one open question
 
