@@ -89,6 +89,7 @@ Each is the first word the engine refused on that head, with the address it was 
 | `3df0c98` | `0x25e6b0` | `0xcb0103e1` | `static_init_tls`, register X31 where it means the stack pointer |
 | `26357b3` | `0x265270` | `0xd51bd040` | `__set_thread_area`, the thread-pointer write |
 | `e4b99da` | `0x25e4c4` | `svc #0`, call 96 | the run's first answered call, `set_tid_address` |
+| `510476f` | - | guest fault, no address | the `br` dispatches; the fault's address is missing at the engine boundary |
 
 ## What is left, by size
 

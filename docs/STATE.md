@@ -1,7 +1,7 @@
-# State, 28 December 2026, 09:56 EET
+# State, 28 December 2026, 10:02 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `fe00b1b`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `ee1de3d`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `fe00b1b`,
-  pinning the engine at `e4b99da`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `ee1de3d`,
+  pinning the engine at `510476f`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -196,8 +196,24 @@ maabar: unimplemented supervisor call 96 at svc #0 in __init_tp+0x1c at 0x25e4c4
 `set_tid_address` on x86_64 and `request_key` here, and the fixture carried the same wrong number, so
 the table and the fixture agreed with each other and disagreed with the guest - a test that could not
 fail. It is fixed at `fe00b1b`: 96 answers, 218 refuses by number, and two unit tests pin both. With
-it the run answers its first supervisor call (`entries=2 syscalls=1 translations=9`) and stops on an
-indirect branch, `BR` through X16 at code offset 36, which is the engine's to carry. Census at this head: 4263 bodies, 74230 words, 2681 refused
+it the run answers its first supervisor call and stops on an indirect branch, `BR` through X16 at code
+offset 36.
+
+`510476f` makes that branch dispatch, and the run goes as far as anything has tonight: ten call targets
+translated, one answered call, and then a guest fault with no address.
+
+```text
+runtime translated 10 target(s), fault GuestFault
+guest fault, address not located
+x0 = 0x224710
+```
+
+The missing address is the engine boundary: its context carries `fault_address` and
+`fault_address_valid`, and this fault arrives with the flag clear, so the emulator falls back to its
+interpreter replay and that does not reproduce a memory fault either. It says the address is not
+located rather than inventing one. `x0` at the fault is `0x224710`, which is inside no mapped region -
+the read-only segment ends at `0x214950` and the executable one begins at `0x224950` - so it is either
+a pointer the guest computed wrongly or a register the dispatcher did not carry. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -214,12 +230,10 @@ and 5971 (8.04%) at `faee369`.
 
 ## Waiting on the engine
 
-The indirect branch - see the wall above. The run now answers a supervisor call and stops on `BR`
-through X16 at code offset 36, which the engine refuses the way it refuses `BLR`. This is the one
-that matters beyond a single form: an indirect branch is how musl and std make tail calls and
-PLT-shaped jumps, so refusing it stops the run wherever the first one appears, whatever else lands.
-There are 8 `br x16` words in the executable segments and translating any single body on its own
-refuses none of them, so the refusal is in the unit path rather than in a body.
+The fault address on the dispatcher path. The indirect branch itself is carried now; what is missing
+is the address of the memory fault that stops the run two entries later. The engine has the address
+where it checks memory and the context has a field for it, so this is a value being dropped rather
+than a value that does not exist.
 
 The `ADR`, extended-register `ADD` and integer load/store batches are closed. The entry-SP setter
 exists, so the entry block can go back inside the stack when someone spends the hour on it: the
@@ -252,9 +266,9 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
 `memset` runs to the end of its loop, `static_init_tls` finishes, `__set_thread_area` writes the
-thread pointer, `__init_tp` gets its `set_tid_address` answered - the run's first answered call -
-and the run stops on an indirect branch in a body the engine did not name, at code offset 36. Nine
-call targets are translated and one supervisor call is answered. Nothing has printed anything yet.
+thread pointer, `__init_tp` gets its `set_tid_address` answered, the indirect branch dispatches, and
+the run stops on a guest fault whose address the engine did not report. Ten call targets are
+translated and one supervisor call is answered. Nothing has printed anything yet.
 
 ## Not claimed
 
