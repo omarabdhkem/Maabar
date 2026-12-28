@@ -1,7 +1,8 @@
-# State, 28 December 2026, 07:00 EET
+# State, 28 December 2026, 08:05 EET
 
-Where this repository is, what is waiting, and what the next person should do first. Written at the
-end of an overnight run; every number here was measured on the head named beside it.
+Where this repository is, what is waiting, and what the next person should do first. Written during
+an overnight run on `milestone-10-syscall-table`; every number here was measured on the head named
+beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
 
@@ -16,6 +17,10 @@ README.
 
 ## Branches
 
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `f876a93`,
+  pinning the engine at `4761edf`. 89 tests, fmt and clippy clean by exit status. It is the one that
+  carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
+  and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
   probe script, and the refusal fixture moved off `ADR` because `ADR` decodes now. 52 tests, fmt and
   clippy clean. It is not merged because the image still does not print, and the pin is the one
@@ -113,98 +118,72 @@ the SIMD&FP load/store):
 maabar: memset refused by the engine at 0x264ba4: unsupported ARM64 instruction 0xad010000 at code offset 116
 ```
 
-Bytes at file offset `0x54ba4` are `00 00 01 ad`, family "loads and stores", class bits 31..21 =
-`10101101000` - the largest refused class in the image, 272 words, first example `0xad018500` at
-`0x00225150`. The mnemonic is not named here because no AArch64 disassembler is available in this
-environment and a mnemonic written from memory is not evidence. Census at this head: 4263 bodies,
+At `4761edf` it is the same word at the same address, and it is the wall this branch waits on. The
+bytes at file offset `0x54ba4` are `00 00 01 ad`, family "loads and stores", class bits 31..21 =
+`10101101000` - the largest refused class in the image, 272 words, 151 distinct, first example
+`0xad018500` at `0x00225150`, so one decode covers all of them. The word before it, `0x264ba0` =
+`0x3d800400`, decodes now - it was the wall at `aff6bca` - so that form is behind us and this one is
+what the body needs next. The mnemonic is not named here: there is no AArch64 disassembler in this
+environment, and a mnemonic written from memory is not evidence. Census at this head: 4263 bodies,
 74230 words, 3485 refused (4.69%), 123 classes, against 5971 (8.04%) at `faee369`.
-
-**What the anomaly was, for the record.** A fixture that makes six calls in a row and exits with the sum of
-their answers works. A fixture that calls `mmap` and then stores and loads through the mapping
-(`/tmp/cand/mmapmin.elf`, 13 instructions, two `svc #0`) does not: the run reports the *second* call
-as `mmap` again with `X8` still holding 222, as if the instructions between the two `svc`s were
-skipped, and then faults. A shorter version with only three instructions after the `mmap` works and
-returns the mapped address. So the shape is "a resumed body with several instructions after the call",
-and it is not yet established whether the engine is skipping them or the emulator is resuming
-somewhere it should not. That is the first thing the next run should settle.
 
 ## What is next, in order
 
-1. **The syscall handlers, with a fixture each** - see item 3 below, which is now unblocked.
-2. **The structures those calls fill are already written down** in `crates/maabar-core/src/layout.rs`:
-   `struct stat` (128 bytes, the kernel's `asm-generic` offsets, with the URL of the header it was
-   taken from), `struct utsname` (6 x 65), `struct timespec` and `struct iovec`. Each is a list of
-   fields with explicit offsets, and the tests assert the size, every offset a consumer reads, and
-   that the fields tile the structure with no gap. They were written before the handlers on purpose:
-   a wrong layout reads as data and misleads every consumer, and it needs no run to get right.
-3. **`openat`, `read`, `close`, `lseek`, `fcntl`, `uname`, `fstat` handlers.** None of them is in the table
-   yet, and each needs the same two things the calls in milestone 10 got: an answer that is true, and
-   a guest fixture that proves the guest continued with it in `X0`. A descriptor that holds a real
-   file is the cheap part — `FileDescriptors` has a slot a `std::fs::File` can sit in — and `fstat`
-   is the one to be careful with: a `struct stat` filled in wrongly is a lie that reads as data.
-4. **Then the pin.** `engine-main-faee369` moves the pin; it is unmerged until the image gets
-   somewhere, so that main never claims more than it does.
+1. **The pair decode, then whatever the run hits next.** The image stops on the first word the engine
+   cannot decode, so each batch buys exactly the distance to the next one, and
+   `scripts/probe-real-image.sh` names it in one command.
+2. **The calls the run has not reached yet.** The startup path's calls are audited in
+   `docs/IMAGE.md`. `tgkill` is the one that refuses by number, deliberately: there is no signal
+   delivery here to promise.
+3. **Then the pin moves and this branch merges.** `main` stays where it is until the image prints, so
+   that it never claims more than it does.
 
 ## Waiting on the engine
 
-The integer load/store batch (unscaled, register-offset, pre/post-index) — see the wall below. The
-`ADR` and extended-register `ADD` gaps are closed, and the entry-SP setter exists, so the block can
-go back inside the stack when someone spends the hour on it: the change is to place the block at
-`stack_top - ENTRY_BLOCK_SIZE` again, set the memory's stack pointer to the block, and keep the
-invariant test (`space.stack_pointer() == space.memory().stack_pointer()`) as it is.
+The SIMD&FP load/store pair class at `0x264ba4` - see the wall above. It is the one thing between
+this emulator and the first bytes out of a real image: the run gets no further than its first entry
+into the engine until that word decodes. In the executable segments of this image the class is 272
+words, 151 distinct, so it is one decode to check against 151 instances rather than one word.
 
-## The wall, with the bytes
-
-`main` pins the engine's own main, `faee369`, which carries `X31`, the extended-register `ADD`, the
-fault address and the entry-SP setter. The 5.1 MB static musl image runs through `_start`, through
-`__libc_start_main`, and stops inside `__init_libc`:
-
-```text
-maabar: __init_libc refused by the engine at 0x25e2c0: unsupported ARM64 instruction 0x385ff001 at code offset 236
-```
-
-The bytes at `0x25e2c0`, read from the image at file offset `0x4e2c0`:
-
-```text
-01 f0 5f 38        -> word 0x385ff001
-```
-
-Fields: size (bits 31-30) = 0, bits 29-27 = `111`, V = 0, bits 25-24 = `00`, bits 11-10 = `00`,
-imm9 = -1, Rn = x0, Rt = x1: the load/store unscaled immediate group at byte size, which is what a
-byte-at-a-time string scan emits.
+The `ADR`, extended-register `ADD` and integer load/store batches are closed. The entry-SP setter
+exists, so the entry block can go back inside the stack when someone spends the hour on it: the
+change is to place the block at `stack_top - ENTRY_BLOCK_SIZE` again, set the memory's stack pointer
+to the block, and keep the invariant test (`space.stack_pointer() == space.memory().stack_pointer()`)
+as it is.
 
 ## The census, and the command that keeps it current
 
-`scripts/probe-real-image.sh [image]` prints the census and then where the run stops, so one
-command answers "how far does it get now" after every engine change. On `faee369`:
+`scripts/probe-real-image.sh [image]` prints the census and then where the run stops, so one command
+answers "how far does it get now" after every engine change. On `4761edf`:
 
 ```text
-1008 bodies, 74226 words, 5971 refused (8.04%), 3475 distinct word(s), 147 class(es)
-  3067  loads and stores
+4263 bodies, 74230 words, 3485 refused (4.69%), 2000 distinct word(s), 123 class(es)
   1133  data processing (immediate)
-   968  data processing (SIMD and FP)
+  1013  loads and stores
    648  data processing (register)
+   536  data processing (SIMD and FP)
     72  branch, exception or system
     72  data processing (register), register X31
     11  unallocated or reserved
 ```
 
 A word in a body can be a literal pool rather than an instruction, so the census is a list of
-candidate walls, not a proof of them: the run is what decides.
+candidate walls, not a proof of them: the run is what decides. What a run costs at this head - the
+layout, run and census times, and the counts the emulator keeps - is in `docs/IMAGE.md`, measured by
+`scripts/measure-image.sh`.
 
 ## How far the real image gets
 
-It is the first time any of this has run a real image into libc: `_start` completes, the argument
-block is read, `__libc_start_main` is entered, and the run stops nine instructions later than it
-did before the extended-register fix. No libc code has been executed to completion and nothing has
-printed anything yet.
+`_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
+and the run stops in `memset` at `0x264ba4`, on its first entry into the engine. Four call targets
+are translated before that and no supervisor call is answered. Nothing has printed anything yet.
 
 ## Not claimed
 
-The emulator answers the calls in the table above and no others; there is no `open`, `read` or
-`close`, no page table, no threads, and a call through a bare register is refused by design. The
-argument block's `envp` is empty: the emulator does not pass the caller's environment and does not
-pretend to. The engine reports the kind and the immediate of an exception but not its address, so the
+The emulator answers the calls in the table above and no others; no path names anything here, so
+`openat` is `ENOENT` for every path and `read` is end of file, and there is no page table, no
+threads, and a call through a bare register is refused by design. The argument block's `envp` is
+empty: the emulator does not pass the caller's environment and does not pretend to. The engine reports the kind and the immediate of an exception but not its address, so the
 emulator identifies which supervisor call ran by matching the word and, when several bodies carry it,
 by replaying the chain from the entry state with a marker on each candidate.
 
