@@ -214,6 +214,8 @@ are translated before that and no supervisor call is answered. Nothing has print
 
 ## Not claimed
 
+**A refusal is attributed only as far as the engine's error goes.** An unsupported instruction names its word, and the word identifies its bodies, so the report names the body and the guest address. An unsupported register and a call through a register name only a byte offset, which matches every body long enough to hold it - thousands in this image - so the report gives the offset and says the engine named no body rather than naming the first body in the list. The fix belongs on the engine side: an error carrying the body's address, or the instruction's guest address, would let both sides stop guessing.
+
 The emulator answers the calls in the table above and no others; no path names anything here, so
 `openat` is `ENOENT` for every path and `read` is end of file, and there is no page table, no
 threads, and a call through a bare register is refused by design. The argument block's `envp` is
