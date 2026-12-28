@@ -474,8 +474,8 @@ impl Image {
     }
 }
 
-/// Split a body after every instruction that leaves translated code and comes
-/// back, so the instruction after it is an address the code map names.
+/// Split a body at every point another body has to start, so that a resumed guest
+/// and a branching one both land on an address the code map names.
 ///
 /// A supervisor call is a place the guest leaves translated code and comes back:
 /// the engine surfaces the instruction and reports no address, and the emulator
@@ -488,14 +488,7 @@ impl Image {
 /// offset into it, which is also what a refusal report wants to say: a segment is
 /// still part of the function it came from.
 fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<FunctionBody> {
-    let mut starts = vec![0usize];
-    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let word = u32::from_le_bytes(*chunk);
-        let after = (index + 1) * 4;
-        if (is_exception(word) || is_call(word)) && after < bytes.len() {
-            starts.push(after);
-        }
-    }
+    let starts = split_points(&bytes);
     if starts.len() == 1 {
         return vec![FunctionBody {
             name: name.to_owned(),
@@ -518,6 +511,58 @@ fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<Function
         });
     }
     segments
+}
+
+/// Every offset inside a body where a new body has to start.
+///
+/// Two things need one: the entry, and the instruction after anything that leaves
+/// translated code and comes back - a supervisor call, a `BL`, a `BLR` - because
+/// the emulator resumes there and the engine enters only a body start.
+///
+/// A branch target is deliberately *not* one, and the measurements behind that are
+/// in STATE.md: splitting at a target makes the backend refuse the branch ("branch
+/// target address ... was not emitted"), and splitting *after* a conditional branch
+/// leaves the fallthrough running off the end of a body, which is a guest fault.
+/// Both edges of a conditional branch have to stay inside one body, so a body can
+/// only be split where the code does not branch across the split - which a
+/// supervisor call in the middle of a function does.
+fn split_points(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*chunk);
+        let after = (index + 1) * 4;
+        if (is_exception(word) || is_call(word)) && after < bytes.len() {
+            starts.push(after);
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+/// The address a direct branch names, when `word` is one.
+///
+/// It is here because the loader has to know what a branch is even though it does
+/// not split at one: the tests use it to check that the bodies a fixture produces
+/// are the ones the measurement in STATE.md describes.
+#[allow(dead_code)]
+fn branch_target(word: u32, at: u64) -> Option<u64> {
+    // A field is a two's complement displacement in instructions; sign-extending
+    // it from its own width is the whole of the arithmetic.
+    let displacement = |field: u32, bits: u32| -> i64 {
+        let shift = 32 - bits;
+        ((field << shift) as i32 >> shift) as i64
+    };
+    let offset = if word & 0x7c00_0000 == 0x1400_0000 {
+        displacement(word & 0x03ff_ffff, 26) * 4 // B
+    } else if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
+        displacement((word >> 5) & 0x7ffff, 19) * 4 // B.cond, CBZ, CBNZ
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        displacement((word >> 5) & 0x3fff, 14) * 4 // TBZ, TBNZ
+    } else {
+        return None;
+    };
+    Some((at as i64 + offset) as u64)
 }
 
 /// Whether a word is one of the three exception instructions the engine
