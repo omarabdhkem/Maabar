@@ -185,25 +185,22 @@ What would close it: the guest address of the exception instruction in `GuestCon
 can continue at the instruction after the `svc`. With those two, the syscall table becomes a
 table rather than a boundary.
 
-## 10. The runtime translates direct calls on demand, and refuses a bare register target
+## 10. The runtime: what it needs from the loader, measured
 
 `TranslationRuntime` translates a call target when it first executes and keeps the chain in one
-host frame. Measured on this repository's fixtures, through the runtime directly:
+host frame. Three properties land on the caller, and all three were measured on this repository's
+fixtures rather than read off the engine:
 
-- A direct call that leaves the body needs no help from the loader: a map of whole bodies, with
-  no split at the call site, runs `sum_bl` to 55 in one translation. The engine follows the
-  call's continuation itself.
-- A call through a register is refused at translation whether or not the runtime is used:
-  `IndirectCall { mnemonic: BLR, register: 2, offset: 16 }`, fault 3, and nothing translated. The
-  engine resolves an indirect call only from a slot the map recorded (`CodeMap::insert_slot`),
-  which is the PLT shape; a target that arrives in a bare register is refused by design.
-
-The second point corrects a claim worth writing down: adopting the runtime does not, by itself,
-make a function-pointer call run. It would remove the one-bad-word-stops-the-image problem, since
-call targets are translated only when they execute, and it would let a PLT-shaped call resolve.
-
-One property of the runtime lands on the caller: `TranslationRuntime::call` sets the chain's step
-allowance itself (`context.steps = MAX_EXECUTION_STEPS`), so a caller-supplied budget cannot be
-honoured through it. The emulator's `run_image_with_budget` would have to go, or the dispatcher
-loop would have to be written on the caller's side against `runtime.entry`, which is `#[doc(hidden)]`
-test support.
+- **A direct call needs no help from the loader.** The dispatcher enters only an address the map
+  names as a body, and a caller returns into the middle of its own body, so the engine's own tests
+  build that split by hand. Measured, a map of whole bodies is enough: `sum_bl` runs to 55 in one
+  translation, the caller, callee and return inside one unit.
+- **A call through a register is refused unless the target comes from a slot the map recorded.**
+  The engine resolves the PLT shape (`adrp`, `add`, `ldr`, then a branch through the loaded
+  register) against `CodeMap::insert_slot`. Unbound, it refuses by the slot's address and says
+  lazy binding is not emulated. A target in a bare register is refused by design, so adopting the
+  runtime does not make a function pointer run.
+- **`TranslationRuntime::call` sets the chain's step allowance itself**
+  (`context.steps = MAX_EXECUTION_STEPS`), so a caller-supplied budget cannot be honoured through
+  it. Maabar's `run_image_with_budget` was removed rather than left as a parameter that does
+  nothing; the test `the_engine_sets_the_chain_allowance` records what the engine does instead.

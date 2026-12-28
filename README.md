@@ -66,12 +66,22 @@ Milestone 4: the syscall boundary.
 - Every other supervisor call is refused by number, because answering one means resuming the
   guest after it and the engine does not report where the instruction was.
 
-A program that needs a syscall other than `exit` still does not run, and an indirect call is
-refused at translation until the emulator adopts the engine's runtime.
+Milestone 5: the engine's runtime.
+
+- A run is a code map of the image's bodies and one entry address. The engine translates a call
+  target when the chain reaches it, so a body nothing reaches is never translated.
+- A call through a slot the loader bound resolves, which is the shape a PLT stub has;
+  `--slot SLOT=SYMBOL` is how the loader binds one.
+- The loader settles what a real symbol table asks for: one body per address, and a declared size
+  that stops where the next symbol starts. Without that the static musl image never reached the
+  engine.
+
+A program that needs a syscall other than `exit` still does not run, and a call through a bare
+register is still refused: the engine resolves an indirect call only from a slot it can see.
 `docs/ENGINE-FINDINGS.md` records what stops a real image, with the words and addresses
 measured.
 
-`docs/MILESTONE-1.md` to `docs/MILESTONE-4.md` have the milestones with their numbers,
+`docs/MILESTONE-1.md` to `docs/MILESTONE-5.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
 
@@ -90,10 +100,11 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the thirteen AArch64 test images
+./scripts/build-guest.sh          # the fourteen AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call
+./target/debug/maabar guest/bin/plt_call.elf --slot slot=accumulate   # a call through a slot
 ```
 
 ```text
