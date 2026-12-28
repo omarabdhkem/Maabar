@@ -43,7 +43,9 @@ pub struct Call {
 pub fn call(number: u64) -> Option<Call> {
     let name = match number {
         17 => "getcwd",
+        56 => "openat",
         62 => "lseek",
+        78 => "readlinkat",
         99 => "set_robust_list",
         160 => "uname",
         163 => "getrlimit",
@@ -308,7 +310,9 @@ pub fn answer(
         80 => Ok(Answer::Return(fstat(arguments, memory, process))),
         113 => Ok(Answer::Return(clock_gettime(arguments, memory))),
         135 => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
+        56 => Ok(Answer::Return(negated(ENOENT))),
         62 => Ok(Answer::Return(lseek(arguments, process))),
+        78 => Ok(Answer::Return(negated(ENOENT))),
         99 => Ok(Answer::Return(0)),
         160 => Ok(Answer::Return(uname(arguments, memory))),
         163 => Ok(Answer::Return(getrlimit(arguments, memory))),
@@ -396,6 +400,18 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
 /// asks about the device behind it is answered with `ENOTTY`, which is what Linux
 /// answers for a pipe, and that is a fact about this process rather than a
 /// placeholder.
+/// `openat(dirfd, path, flags, mode)`: there is no filesystem, and that is the
+/// answer.
+///
+/// `ENOENT` is what a process with no files gets, and it is true: no path names
+/// anything here. The alternative - handing back a descriptor on something the
+/// emulator invents, `/dev/null` included - would tell the guest it had opened a
+/// file it never had.
+///
+/// `readlinkat` is the same call for links: `/proc/self/exe` does not exist because
+/// there is no `/proc`, and a guest that asks what it was started as gets the same
+/// answer a process on a kernel without `/proc` gets.
+///
 /// `lseek(fd, offset, whence)`: a stream cannot be seeked, and says `ESPIPE`.
 ///
 /// That is the answer a pipe gives, and it is the true one here: the descriptors
@@ -1298,6 +1314,31 @@ mod tests {
             getrlimit(&[7, 0x30_0000, 0, 0, 0, 0], &mut memory),
             negated(EINVAL),
             "a resource this emulator does not model"
+        );
+    }
+
+    #[test]
+    fn a_path_names_nothing_because_there_is_no_filesystem() {
+        let (mut memory, mut process) = setup(b"");
+        assert_eq!(
+            answer(
+                56,
+                &[0xffff_ff9c, 0x1000, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ENOENT))),
+            "openat of any path"
+        );
+        assert_eq!(
+            answer(
+                78,
+                &[0xffff_ff9c, 0x1000, 0x1100, 64, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ENOENT))),
+            "readlinkat of any path"
         );
     }
 
