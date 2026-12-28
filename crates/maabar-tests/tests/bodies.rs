@@ -16,11 +16,34 @@ use translation_core::CodeMap;
 
 const CODE: [u8; 0x20] = [0xd6; 0x20]; // `ret` in every word
 
+/// `ret`, `svc #0`, `ret`, `brk #7`, `ret`, then `ret` to the end.
+const WITH_EXCEPTIONS: [u8; 0x20] = [
+    0xc0, 0x03, 0x5f, 0xd6, // ret
+    0x01, 0x00, 0x00, 0xd4, // svc #0
+    0xc0, 0x03, 0x5f, 0xd6, // ret
+    0xe0, 0x00, 0x20, 0xd4, // brk #7
+    0xc0, 0x03, 0x5f, 0xd6, // ret
+    0xc0, 0x03, 0x5f, 0xd6, //
+    0xc0, 0x03, 0x5f, 0xd6, //
+    0xc0, 0x03, 0x5f, 0xd6, //
+];
+
 fn code_load() -> Load<'static> {
     Load {
         vaddr: 0x2000,
         offset: 0x200,
         file_bytes: &CODE,
+        memory_size: 0x20,
+        flags: PF_R | PF_X,
+        align: 0,
+    }
+}
+
+fn exception_load() -> Load<'static> {
+    Load {
+        vaddr: 0x2000,
+        offset: 0x200,
+        file_bytes: &WITH_EXCEPTIONS,
         memory_size: 0x20,
         flags: PF_R | PF_X,
         align: 0,
@@ -120,4 +143,58 @@ fn an_image_with_aliases_and_wide_sizes_still_fits_the_code_map() {
     for body in &bodies {
         map.insert(body.address, body.bytes.clone()).expect("no overlap");
     }
+}
+
+#[test]
+fn a_body_is_split_after_every_exception_instruction() {
+    // A supervisor call is where the guest leaves translated code and comes
+    // back, and the engine enters only an address the map holds. So the
+    // instruction after each one starts a body of its own, named by its offset
+    // into the function it came from.
+    let bytes = elf_with_symbols(
+        0x2000,
+        &[exception_load()],
+        &[Sym {
+            name: "body",
+            value: 0x2000,
+            size: 0x20,
+        }],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    let segments: Vec<(String, u64, usize)> = bodies
+        .iter()
+        .map(|body| (body.name.clone(), body.address, body.bytes.len()))
+        .collect();
+    assert_eq!(
+        segments,
+        vec![
+            ("body".to_owned(), 0x2000, 0x8),
+            ("body+0x8".to_owned(), 0x2008, 0x8),
+            ("body+0x10".to_owned(), 0x2010, 0x10),
+        ],
+        "a boundary after each of the two exception instructions, and none elsewhere"
+    );
+    let mut map = CodeMap::new();
+    for body in &bodies {
+        map.insert(body.address, body.bytes.clone())
+            .unwrap_or_else(|error| panic!("{} at 0x{:x}: {error}", body.name, body.address));
+    }
+}
+
+#[test]
+fn a_body_with_no_exception_instruction_is_not_split() {
+    let bytes = elf_with_symbols(
+        0x2000,
+        &[code_load()],
+        &[Sym {
+            name: "plain",
+            value: 0x2000,
+            size: 0x20,
+        }],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    assert_eq!(bodies.len(), 1, "nothing to split at");
+    assert_eq!(bodies[0].bytes.len(), 0x20);
 }

@@ -422,15 +422,64 @@ impl Image {
                 })?
                 .to_vec();
             seen.push(symbol.value);
-            bodies.push(FunctionBody {
-                name: symbol.name.clone(),
-                address: symbol.value,
-                bytes,
-            });
+            bodies.extend(split_at_exceptions(&symbol.name, symbol.value, bytes));
         }
         bodies.sort_by_key(|body| body.address);
         Ok(bodies)
     }
+}
+
+/// Split a body after every exception instruction, so the instruction after one
+/// is an address the code map names.
+///
+/// A supervisor call is a place the guest leaves translated code and comes back:
+/// the engine surfaces the instruction and reports no address, and the emulator
+/// resumes the guest at the instruction after it. Resuming means entering the
+/// engine at an address, and the engine enters only an address the map holds, so
+/// the boundary has to be there before the run rather than inserted afterwards,
+/// when the body it belongs to is already in the map.
+///
+/// The first segment keeps the symbol's name and the rest are named by their
+/// offset into it, which is also what a refusal report wants to say: a segment is
+/// still part of the function it came from.
+fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<FunctionBody> {
+    let mut starts = vec![0usize];
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*chunk);
+        let after = (index + 1) * 4;
+        if is_exception(word) && after < bytes.len() {
+            starts.push(after);
+        }
+    }
+    if starts.len() == 1 {
+        return vec![FunctionBody {
+            name: name.to_owned(),
+            address,
+            bytes,
+        }];
+    }
+    let mut segments = Vec::with_capacity(starts.len());
+    for (position, start) in starts.iter().copied().enumerate() {
+        let end = starts.get(position + 1).copied().unwrap_or(bytes.len());
+        let segment = bytes[start..end].to_vec();
+        segments.push(FunctionBody {
+            name: if start == 0 {
+                name.to_owned()
+            } else {
+                format!("{name}+0x{start:x}")
+            },
+            address: address + start as u64,
+            bytes: segment,
+        });
+    }
+    segments
+}
+
+/// Whether a word is one of the three exception instructions the engine
+/// surfaces: `SVC`, `BRK` and `HLT`, immediate included.
+fn is_exception(word: u32) -> bool {
+    const MASK: u32 = 0xffe0_001f;
+    matches!(word & MASK, 0xd400_0001 | 0xd420_0000 | 0xd440_0000)
 }
 
 /// Read the `PT_TLS` header into the template a loader copies per thread.
