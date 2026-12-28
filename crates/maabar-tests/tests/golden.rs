@@ -75,7 +75,7 @@ fn compare(name: &str, path: &Path, required: bool) {
     let Ok(bytes) = std::fs::read(path) else {
         assert!(
             !required,
-            "the image at {} is part of this repository, so it has to be there",
+            "the image at {} is built by scripts/build-guest.sh, like every other \n             fixture, so the suite has to have run it first",
             path.display()
         );
         eprintln!(
