@@ -2,15 +2,18 @@
 
 use std::process::ExitCode;
 
-use maabar_core::{run_image, Image};
+use maabar_core::{
+    run_image, AddressSpace, Fault, Image, MaabarError, RegionKind,
+};
 
 const USAGE: &str = "\
-usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL]...
+usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL]... [--layout]
 
 Runs the image's function bodies as one translation unit through the engine.
 With no --entry, the image's own entry point is used. --arg and --arg-symbol
 fill X0..X5 in the order they appear, up to six: --arg-symbol resolves a name
-from the image's own symbol table, the way a loader hands a guest an address.";
+from the image's own symbol table, the way a loader hands a guest an address.
+--layout prints the address space the image produces and does not run it.";
 
 enum Argument {
     Value(u64),
@@ -21,6 +24,7 @@ fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
     let mut image_path = None;
     let mut entry = None;
+    let mut layout = false;
     let mut pending: Vec<Argument> = Vec::new();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -49,6 +53,7 @@ fn main() -> ExitCode {
                     None => return fail("--arg-symbol needs a symbol name"),
                 }
             }
+            "--layout" => layout = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -69,6 +74,12 @@ fn main() -> ExitCode {
         Ok(image) => image,
         Err(error) => return fail(&format!("{image_path}: {error}")),
     };
+    if layout {
+        return match print_layout(&image) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&format!("{error}")),
+        };
+    }
     let mut registers = [0u64; 6];
     for (index, argument) in pending.into_iter().enumerate() {
         registers[index] = match argument {
@@ -105,8 +116,56 @@ fn main() -> ExitCode {
         }
         maabar_core::Backend::Interpreter => println!("backend interpreter"),
     }
+    if let Some(fault) = run.guest_fault {
+        println!("{fault}");
+    } else if run.fault == Fault::GuestFault {
+        println!("guest fault, address not located");
+    }
     println!("x0 = {}", run.x0);
     ExitCode::SUCCESS
+}
+
+fn print_layout(image: &Image) -> Result<(), MaabarError> {
+    let space = AddressSpace::from_image(image)?;
+    let layout = space.layout();
+    println!("entry 0x{:x}", layout.entry);
+    for region in &layout.regions {
+        match region.kind {
+            RegionKind::Image => println!(
+                "  image 0x{:08x}..0x{:08x} {} {:>6} byte(s), segment(s) {}",
+                region.base,
+                region.end(),
+                region.permissions(),
+                region.size,
+                region
+                    .segments
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            RegionKind::Stack => println!(
+                "  stack 0x{:08x}..0x{:08x} {} {:>6} byte(s), sp 0x{:x}",
+                region.base,
+                region.end(),
+                region.permissions(),
+                region.size,
+                layout.stack_top
+            ),
+        }
+    }
+    println!(
+        "  guard 0x{:08x}..0x{:08x} unmapped",
+        layout.guard_base,
+        layout.guard_base + layout.guard_size
+    );
+    if layout.merged > 0 {
+        println!(
+            "  {} segment(s) overlapped an earlier segment and were merged into it",
+            layout.merged
+        );
+    }
+    Ok(())
 }
 
 fn fail(message: &str) -> ExitCode {
