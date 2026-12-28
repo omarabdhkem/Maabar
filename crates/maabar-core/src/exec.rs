@@ -510,29 +510,7 @@ pub fn run_image_watching(
                         continue;
                     }
                     Err(Unanswered { number, detail }) => {
-                        // A run that stops here has already answered calls, and
-                        // what it wrote is the one fact a stop must not hide.
-                        if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
-                            let numbers: Vec<String> = syscall_log
-                                .iter()
-                                .map(|record| record.number.to_string())
-                                .collect();
-                            eprintln!(
-                                "syscalls answered before the unanswered call: {} ({})",
-                                syscall_log.len(),
-                                numbers.join(", ")
-                            );
-                            for record in syscall_log.iter().filter(|record| record.number == 64) {
-                                eprintln!(
-                                    "  write({}, {:#x}, {:#x}) -> {:#x}",
-                                    record.arguments[0],
-                                    record.arguments[1],
-                                    record.arguments[2],
-                                    record.result
-                                );
-                            }
-                        }
-                        // A stop must not hide what the guest wrote. The run
+                        // A stop must not hide what the guest wrote: the run
                         // ends on an unanswered call rather than on a report, so
                         // the collected output goes to the sink here, with its
                         // length on stderr, instead of being dropped with the
@@ -550,6 +528,30 @@ pub fn run_image_watching(
                             if !process.io.err.is_empty() {
                                 let _ = std::io::stderr().write_all(&process.io.err);
                                 let _ = std::io::stderr().flush();
+                            }
+                        }
+                        // A run that stops here has already answered calls, and
+                        // the last few of them are what says where the guest was
+                        // and what it had just asked for. Reported by default: a
+                        // stop is the normal end of a run at this stage, and a
+                        // stop that hides its own history costs a second run to
+                        // read.
+                        {
+                            const SHOWN: usize = 8;
+                            let first = syscall_log.len().saturating_sub(SHOWN);
+                            eprintln!(
+                                "the last {} call(s) answered before the stop, oldest first:",
+                                syscall_log.len() - first
+                            );
+                            for record in &syscall_log[first..] {
+                                eprintln!(
+                                    "  {}({:#x}, {:#x}, {:#x}) -> {:#x}",
+                                    record.number,
+                                    record.arguments[0],
+                                    record.arguments[1],
+                                    record.arguments[2],
+                                    record.result
+                                );
                             }
                         }
                         return Err(MaabarError::UnimplementedSyscall {
