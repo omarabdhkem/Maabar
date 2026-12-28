@@ -1076,6 +1076,7 @@ fn brk(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) ->
 /// than faked, because a guest that maps a file expects its contents.
 fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
     const MAP_ANONYMOUS: u64 = 0x20;
+    const MAP_FIXED: u64 = 0x10;
     let (hint, length, _protection, flags, _fd, offset) = (
         arguments[0],
         arguments[1],
@@ -1099,8 +1100,31 @@ fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
         }
         address
     };
-    let pages = vec![0u8; length as usize];
-    if memory.map_region(address, pages).is_err() {
+    // `MAP_FIXED` replaces whatever is at the address rather than failing on it:
+    // a kernel unmaps the range first, and a program that maps over its own heap
+    // is doing something a kernel allows. Without it the address is only a hint,
+    // so a mapping that will not fit there falls back to an address that will.
+    let fixed = flags & MAP_FIXED != 0;
+    let mut pages = vec![0u8; length as usize];
+    if fixed {
+        let mut page = address;
+        while page < address + length {
+            let _ = memory.unmap(page, PAGE_SIZE as usize);
+            page += PAGE_SIZE;
+        }
+    } else if memory.map_region(address, std::mem::take(&mut pages)).is_err() {
+        let Some(fallback) = process.mapping_top.checked_sub(length) else {
+            return negated(ENOMEM);
+        };
+        if fallback < process.heap_start || memory.map_region(fallback, pages).is_err() {
+            return negated(ENOMEM);
+        }
+        if fallback == process.mapping_top.saturating_sub(length) {
+            process.mapping_top = fallback;
+        }
+        return fallback;
+    }
+    if fixed && memory.map_region(address, pages).is_err() {
         return negated(ENOMEM);
     }
     if address == process.mapping_top.saturating_sub(length) {
