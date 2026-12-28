@@ -389,6 +389,21 @@ fn a_compare_branch_reaches_an_address_inside_another_body() {
 }
 
 #[test]
+fn a_target_only_a_branch_from_another_body_reaches_is_emitted() {
+    // The body that holds the target starts at an unconditional branch, so
+    // walking forward from its first instruction never arrives at the target.
+    // The branch naming it comes from the other side of the supervisor call, and
+    // that is the only way in. Seeding the block starts at the body's first
+    // instruction alone leaves the target without a block start of its own, and
+    // the run is refused with "branch target address ... was not emitted"; this
+    // fixture did exactly that on Barzek a606974, which is what makes it a test.
+    let image = image("branch_after_branch");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.exit, Some(5), "the branch reached its target");
+    assert_eq!(run.syscalls, 1, "the exit, and nothing before it");
+}
+
+#[test]
 fn the_entry_block_hands_the_guest_an_auxiliary_vector_it_can_read() {
     // The values below are what the guest printed after walking the vector
     // itself, not what the loader believes it wrote: the fixture reads `argc`,
