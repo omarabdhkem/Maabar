@@ -16,6 +16,8 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 /// Program header type for a loadable segment.
 const PT_LOAD: u32 = 1;
+/// Program header type for the thread-local storage image.
+const PT_TLS: u32 = 7;
 /// Section header type for the static symbol table.
 const SHT_SYMTAB: u32 = 2;
 /// `STT_FUNC` in the low nibble of `st_info`.
@@ -96,6 +98,24 @@ pub enum ElfError {
         /// `e_entry` in the header.
         entry: u64,
     },
+    /// The thread-local storage image is not something a loader can copy.
+    #[error(
+        "thread-local storage is unusable: {file_size} file byte(s), {memory_size} in memory, alignment 0x{align:x}"
+    )]
+    BadThreadLocalStorage {
+        /// `p_filesz` of the `PT_TLS` header.
+        file_size: u64,
+        /// `p_memsz` of the `PT_TLS` header.
+        memory_size: u64,
+        /// `p_align` of the `PT_TLS` header.
+        align: u64,
+    },
+    /// More than one `PT_TLS` header is present.
+    #[error("the image carries {count} thread-local storage headers, at most one is allowed")]
+    DuplicateThreadLocalStorage {
+        /// How many were seen.
+        count: usize,
+    },
 }
 
 /// One loadable segment of the image.
@@ -141,6 +161,25 @@ pub struct FunctionBody {
     pub bytes: Vec<u8>,
 }
 
+/// The image of a thread's initial thread-local storage.
+///
+/// The bytes live inside a loadable segment at [`Self::address`]; this is the
+/// template a loader copies into each thread's own block, not the block itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadLocalStorage {
+    /// Guest address the initialisation image is linked at.
+    pub address: u64,
+    /// Bytes the file supplies.
+    pub file_size: u64,
+    /// Size of the block each thread needs, which is what the file supplies
+    /// plus the zero-filled tail.
+    pub memory_size: u64,
+    /// Required alignment of the block.
+    pub align: u64,
+    /// The initialisation bytes, `file_size` long.
+    pub bytes: Vec<u8>,
+}
+
 /// A loaded guest image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
@@ -150,6 +189,8 @@ pub struct Image {
     pub segments: Vec<Segment>,
     /// Symbols from the static symbol table.
     pub symbols: Vec<Symbol>,
+    /// The thread-local storage image, when the image declares one.
+    pub tls: Option<ThreadLocalStorage>,
 }
 
 impl Image {
@@ -195,6 +236,7 @@ impl Image {
         let shnum = u16_at(bytes, 60)? as usize;
 
         let mut segments = Vec::new();
+        let mut tls = None;
         for index in 0..phnum {
             let base = phoff
                 .checked_add(index * phentsize)
@@ -203,6 +245,13 @@ impl Image {
                 })?;
             let header = slice(bytes, base, 56)?;
             let kind = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
+            if kind == PT_TLS {
+                if tls.is_some() {
+                    return Err(ElfError::DuplicateThreadLocalStorage { count: 2 });
+                }
+                tls = Some(read_thread_local_storage(bytes, header)?);
+                continue;
+            }
             if kind != PT_LOAD {
                 continue;
             }
@@ -282,6 +331,7 @@ impl Image {
             entry,
             segments,
             symbols,
+            tls,
         })
     }
 
@@ -364,6 +414,29 @@ impl Image {
         bodies.sort_by_key(|body| body.address);
         Ok(bodies)
     }
+}
+
+/// Read the `PT_TLS` header into the template a loader copies per thread.
+fn read_thread_local_storage(bytes: &[u8], header: &[u8]) -> Result<ThreadLocalStorage, ElfError> {
+    let offset = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+    let address = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
+    let file_size = u64::from_le_bytes(header[32..40].try_into().expect("8 bytes"));
+    let memory_size = u64::from_le_bytes(header[40..48].try_into().expect("8 bytes"));
+    let align = u64::from_le_bytes(header[48..56].try_into().expect("8 bytes"));
+    if file_size > memory_size || (align > 1 && !align.is_power_of_two()) {
+        return Err(ElfError::BadThreadLocalStorage {
+            file_size,
+            memory_size,
+            align,
+        });
+    }
+    Ok(ThreadLocalStorage {
+        address,
+        file_size,
+        memory_size,
+        align,
+        bytes: slice(bytes, offset as usize, file_size as usize)?.to_vec(),
+    })
 }
 
 /// Reject a loadable segment the kernel would also reject: an alignment that
