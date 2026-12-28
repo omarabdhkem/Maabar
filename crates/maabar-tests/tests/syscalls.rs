@@ -59,6 +59,21 @@ fn writev_assembles_buffers_that_live_in_two_different_regions() {
 }
 
 #[test]
+fn bytes_written_from_a_function_called_at_exit_still_come_out() {
+    // The shape libc uses once it decides stdout is not a terminal: the write
+    // happens at the flush, several frames deep and after everything else. Six
+    // calls unwind before the bytes leave, and the exit is `exit_group`.
+    let image = Image::parse(&guest("write_at_exit")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.stdout, b"late\n", "the bytes, from the nested call");
+    assert_eq!(
+        run.syscalls, 2,
+        "the write and the exit, and nothing before them"
+    );
+    assert_eq!(run.exit, Some(0));
+}
+
+#[test]
 fn the_descriptor_table_closes_duplicates_and_reports_its_streams() {
     // Seven calls in a row: close(2), a write to the closed descriptor that must
     // be EBADF, dup(1) into the free slot, a write through it that must reach
