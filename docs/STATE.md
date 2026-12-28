@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:16 EET
+# State, 28 December 2026, 11:19 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `0c8f0ba`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `e4d50a2`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `0c8f0ba`,
-  pinning the engine at `663fb56`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `e4d50a2`,
+  pinning the engine at `23f84a8`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -239,8 +239,20 @@ libc_start_main_stage2 -> __libc_start_init
 `__libc_start_init` is 64 bytes and its job is to call the init array, through `blr x0` at
 `0x25e3d8`. Translated on its own the half the loader makes after the `bl` refuses with
 `indirect call BLR through X0 at code offset 20`; the run does not report that refusal, it reports a
-guest fault with no address. A `blr` that is refused alone and fatal inside a unit is the difference
-to chase, and `fault_address_valid` is still clear for this fault even at `663fb56`. Census at this head: 4263 bodies, 74230 words, 2681 refused
+guest fault with no address. A `blr` that is refused alone and fatal inside a unit was the difference
+to chase, and `23f84a8` closes it: the `blr` stores the next instruction's address in `X30` and hands
+the register to the dispatcher.
+
+With that, musl's startup runs. `__libc_start_init` calls the init array, and the run stops inside the
+program's own `main`:
+
+```text
+maabar: main refused word 0x93407c02 at +12 (guest 0x224b64): unsupported ARM64 instruction 0x93407c02 at code offset 12
+```
+
+That word is the one the census has carried all night as "0x93407c02, first at 0x224b64, in main" -
+class `10010011010`, data processing (immediate), 97 words in the image. The remaining decode work is
+now between the run and the guest's own first statement rather than between it and libc. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -293,9 +305,10 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
 `memset` runs to the end of its loop, `static_init_tls` finishes, `__set_thread_area` writes the
-thread pointer, `__init_tp` gets its `set_tid_address` answered, the indirect branch dispatches, and
-the run stops on the fall-off-the-end guard after 553 executed instructions. Ten call targets are
-translated and one supervisor call is answered. Nothing has printed anything yet.
+thread pointer, `__init_tp` gets its `set_tid_address` answered, `__libc_start_init` calls the init
+array through a register, and the run stops twelve bytes into the program's own `main`, on
+`0x93407c02` at `0x224b64`. Twelve call targets are translated and one supervisor call is answered.
+Nothing has printed anything yet.
 
 ## Not claimed
 
