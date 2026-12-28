@@ -581,7 +581,12 @@ semantics.
 
 ### The reference interpreter is not an oracle for this image
 
-`--interpret` refuses `0x5ac00308` at code offset 228. That word is `rbit w8, w24`, and the whole
+At engine `38b14ff` the X31 refusals are gone and the interpreter stops on a word instead:
+`0x293f4d14` at offset 60 of body `0x2270e4`, which the decoder has no arm for. That body is one the
+run never enters - the translated run completes without it - so the oracle is still unit-granular:
+it compiles every body at once and stops on code the run would never execute.
+
+Earlier, at `24efc52`, `--interpret` refused `0x5ac00308` at code offset 228. That word is `rbit w8, w24`, and the whole
 data-processing (1 source) group is missing from the shared decoder, so `RBIT`, `REV16`, `REV`,
 `REV32`, `CLZ` and `CLS` are missing with it. The refusal is at compile time rather than at
 execution: the interpreter will not compile a unit that contains such a word anywhere, whether or
