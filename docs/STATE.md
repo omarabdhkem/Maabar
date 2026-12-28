@@ -623,6 +623,29 @@ Approximated, in the order of what it costs:
 - `mapping_top` only moves down, so an address freed by `munmap` is not reused by a later unhinted
   `mmap`.
 
+### The divergence report, and the one line it produces
+
+`--diverge` replays the last body the run entered on both paths. On the real image at `7b98529` it
+reports:
+
+```text
+divergence in body 0x25e904 at instruction 0: pc 0x25e904 word 0x2a1303e0
+  x30: translated 0x0 interpreted 0x25e904
+```
+
+`0x2a1303e0` is `orr w0, wzr, w19`, which writes `w0` and not `x30`. The engine's
+`first_divergence_against` seeds both sides from the same `BodySnapshot` registers (runtime.rs:197),
+so the two sides enter the body in identical states by construction and the difference has to come
+from the step itself. The one asymmetry is that the translated side is stepped through
+`TranslationRuntime::call`, which is a unit call and can set the link register, while the interpreter
+side is a single step. That is the current reading and it is not yet confirmed by a measurement: the
+check to make when the reference interpreter can compile the image again is whether the translated
+single step leaves `x30` at zero when the guest's own `x30` was not.
+
+Until then, a divergence at instruction 0 in `x30` alone should be read as a statement about the
+harness's call convention rather than about the guest, and not as evidence that the two backends
+disagree about an instruction.
+
 ## What is next, in order
 
 1. **The pair decode, then whatever the run hits next.** The image stops on the first word the engine
