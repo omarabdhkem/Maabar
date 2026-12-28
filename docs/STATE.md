@@ -1,4 +1,4 @@
-# State, 28 December 2026, 13:31 EET
+# State, 28 December 2026, 13:41 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table`; every number here was measured on the head named
@@ -60,28 +60,28 @@ saved frame pointer sits in the slot below it at `0x7ffeffffffb0` (`0x7ffeffffff
 the address of the saved-link-register half of a frame record, which is a structure a backtrace walker
 would legitimately point at, not a corrupted copy of anything.
 
-### The one open question
+### The open question is answered, and the bug is in this repository
 
-At the `ppoll` the guest has `X5 = 0` and `X19 = 0x7ffeffffffb8`, a stack address. The code at `0x25e2f4`
-is `add x5, sp, #72` and uses `x5` as the pollfd base two instructions later, and the loop at `0x25e358`
-uses `x19` as an index against the constant 24. Neither register holds what its code needs, both are wrong
-at the same point, and both are wrong immediately after a supervisor call.
+The register watch on `x19` settles it: the guest wrote `0x7ffeffffffb8` itself, at `0x240bf8`, which is
+`mov x19, x0` in `lang_start_internal`. And `x0` is right: `main` at `0x224b58` does `adr x8, -104`
+(the main function), `add x0, sp, #8` and `str x8, [sp, #8]` before `bl 0x240bc8`, so `x0` is the address of
+the slot holding the main function pointer. `lang_start_internal` saves its first argument in `x19`, exactly
+as the ABI says. Nothing is corrupted and no register is written one slot low.
 
-Evidence on each side:
+The fault is the **resume address after a supervisor call**. The ppoll this run makes goes through the
+trampoline: `poll` at `0x2616d0` puts 73 in `x0` and calls `0x265254`, which branches to `0x265230`, which
+rotates the arguments and executes `svc #0` at `0x26524c`. The instruction after it is `0x265250`. The
+harness resumed at `0x25e330` instead - the instruction after a different `svc #0`, at `0x25e32c`, inside the
+descriptor sanitiser. Everything after that point is code running in a context it never should have had: the
+sanitiser's loop at `0x25e358` uses `x19` as an index, and it was entered with `x19` still holding
+`lang_start_internal`'s saved argument. The walk from `0x7ffeffffffb8` to the end of the page, the two
+`openat` calls for `/dev/null`, and the fault at `stack_top + 0x1006` are all consequences.
 
-- **For the resume path.** The register file handed back at the resume is the one the guest had at the
-  call, field for field, for all four calls - so nothing is lost in transit on this side. But `x19` at the
-  `ppoll` is a frame address that no slot in either frame holds, and the only guest instructions that write
-  `x19` in `__init_libc` set it to its first argument, to an `auxv` type, or add eight to it. A value that
-  is an address, is not stored anywhere, and is not produced by the instructions between the call and the
-  use is the shape of a register reloaded from the wrong slot.
-- **For the guest.** Nothing on this side writes `x5` between the `add` and its use either, so the same
-  argument says the same thing about `x5`. If the engine can show a resumed block reloading guest registers
-  from its frame correctly, then the guest really did reach this code with both registers wrong, and the
-  question moves to what called it.
-
-The engine side has been asked for a direct test of add/sub immediate with `rn = 31` and of a resume across
-a supervisor call; nothing on this side can settle it.
+`locate` in `crates/maabar-core/src/exec.rs` is the cause: it replays from the entry state and stops at the
+first `svc` with the same immediate, and this image has many `svc #0` sites. It found one and returned it.
+The fix is to resume at the address the engine executed, and where the engine cannot supply it, to refuse
+the call rather than guess a resume point - a guessed resume runs plausible code, which is the most
+expensive kind of wrong.
 
 ### Reproducing the run
 

@@ -153,6 +153,12 @@ pub struct Run {
     /// was given and the value it returned. A memory call's request and its answer
     /// are what a reader needs to see whether an address came from the emulator.
     pub syscall_log: Vec<SyscallRecord>,
+    /// The last writes to the watched guest register, oldest first, each with the
+    /// guest `pc` that made it.
+    pub register_history: Vec<(u64, u64)>,
+    /// The same writes, split by the supervisor call that ended each window: entry
+    /// `n` holds what the guest wrote between call `n-1` and call `n`.
+    pub register_windows: Vec<Vec<(u64, u64)>>,
     /// The last stack-pointer writes the engine recorded, oldest first, each with
     /// the guest `pc` that made it. The newest entry is the instruction that left
     /// the pointer where the end of the run found it.
@@ -256,6 +262,27 @@ pub fn run_image_observed(
     trace: Option<usize>,
     peeks: &[u64],
 ) -> Result<Run, MaabarError> {
+    run_image_watching(image, entry_symbol, arguments, slots, trace, peeks, None)
+}
+
+/// Run an image with a watch on one guest register.
+///
+/// The engine records every write to that register with the guest `pc` that made it,
+/// which is the difference between a value the guest put somewhere and one this
+/// emulator put there for it.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn run_image_watching(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+    watched_register: Option<u8>,
+) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
@@ -276,10 +303,11 @@ pub fn run_image_observed(
 
     let mut space = AddressSpace::from_image(image)?;
     let map = code_map(&bodies, slots)?;
-    let runtime = TranslationRuntime::new(map);
+    let mut runtime = TranslationRuntime::new(map);
     if let Some(capacity) = trace {
         runtime.enable_trace(capacity);
     }
+    runtime.watch_register(watched_register);
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
     let mut registers = [0u64; 31];
     registers[..arguments.len()].copy_from_slice(&arguments);
@@ -312,6 +340,7 @@ pub fn run_image_observed(
     let mut steps = 0usize;
     let mut sp_by_entry: Vec<(u64, u64)> = Vec::new();
     let mut syscall_log: Vec<SyscallRecord> = Vec::new();
+    let mut register_windows: Vec<Vec<(u64, u64)>> = Vec::new();
     let mut engine_entries = 0usize;
     let mut exit = None;
     let mut exception = None;
@@ -369,6 +398,18 @@ pub fn run_image_observed(
                     attribute_exception(&bodies, ExceptionKind::SupervisorCall, immediate, located);
                 let arguments = arguments_of(&context);
                 let registers_before = context.registers;
+                // The watched register's writes since the last supervisor call, kept
+                // per call: a window between two calls is small enough to hold the
+                // write that matters, where one ring for the whole run is not.
+                let window = {
+                    // SAFETY: the runtime call above has returned, so no translation
+                    // is holding the memory.
+                    let memory = unsafe { &mut *context.memory };
+                    let history = memory.register_history();
+                    memory.clear_register_history();
+                    history
+                };
+                register_windows.push(window);
                 // The call's number is `X8` and its arguments are `X0..=X5`,
                 // which is where Linux takes them from. The memory the guest
                 // wrote is the memory the engine ran on, so a call reads what
@@ -493,6 +534,7 @@ pub fn run_image_observed(
         Vec::new()
     };
     let sp_history = space.memory().stack_pointer_history();
+    let register_history = space.memory().register_history();
 
     Ok(Run {
         entry,
@@ -514,6 +556,8 @@ pub fn run_image_observed(
         peeks,
         trace,
         sp_history,
+        register_history,
+        register_windows,
         syscall_log,
         engine_entries,
     })

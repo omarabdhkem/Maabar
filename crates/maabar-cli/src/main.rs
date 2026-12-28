@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_observed};
+use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_watching};
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
@@ -36,6 +36,7 @@ fn main() -> ExitCode {
     let mut layout = false;
     let mut stats = false;
     let mut trace = None;
+    let mut watch: Option<u8> = None;
     let mut peeks: Vec<u64> = Vec::new();
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
@@ -87,6 +88,13 @@ fn main() -> ExitCode {
                     Err(_) => return fail(&format!("`{value}` is not an address")),
                 },
                 None => return fail("--peek needs an address"),
+            },
+            "--watch" => match arguments.next() {
+                Some(value) => match value.parse::<u8>() {
+                    Ok(register) if register < 32 => watch = Some(register),
+                    _ => return fail(&format!("`{value}` is not a guest register 0..31")),
+                },
+                None => return fail("--watch needs a register number"),
             },
             "--layout" => layout = true,
             "--stats" => stats = true,
@@ -157,7 +165,15 @@ fn main() -> ExitCode {
         };
         slots.push((address, target));
     }
-    let run = match run_image_observed(&image, entry.as_deref(), registers, &slots, trace, &peeks) {
+    let run = match run_image_watching(
+        &image,
+        entry.as_deref(),
+        registers,
+        &slots,
+        trace,
+        &peeks,
+        watch,
+    ) {
         Ok(run) => run,
         Err(error) => {
             // A refused run still has a cost, and it is the one worth recording:
@@ -285,6 +301,21 @@ fn main() -> ExitCode {
             .collect();
         if !moved.is_empty() {
             eprintln!("  moved: {}", moved.join(", "));
+        }
+    }
+    for (index, window) in run.register_windows.iter().enumerate() {
+        if window.is_empty() {
+            continue;
+        }
+        eprintln!("watched register writes before call {index}:");
+        for (pc, value) in window {
+            eprintln!("  0x{pc:x} value=0x{value:x}");
+        }
+    }
+    if !run.register_history.is_empty() {
+        eprintln!("writes to the watched register, oldest first:");
+        for (pc, value) in &run.register_history {
+            eprintln!("  0x{pc:x} value=0x{value:x}");
         }
     }
     if !run.sp_history.is_empty() {
