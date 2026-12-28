@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:19 EET
+# State, 28 December 2026, 11:24 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `e4d50a2`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `94b871d`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `e4d50a2`,
-  pinning the engine at `23f84a8`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `94b871d`,
+  pinning the engine at `6a042f8`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -252,7 +252,18 @@ maabar: main refused word 0x93407c02 at +12 (guest 0x224b64): unsupported ARM64 
 
 That word is the one the census has carried all night as "0x93407c02, first at 0x224b64, in main" -
 class `10010011010`, data processing (immediate), 97 words in the image. The remaining decode work is
-now between the run and the guest's own first statement rather than between it and libc. Census at this head: 4263 bodies, 74230 words, 2681 refused
+now between the run and the guest's own first statement rather than between it and libc.
+
+`6a042f8` lowers the extend forms, main runs, and the run leaves it for the std runtime's lazy
+initialisation, where it stops on the image's first atomic:
+
+```text
+maabar: __aarch64_cas8_relax refused word 0xc8a07c41 at +12 (guest 0x26d0c4): unsupported ARM64 instruction 0xc8a07c41 at code offset 12
+```
+
+That word is the only member of its class in the image - bits 31..21 = `11001000101`, one word, one
+site. It is a compare-and-swap of eight bytes in a process with one thread, so there is no contention
+to model: either the compare matches and the swap happens, or the register reads back what was there. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -306,9 +317,9 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
 `memset` runs to the end of its loop, `static_init_tls` finishes, `__set_thread_area` writes the
 thread pointer, `__init_tp` gets its `set_tid_address` answered, `__libc_start_init` calls the init
-array through a register, and the run stops twelve bytes into the program's own `main`, on
-`0x93407c02` at `0x224b64`. Twelve call targets are translated and one supervisor call is answered.
-Nothing has printed anything yet.
+array through a register, `main` runs, and the run stops in `__aarch64_cas8_relax` at `0x26d0c4` on
+`0xc8a07c41`, the image's first atomic. Fourteen call targets are translated and one supervisor call
+is answered. Nothing has printed anything yet.
 
 ## Not claimed
 
