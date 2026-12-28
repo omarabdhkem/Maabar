@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:34 EET
+# State, 28 December 2026, 11:37 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `1097876`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `4949ed3`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `1097876`,
-  pinning the engine at `422e431`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `4949ed3`,
+  pinning the engine at `a73cc8a`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -287,7 +287,25 @@ and the thread pointer when a guest fault stops a run, and at this one `SP = 0` 
 `0x240c70`, where the guest computes `add x26, sp, #0x30` and gets `0x30`, it is zero. The only call
 between those two points is the `bl` at `0x240c54` to `__aarch64_cas8_relax`, which the trace shows
 entered and returned. So the fault is a data access at `0 + 0x40`, and what is wrong is what a call
-does to `SP`, not what the CAS wrote back. Census at this head: 4263 bodies, 74230 words, 2681 refused
+does to `SP`, not what the CAS wrote back.
+
+The stack pointer at each entry into the engine localises it (`Run::sp_by_entry`):
+
+```text
+entry 0: sp 0x7fff00000000 -> 0x7ffefffffe10
+entry 1: sp 0x7ffefffffe10 -> 0x0
+```
+
+The loss is inside the second entry, which carries the whole chain from the syscall return in
+`__init_tp` through `main` and `lang_start_internal`. The emulator cannot see inside it: one
+dispatcher entry carries a unit, and this unit chains sixteen bodies for two entries, so a sample
+"just before the `bl` at `0x240c54`" has no place to live on this side. Entered directly,
+`lang_start_internal` keeps its stack pointer (`0x7fff00000000 -> 0x7ffefffffec0`), so that unit
+alone does not zero it. Recording `SP` in the engine's body-entry trace, or a way to stop at a body
+and read the context, would turn the four-point question into one run.
+
+`--peek ADDRESS` reads eight bytes of guest memory when a run ends, and it settles the CAS: the slot
+at `0x28fa88` went from zero to one, so the compare matched and the store landed. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
