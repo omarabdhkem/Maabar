@@ -1,0 +1,292 @@
+//! The guest's structures, written as field offsets.
+//!
+//! A syscall that hands the guest a structure is a memcpy into guest memory, and
+//! the only thing that makes it right is the offset of every field. A Rust struct
+//! with `#[repr(C)]` would look like it does the job, but its layout is a fact
+//! about the host compiler and the guest's is a fact about the ABI: the two agree
+//! only by accident, and when they disagree the guest reads a number that is
+//! plausible and wrong.
+//!
+//! So every structure here is a list of fields with explicit offsets and sizes, and
+//! the tests assert the size and every offset, and that the fields tile the
+//! structure without a gap or an overlap.
+//!
+//! The AArch64 `struct stat` is the kernel's `asm-generic` one, which is what the
+//! `fstat` family fills in on this architecture
+//! (<https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/stat.h>).
+//! musl's `arch/aarch64/bits/stat.h` lists the same fields in the same order, with
+//! the times as `struct timespec`, which is the same bytes as the kernel's `long`
+//! plus `unsigned long` pair.
+
+/// One field of a guest structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    /// The name the header gives it.
+    pub name: &'static str,
+    /// Byte offset from the start of the structure.
+    pub offset: usize,
+    /// Width in bytes.
+    pub size: usize,
+}
+
+/// `struct timespec`: seconds and nanoseconds.
+pub const TIMESPEC_SIZE: usize = 16;
+/// `struct timespec` fields.
+pub const TIMESPEC: &[Field] = &[
+    Field {
+        name: "tv_sec",
+        offset: 0,
+        size: 8,
+    },
+    Field {
+        name: "tv_nsec",
+        offset: 8,
+        size: 8,
+    },
+];
+
+/// `struct stat`, 128 bytes on AArch64.
+pub const STAT_SIZE: usize = 128;
+/// `struct stat` fields.
+pub const STAT: &[Field] = &[
+    Field {
+        name: "st_dev",
+        offset: 0,
+        size: 8,
+    },
+    Field {
+        name: "st_ino",
+        offset: 8,
+        size: 8,
+    },
+    Field {
+        name: "st_mode",
+        offset: 16,
+        size: 4,
+    },
+    Field {
+        name: "st_nlink",
+        offset: 20,
+        size: 4,
+    },
+    Field {
+        name: "st_uid",
+        offset: 24,
+        size: 4,
+    },
+    Field {
+        name: "st_gid",
+        offset: 28,
+        size: 4,
+    },
+    Field {
+        name: "st_rdev",
+        offset: 32,
+        size: 8,
+    },
+    Field {
+        name: "__pad1",
+        offset: 40,
+        size: 8,
+    },
+    Field {
+        name: "st_size",
+        offset: 48,
+        size: 8,
+    },
+    Field {
+        name: "st_blksize",
+        offset: 56,
+        size: 4,
+    },
+    Field {
+        name: "__pad2",
+        offset: 60,
+        size: 4,
+    },
+    Field {
+        name: "st_blocks",
+        offset: 64,
+        size: 8,
+    },
+    Field {
+        name: "st_atim.tv_sec",
+        offset: 72,
+        size: 8,
+    },
+    Field {
+        name: "st_atim.tv_nsec",
+        offset: 80,
+        size: 8,
+    },
+    Field {
+        name: "st_mtim.tv_sec",
+        offset: 88,
+        size: 8,
+    },
+    Field {
+        name: "st_mtim.tv_nsec",
+        offset: 96,
+        size: 8,
+    },
+    Field {
+        name: "st_ctim.tv_sec",
+        offset: 104,
+        size: 8,
+    },
+    Field {
+        name: "st_ctim.tv_nsec",
+        offset: 112,
+        size: 8,
+    },
+    Field {
+        name: "__unused4",
+        offset: 120,
+        size: 4,
+    },
+    Field {
+        name: "__unused5",
+        offset: 124,
+        size: 4,
+    },
+];
+
+/// `struct utsname`: six names of 65 bytes each.
+pub const UTSNAME_SIZE: usize = 390;
+/// `struct utsname` fields.
+pub const UTSNAME: &[Field] = &[
+    Field {
+        name: "sysname",
+        offset: 0,
+        size: 65,
+    },
+    Field {
+        name: "nodename",
+        offset: 65,
+        size: 65,
+    },
+    Field {
+        name: "release",
+        offset: 130,
+        size: 65,
+    },
+    Field {
+        name: "version",
+        offset: 195,
+        size: 65,
+    },
+    Field {
+        name: "machine",
+        offset: 260,
+        size: 65,
+    },
+    Field {
+        name: "domainname",
+        offset: 325,
+        size: 65,
+    },
+];
+
+/// `struct iovec`: a guest address and a length.
+pub const IOVEC_SIZE: usize = 16;
+/// `struct iovec` fields.
+pub const IOVEC: &[Field] = &[
+    Field {
+        name: "iov_base",
+        offset: 0,
+        size: 8,
+    },
+    Field {
+        name: "iov_len",
+        offset: 8,
+        size: 8,
+    },
+];
+
+/// The field a name refers to.
+#[must_use]
+pub fn field<'a>(fields: &'a [Field], name: &str) -> Option<&'a Field> {
+    fields.iter().find(|field| field.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every field is inside the structure, no two overlap, and they cover it
+    /// completely: a gap would be a byte the guest reads that nobody wrote.
+    fn tiles(fields: &[Field], size: usize) {
+        let mut sorted: Vec<&Field> = fields.iter().collect();
+        sorted.sort_by_key(|field| field.offset);
+        let mut cursor = 0usize;
+        for field in sorted {
+            assert_eq!(
+                field.offset, cursor,
+                "{} starts at {} where the previous field ends at {cursor}",
+                field.name, field.offset
+            );
+            cursor += field.size;
+        }
+        assert_eq!(cursor, size, "the fields cover the structure exactly");
+    }
+
+    #[test]
+    fn stat_is_one_hundred_and_twenty_eight_bytes_with_the_kernels_offsets() {
+        assert_eq!(STAT_SIZE, 128);
+        tiles(STAT, STAT_SIZE);
+        // The offsets a consumer reads, named one by one rather than trusted to
+        // the tiling test.
+        for (name, offset, size) in [
+            ("st_dev", 0, 8),
+            ("st_ino", 8, 8),
+            ("st_mode", 16, 4),
+            ("st_nlink", 20, 4),
+            ("st_uid", 24, 4),
+            ("st_gid", 28, 4),
+            ("st_rdev", 32, 8),
+            ("st_size", 48, 8),
+            ("st_blksize", 56, 4),
+            ("st_blocks", 64, 8),
+            ("st_atim.tv_sec", 72, 8),
+            ("st_atim.tv_nsec", 80, 8),
+            ("st_mtim.tv_sec", 88, 8),
+            ("st_mtim.tv_nsec", 96, 8),
+            ("st_ctim.tv_sec", 104, 8),
+            ("st_ctim.tv_nsec", 112, 8),
+        ] {
+            let field = field(STAT, name).unwrap_or_else(|| panic!("{name} is a field"));
+            assert_eq!((field.offset, field.size), (offset, size), "{name}");
+        }
+    }
+
+    #[test]
+    fn utsname_is_six_names_of_sixty_five_bytes() {
+        assert_eq!(UTSNAME_SIZE, 390);
+        tiles(UTSNAME, UTSNAME_SIZE);
+        for (index, name) in [
+            "sysname",
+            "nodename",
+            "release",
+            "version",
+            "machine",
+            "domainname",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let field = field(UTSNAME, name).unwrap_or_else(|| panic!("{name} is a field"));
+            assert_eq!(field.offset, index * 65, "{name}");
+            assert_eq!(field.size, 65, "{name}");
+        }
+    }
+
+    #[test]
+    fn iovec_and_timespec_are_what_the_calls_already_assume() {
+        assert_eq!(IOVEC_SIZE, 16);
+        tiles(IOVEC, IOVEC_SIZE);
+        assert_eq!(TIMESPEC_SIZE, 16);
+        tiles(TIMESPEC, TIMESPEC_SIZE);
+        assert_eq!(field(IOVEC, "iov_len").map(|f| f.offset), Some(8));
+        assert_eq!(field(TIMESPEC, "tv_nsec").map(|f| f.offset), Some(8));
+    }
+}

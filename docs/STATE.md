@@ -48,12 +48,18 @@ somewhere it should not. That is the first thing the next run should settle.
    drops instructions after a call, every libc function that does work after a syscall is affected,
    and printing is a lot of work after a syscall. The repro is `anomaly-mmapmin.rs` (13 instructions,
    two `svc #0`), with the transcript beside it in the same place.
-2. **`openat`, `read`, `close`, `lseek`, `fcntl`, `uname`, `fstat`.** None of them is in the table
+2. **The structures those calls fill are already written down** in `crates/maabar-core/src/layout.rs`:
+   `struct stat` (128 bytes, the kernel's `asm-generic` offsets, with the URL of the header it was
+   taken from), `struct utsname` (6 x 65), `struct timespec` and `struct iovec`. Each is a list of
+   fields with explicit offsets, and the tests assert the size, every offset a consumer reads, and
+   that the fields tile the structure with no gap. They were written before the handlers on purpose:
+   a wrong layout reads as data and misleads every consumer, and it needs no run to get right.
+3. **`openat`, `read`, `close`, `lseek`, `fcntl`, `uname`, `fstat` handlers.** None of them is in the table
    yet, and each needs the same two things the calls in milestone 10 got: an answer that is true, and
    a guest fixture that proves the guest continued with it in `X0`. A descriptor that holds a real
    file is the cheap part — `FileDescriptors` has a slot a `std::fs::File` can sit in — and `fstat`
    is the one to be careful with: a `struct stat` filled in wrongly is a lie that reads as data.
-3. **Then the pin.** `engine-main-faee369` moves the pin; it is unmerged until the image gets
+4. **Then the pin.** `engine-main-faee369` moves the pin; it is unmerged until the image gets
    somewhere, so that main never claims more than it does.
 
 ## Waiting on the engine

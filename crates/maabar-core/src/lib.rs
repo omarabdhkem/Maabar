@@ -14,6 +14,7 @@
 pub mod elf;
 pub mod error;
 pub mod exec;
+pub mod layout;
 pub mod report;
 pub mod space;
 pub mod state;
@@ -23,6 +24,9 @@ pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol, ThreadLocalStorage
 pub use error::MaabarError;
 pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
 pub use exec::{Fault, GuestFault, Run, run_image, run_image_with_slots};
+pub use layout::{
+    Field, IOVEC, IOVEC_SIZE, STAT, STAT_SIZE, TIMESPEC, TIMESPEC_SIZE, UTSNAME, UTSNAME_SIZE,
+};
 pub use report::{Exception, Refusal};
 pub use space::{
     AddressSpace, ENGINE_REGION_LIMIT, Layout, PAGE_SIZE, Region, RegionKind, STACK_SIZE, TlsBlock,
