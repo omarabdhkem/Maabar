@@ -127,6 +127,11 @@ pub struct Run {
     pub fault: Fault,
     /// Where a guest fault happened, when the interpreter reproduced it.
     pub guest_fault: Option<GuestFault>,
+    /// The bodies the run entered, oldest first, when a trace was asked for. The
+    /// engine records one entry per translated unit entered, which is not the same as
+    /// one per guest call: a unit carries the callee and the return inside it, so a
+    /// chain of three calls can be one entry.
+    pub trace: Vec<u64>,
     /// The address the engine reported when the chain left translated code: the
     /// address the guest branched to that no body starts at, or the end of the body
     /// a block ran past. It is not a memory address and carries no width, which is
@@ -195,6 +200,20 @@ pub fn run_image_with_slots(
     arguments: [u64; 6],
     slots: &[(u64, u64)],
 ) -> Result<Run, MaabarError> {
+    run_image_traced(image, entry_symbol, arguments, slots, None)
+}
+
+/// Run an image, keeping the last `trace` body entries when one is asked for.
+///
+/// The engine records an entry into a translated unit, not a guest call, and costs
+/// one null check per entry when it is off.
+pub fn run_image_traced(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
@@ -216,6 +235,9 @@ pub fn run_image_with_slots(
     let mut space = AddressSpace::from_image(image)?;
     let map = code_map(&bodies, slots)?;
     let runtime = TranslationRuntime::new(map);
+    if let Some(capacity) = trace {
+        runtime.enable_trace(capacity);
+    }
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
     let mut registers = [0u64; 31];
     registers[..arguments.len()].copy_from_slice(&arguments);
@@ -399,6 +421,11 @@ pub fn run_image_with_slots(
     };
     let body_names: Vec<String> = bodies.iter().map(|body| body.name.clone()).collect();
     let translations = runtime.translations();
+    let trace = if trace.is_some() {
+        runtime.trace()
+    } else {
+        Vec::new()
+    };
 
     Ok(Run {
         entry,
@@ -416,6 +443,7 @@ pub fn run_image_with_slots(
         syscalls,
         translations,
         steps,
+        trace,
         engine_entries,
     })
 }

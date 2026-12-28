@@ -2,11 +2,11 @@
 
 use std::process::ExitCode;
 
-use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_with_slots};
+use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_traced};
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
-              [--slot SLOT=SYMBOL]... [--layout] [--stats]
+              [--slot SLOT=SYMBOL]... [--layout] [--stats] [--trace N]
 
 Runs the image's function bodies as one translation unit through the engine.
 With no --entry, the image's own entry point is used. --arg, --arg-symbol and
@@ -18,7 +18,9 @@ holds the address of the symbol on the right, which is what makes a PLT-shaped
 call resolve. --layout prints the address space the image produces and does not
 run it. --stats prints one line of counts for the run - bodies in the code map,
 targets translated, times the emulator entered the engine, supervisor calls
-answered - and leaves the rest of the report as it is.";
+answered, guest steps - and leaves the rest of the report as it is. --trace keeps the
+last N body entries the engine made and prints them oldest first; it records entries
+into translated units, not guest calls.";
 
 enum Argument {
     Value(u64),
@@ -32,6 +34,7 @@ fn main() -> ExitCode {
     let mut entry = None;
     let mut layout = false;
     let mut stats = false;
+    let mut trace = None;
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
     while let Some(argument) = arguments.next() {
@@ -78,6 +81,13 @@ fn main() -> ExitCode {
             },
             "--layout" => layout = true,
             "--stats" => stats = true,
+            "--trace" => match arguments.next() {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(capacity) if capacity > 0 => trace = Some(capacity),
+                    _ => return fail(&format!("`{value}` is not a positive number of entries")),
+                },
+                None => return fail("--trace needs a number of entries"),
+            },
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -138,7 +148,7 @@ fn main() -> ExitCode {
         };
         slots.push((address, target));
     }
-    let run = match run_image_with_slots(&image, entry.as_deref(), registers, &slots) {
+    let run = match run_image_traced(&image, entry.as_deref(), registers, &slots, trace) {
         Ok(run) => run,
         Err(error) => {
             // A refused run still has a cost, and it is the one worth recording:
@@ -202,6 +212,12 @@ fn main() -> ExitCode {
     }
     if let Some(address) = run.chain_exit {
         eprintln!("the chain left translated code at 0x{address:x}");
+    }
+    if !run.trace.is_empty() {
+        eprintln!("bodies entered, oldest first:");
+        for address in &run.trace {
+            eprintln!("  0x{address:x}");
+        }
     }
     if let Some(fault) = run.guest_fault {
         eprintln!("{fault}");
