@@ -519,13 +519,27 @@ fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<Function
 /// translated code and comes back - a supervisor call, a `BL`, a `BLR` - because
 /// the emulator resumes there and the engine enters only a body start.
 ///
-/// A branch target is deliberately *not* one, and the measurements behind that are
-/// in STATE.md: splitting at a target makes the backend refuse the branch ("branch
-/// target address ... was not emitted"), and splitting *after* a conditional branch
-/// leaves the fallthrough running off the end of a body, which is a guest fault.
-/// Both edges of a conditional branch have to stay inside one body, so a body can
-/// only be split where the code does not branch across the split - which a
-/// supervisor call in the middle of a function does.
+/// A branch target is deliberately *not* one. Every rule that makes it one has been
+/// measured against this engine and is wrong, and each for its own reason:
+///
+/// - splitting at every direct branch target, so the target is a body start, makes
+///   the unit carry the body the branch reaches - `syscalls_poll` passes with it -
+///   but it changes what branches *do*: `branch_over_label` exits 1 where it must
+///   exit 9, the taken branch having skipped its own target, and `auxv_walk` fails
+///   with it too. It also makes the 5.1 MB image stop earlier, at `0x264b60` with
+///   "branch target address 0x264b60 was not emitted", where without it the image
+///   reaches `0x264ba4`;
+/// - splitting *after* every direct branch, so each body is a basic block, leaves
+///   the fallthrough running off the end of its body, which stops the run with a
+///   guest fault after one answered call;
+/// - splitting nowhere but after calls and supervisor calls leaves a branch whose
+///   target is inside a body unsupported by the backend, which is the open problem:
+///   the unit has to carry the body that holds a mid-body target. That belongs at
+///   the engine boundary, not here, and `syscalls_poll` is the reproduction.
+///
+/// What a body may be split at is therefore only the points where the code leaves
+/// and comes back - a call and a supervisor call - and the open case is a branch
+/// that spans one of those.
 fn split_points(bytes: &[u8]) -> Vec<usize> {
     let mut starts = vec![0usize];
     for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
