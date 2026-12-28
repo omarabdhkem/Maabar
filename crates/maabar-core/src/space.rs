@@ -36,8 +36,27 @@ pub const ENGINE_REGION_LIMIT: usize = 16 * 1024 * 1024;
 pub enum RegionKind {
     /// Bytes described by the image's loadable segments.
     Image,
+    /// The initial thread's copy of the image's thread-local storage.
+    ThreadLocal,
     /// The guest stack the engine allocates.
     Stack,
+}
+
+/// The initial thread's copy of the image's thread-local storage.
+///
+/// The block is `[base, base + size)`, and the thread pointer the AArch64 ABI
+/// uses points at its end, so the block a thread addresses is
+/// `[thread_pointer - size, thread_pointer)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsBlock {
+    /// First address of the block.
+    pub base: u64,
+    /// Block size in bytes: the image's file bytes plus its zero-filled tail.
+    pub size: u64,
+    /// Alignment the block was placed at, taken from the image.
+    pub align: u64,
+    /// Thread pointer for this block.
+    pub thread_pointer: u64,
 }
 
 /// One mapped region of guest memory.
@@ -98,8 +117,7 @@ impl Region {
 pub struct Layout {
     /// Address the image is entered at.
     pub entry: u64,
-    /// Mapped regions, image regions first, in ascending address order, then
-    /// the stack.
+    /// Mapped regions, in ascending address order.
     pub regions: Vec<Region>,
     /// First address of the guest stack.
     pub stack_base: u64,
@@ -109,6 +127,8 @@ pub struct Layout {
     pub guard_base: u64,
     /// Guard page size.
     pub guard_size: u64,
+    /// The thread-local block, when the image declares one.
+    pub tls: Option<TlsBlock>,
     /// Loadable segments that abutted an earlier run and were joined to it.
     pub joined: usize,
     /// Loadable segments that overlapped an earlier run and were merged into
@@ -168,8 +188,9 @@ impl AddressSpace {
         let stack_base = stack_top - STACK_SIZE as u64;
         let guard_base = stack_base - PAGE_SIZE;
 
+        let tls = place_thread_local(image, guard_base)?;
         let runs = merge_segments(image)?;
-        let mut regions = Vec::with_capacity(runs.len() + 1);
+        let mut regions = Vec::with_capacity(runs.len() + 2);
         for run in runs {
             let end = run.base + run.bytes.len() as u64;
             if end > guard_base && run.base < stack_top {
@@ -194,6 +215,25 @@ impl AddressSpace {
             .filter(|segment| !segment.bytes.is_empty())
             .count()
             .saturating_sub(regions.len());
+        if let Some((block, bytes)) = &tls {
+            for region in &regions {
+                if block.base < region.end() && region.base < block.base + block.size {
+                    return Err(MaabarError::ThreadLocalOverlaps {
+                        address: block.base,
+                        region: region.base,
+                    });
+                }
+            }
+            memory.map_region(block.base, bytes.clone())?;
+            regions.push(Region {
+                base: block.base,
+                size: block.size,
+                kind: RegionKind::ThreadLocal,
+                executable: false,
+                writable: true,
+                segments: Vec::new(),
+            });
+        }
         regions.sort_by_key(|region| region.base);
         regions.push(Region {
             base: stack_base,
@@ -213,6 +253,7 @@ impl AddressSpace {
                 stack_top,
                 guard_base,
                 guard_size: PAGE_SIZE,
+                tls: tls.map(|(block, _)| block),
                 joined,
                 merged: merged_overlaps(image),
             },
@@ -241,6 +282,70 @@ impl AddressSpace {
     pub fn layout(&self) -> &Layout {
         &self.layout
     }
+}
+
+/// Build the initial thread's block from the image's thread-local storage and
+/// place it below the guard page.
+///
+/// The block starts at an address aligned to the image's own alignment, and it
+/// ends at a 16-byte boundary, because that is what the AArch64 ABI requires of
+/// the thread pointer: the block a thread addresses is the `size` bytes below
+/// the pointer, so the pointer's alignment is the block's end, not its start.
+fn place_thread_local(
+    image: &Image,
+    guard_base: u64,
+) -> Result<Option<(TlsBlock, Vec<u8>)>, MaabarError> {
+    let Some(tls) = &image.tls else {
+        return Ok(None);
+    };
+    if tls.memory_size == 0 {
+        return Ok(None);
+    }
+    if tls.memory_size > ENGINE_REGION_LIMIT as u64 {
+        return Err(MaabarError::SegmentTooLarge {
+            address: tls.address,
+            size: tls.memory_size as usize,
+            limit: ENGINE_REGION_LIMIT,
+        });
+    }
+    let size = tls.memory_size;
+    let align = tls.align.max(1);
+    let Some(mut base) = guard_base
+        .checked_sub(size)
+        .map(|top| top / align * align)
+    else {
+        return Err(MaabarError::ThreadLocalUnplaceable { size, align });
+    };
+    // The thread pointer is `base + size`, and it has to land on a 16-byte
+    // boundary. Stepping the base down by its own alignment keeps the block
+    // aligned and moves the end through the residues a 16-byte boundary has,
+    // so one of at most `16 / align` steps lands on it.
+    let steps = 16 / align.min(16);
+    let mut placed = false;
+    for _ in 0..=steps {
+        if (base + size) % 16 == 0 {
+            placed = true;
+            break;
+        }
+        let Some(next) = base.checked_sub(align) else {
+            break;
+        };
+        base = next;
+    }
+    if !placed || base < PAGE_SIZE {
+        return Err(MaabarError::ThreadLocalUnplaceable { size, align });
+    }
+    let mut bytes = tls.bytes.clone();
+    bytes.resize(size as usize, 0);
+    Ok(Some((
+        TlsBlock {
+            base,
+            size,
+            align,
+            thread_pointer: base + size,
+        },
+        bytes,
+    )))
 }
 
 /// A run of image bytes that became one region.

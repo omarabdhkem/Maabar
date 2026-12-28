@@ -69,6 +69,24 @@ pub enum MaabarError {
         width: usize,
     },
 
+    /// The thread-local block the image asks for does not fit below the stack.
+    #[error("thread-local storage of {size} byte(s) at alignment 0x{align:x} cannot be placed")]
+    ThreadLocalUnplaceable {
+        /// Block size in bytes.
+        size: u64,
+        /// Required alignment.
+        align: u64,
+    },
+
+    /// The thread-local block would land on top of a mapped region.
+    #[error("thread-local block at 0x{address:x} overlaps the region at 0x{region:x}")]
+    ThreadLocalOverlaps {
+        /// First address of the block.
+        address: u64,
+        /// First address of the region it collides with.
+        region: u64,
+    },
+
     /// Neither engine backend accepts a body, so the emulator can name the body
     /// but cannot run it.
     #[error("{symbol} refused by the engine at 0x{guest_address:x}: {error}")]
