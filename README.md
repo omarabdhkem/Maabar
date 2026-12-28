@@ -90,6 +90,17 @@ register is still refused: the engine resolves an indirect call only from a slot
 `docs/ENGINE-FINDINGS.md` records what stops a real image, with the words and addresses
 measured.
 
+## Checks
+
+```sh
+cargo test --workspace          # the suite
+cargo fmt --all --check         # formatting
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+All three pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
+the `aarch64-unknown-none` target and `rust-lld`, which the standard rustup toolchain has.
+
 `docs/MILESTONE-1.md` to `docs/MILESTONE-6.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.

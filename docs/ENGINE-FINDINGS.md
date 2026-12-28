@@ -120,6 +120,14 @@ so the instruction that aligns the stack at process entry cannot be translated o
 An image built by a normal toolchain aligns its stack there, so no such image runs past its
 sixth instruction regardless of what the emulator does with memory.
 
+The site, for whoever fixes it: the logical-immediate decode at
+`crates/translation-core/src/arm64.rs:1238` calls `check_gpr(rd)` and `check_gpr_or_zero(rn)`,
+while the ADD/SUB immediate form twelve lines above it calls `check_gpr_or_sp` for both. The
+architecture allows the stack pointer as `Rd` and `Rn` in the 64-bit `AND`/`ORR`/`EOR` immediate
+forms, so those two calls are the whole fix; `ANDS` and the 32-bit forms do not allow it and
+should keep rejecting 31. Maabar does not work around this: the emulator has no business decoding
+an instruction the engine refuses, and patching the image would prove nothing about a real one.
+
 ## 7. A translated guest fault carries no address
 
 `GuestContext::fault` is one `u64`: `1` for a guest memory or branch-target fault and
