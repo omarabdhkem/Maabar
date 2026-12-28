@@ -726,7 +726,7 @@ pub fn run_image_watching(
 fn code_map(
     bodies: &[FunctionBody],
     slots: &[(u64, u64)],
-) -> Result<(CodeMap, Vec<(u64, Vec<u8>)>), MaabarError> {
+) -> Result<(CodeMap, Vec<Segment>), MaabarError> {
     let mut map = CodeMap::new();
     let segments = entry_segments(bodies);
     for (address, bytes) in segments.iter().cloned() {
@@ -738,6 +738,9 @@ fn code_map(
     }
     Ok((map, segments))
 }
+
+/// A code map entry: the address it starts at and the bytes it covers.
+type Segment = (u64, Vec<u8>);
 
 /// The map's entries: every function body, split at every address a branch
 /// inside it targets.
@@ -754,7 +757,7 @@ fn code_map(
 /// instruction, or past the end of the function, is not mapped: the dispatcher
 /// then refuses it, which is a wall the run reports, where a map entry at an
 /// invented address would be a plausible wrong program.
-fn entry_segments(bodies: &[FunctionBody]) -> Vec<(u64, Vec<u8>)> {
+fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
     let holds = |address: u64| {
         bodies
             .iter()
@@ -954,7 +957,7 @@ fn attribute_exception(
 /// one. One match is the answer; several are reported as candidates rather than
 /// resolved by picking the first.
 fn attribute(
-    segments: &[(u64, Vec<u8>)],
+    segments: &[Segment],
     bodies: &[FunctionBody],
     entered: u64,
     error: &TranslationError,
@@ -1030,22 +1033,27 @@ fn attribute(
         }
     }
     match found.first() {
-        Some(address) => Refusal {
-            symbol: Some(name_of(bodies, *address)),
-            address: Some(*address),
-            word: Some(word),
-            register,
-            offset: (address
-                - segments
-                    .iter()
-                    .filter(|(start, bytes)| {
-                        *start <= *address && *address < start + bytes.len() as u64
-                    })
-                    .map(|(start, _)| *start)
-                    .next()
-                    .unwrap_or(*address)) as usize,
-            candidates: found.iter().map(|entry| name_of(bodies, *entry)).collect(),
-        },
+        Some(address) => {
+            // The entry the word sits in, and the offset from that entry to the
+            // word: `Refusal::guest_address` adds the offset to the address, so
+            // storing the word's own address here would count it twice.
+            let entry = segments
+                .iter()
+                .filter(|(start, bytes)| {
+                    *start <= *address && *address < start + bytes.len() as u64
+                })
+                .map(|(start, _)| *start)
+                .next()
+                .unwrap_or(*address);
+            Refusal {
+                symbol: Some(name_of(bodies, *address)),
+                address: Some(entry),
+                word: Some(word),
+                register,
+                offset: (address - entry) as usize,
+                candidates: found.iter().map(|entry| name_of(bodies, *entry)).collect(),
+            }
+        }
         None => Refusal {
             symbol: None,
             address: None,
@@ -1205,15 +1213,22 @@ mod attribution_tests {
             body(0x1000, "first", &[0xd503_201f, 0xd503_201f]),
             body(0x2000, "second", &[0xd503_201f, 0xd503_201f, 0xf27e_001f]),
         ];
+        let segments = entry_segments(&bodies);
         let refusal = attribute(
+            &segments,
             &bodies,
+            0x2000,
             &TranslationError::UnsupportedInstruction {
                 word: 0xf27e_001f,
                 offset: 0,
             },
         );
-        assert_eq!(refusal.symbol.as_deref(), Some("second"));
-        assert_eq!(refusal.address, Some(0x2000), "the body, not the word");
+        assert_eq!(
+            refusal.symbol.as_deref(),
+            Some("second+0x8"),
+            "named by the function and the offset the word sits at"
+        );
+        assert_eq!(refusal.address, Some(0x2000), "the entry the word is in");
         assert_eq!(refusal.offset, 8);
         assert_eq!(refusal.guest_address(), Some(0x2008));
         assert_eq!(refusal.candidates.len(), 1);
@@ -1225,8 +1240,11 @@ mod attribution_tests {
             body(0x1000, "first", &[0xd503_201f, 0xf27e_001f]),
             body(0x2000, "second", &[0xd503_201f, 0xf27e_001f]),
         ];
+        let segments = entry_segments(&bodies);
         let refusal = attribute(
+            &segments,
             &bodies,
+            0,
             &TranslationError::UnsupportedInstruction {
                 word: 0xf27e_001f,
                 offset: 0,
