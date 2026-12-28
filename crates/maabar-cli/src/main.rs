@@ -212,9 +212,17 @@ fn print_layout(image: &Image) -> Result<(), MaabarError> {
                 region.end(),
                 region.permissions(),
                 region.size,
-                layout.stack_top
+                layout
+                    .entry_block
+                    .map_or(layout.stack_top, |block| block.address)
             ),
         }
+    }
+    if let Some(block) = layout.entry_block {
+        println!(
+            "  entry 0x{:08x}..0x{:08x} argc {}, argv[0] {:?} at 0x{:x}, envp empty, AT_NULL",
+            block.address, block.end, block.argc, block.name, block.argv0
+        );
     }
     println!(
         "  guard 0x{:08x}..0x{:08x} unmapped",

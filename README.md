@@ -85,6 +85,15 @@ Milestone 6: a call that returns.
 - A call is located by its encoding when the image has one such word, and otherwise by replaying
   the chain with every candidate replaced by a `brk` that carries its index.
 
+Milestone 8: the stack a process starts on.
+
+- The guest's entry `SP` points at an argument block at the top of the stack: `argc`, `argv`,
+  `envp`, `AT_NULL`, with the strings above them, so `[sp]` is readable the way a real `_start`
+  expects. `--layout` prints the block.
+- With the engine's `X31` and fault-address branches, the static musl image now runs through
+  `_start` and stops inside `__libc_start_main` on a decode gap in the engine, not on a layout
+  mistake here.
+
 A program that needs a call the table does not hold still does not run, and a call through a bare
 register is still refused: the engine resolves an indirect call only from a slot it can see.
 `docs/ENGINE-FINDINGS.md` records what stops a real image, with the words and addresses
@@ -101,7 +110,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 All three pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
 the `aarch64-unknown-none` target and `rust-lld`, which the standard rustup toolchain has.
 
-`docs/MILESTONE-1.md` to `docs/MILESTONE-6.md` have the milestones with their numbers,
+`docs/MILESTONE-1.md` to `docs/MILESTONE-8.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
 
@@ -120,7 +129,7 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the seventeen AArch64 test images
+./scripts/build-guest.sh          # the eighteen AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call

@@ -113,6 +113,32 @@ impl Region {
 
 /// The guest memory layout: every region the guest can reach, and the page it
 /// cannot.
+/// The argument block a process starts with, at the top of its stack.
+///
+/// Linux hands a new process a stack pointer that points at `argc`, with `argv`,
+/// `envp` and the auxiliary vector above it, so the first thing a real `_start`
+/// does is load through `[sp]`. An emulator that leaves `sp` at the end of the
+/// stack gives the guest an address nothing is mapped at, and the load faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryBlock {
+    /// The address the guest's `SP` holds at entry: where `argc` is.
+    pub address: u64,
+    /// The end of the block, which is the top of the stack.
+    pub end: u64,
+    /// The argument count.
+    pub argc: u64,
+    /// The address `argv[0]` points at.
+    pub argv0: u64,
+    /// The program name the block carries.
+    pub name: &'static str,
+}
+
+/// The program name the emulator puts in `argv[0]`.
+const ENTRY_NAME: &str = "maabar";
+
+/// Bytes the entry block occupies, including the name and its terminator.
+const ENTRY_BLOCK_SIZE: u64 = 0x40;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     /// Address the image is entered at.
@@ -127,6 +153,8 @@ pub struct Layout {
     pub guard_base: u64,
     /// Guard page size.
     pub guard_size: u64,
+    /// The argument block the guest's entry stack pointer points at.
+    pub entry_block: Option<EntryBlock>,
     /// The thread-local block, when the image declares one.
     pub tls: Option<TlsBlock>,
     /// Loadable segments that abutted an earlier run and were joined to it.
@@ -241,6 +269,10 @@ impl AddressSpace {
             writable: true,
             segments: Vec::new(),
         });
+        // The argument block goes in last, on top of the stack the engine
+        // allocated, so the guest's entry `SP` points at `argc` the way a
+        // kernel's does.
+        let block = build_entry_block(&mut memory, stack_top)?;
 
         Ok(Self {
             memory,
@@ -251,6 +283,7 @@ impl AddressSpace {
                 stack_top,
                 guard_base,
                 guard_size: PAGE_SIZE,
+                entry_block: Some(block),
                 tls: tls.map(|(block, _)| block),
                 joined,
                 merged: merged_overlaps(image),
@@ -269,10 +302,12 @@ impl AddressSpace {
         &mut self.memory
     }
 
-    /// Initial guest stack pointer.
+    /// Initial guest stack pointer: where `argc` is, not the end of the stack.
     #[must_use]
     pub fn stack_pointer(&self) -> u64 {
-        self.memory.stack_pointer()
+        self.layout
+            .entry_block
+            .map_or_else(|| self.memory.stack_pointer(), |block| block.address)
     }
 
     /// The layout the image produced.
@@ -280,6 +315,39 @@ impl AddressSpace {
     pub fn layout(&self) -> &Layout {
         &self.layout
     }
+}
+
+/// Write the argument block a process starts with into the top of the stack.
+///
+/// The shape is the one Linux uses: `argc`, then `argv` terminated by a null,
+/// then `envp` terminated by a null, then the auxiliary vector terminated by
+/// `AT_NULL`, with the strings above it. `argv[0]` is the emulator's own name,
+/// and `envp` is empty, which is a plausible process entry and nothing more: it
+/// is not the caller's environment and it does not pretend to be.
+fn build_entry_block(memory: &mut GuestMemory, stack_top: u64) -> Result<EntryBlock, MaabarError> {
+    let address = stack_top - ENTRY_BLOCK_SIZE;
+    let argv0 = address + 0x30;
+    let words = [
+        (address, 1), // argc
+        (address + 0x08, argv0),
+        (address + 0x10, 0), // argv terminator
+        (address + 0x18, 0), // envp terminator
+        (address + 0x20, 0), // AT_NULL
+        (address + 0x28, 0), // ... and its value
+    ];
+    for (at, value) in words {
+        memory.write_u64(at, value)?;
+    }
+    for (index, byte) in ENTRY_NAME.as_bytes().iter().enumerate() {
+        memory.write_width(argv0 + index as u64, 1, u64::from(*byte))?;
+    }
+    Ok(EntryBlock {
+        address,
+        end: stack_top,
+        argc: 1,
+        argv0,
+        name: ENTRY_NAME,
+    })
 }
 
 /// Build the initial thread's block from the image's thread-local storage and

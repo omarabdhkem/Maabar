@@ -56,7 +56,13 @@ fn the_stack_is_mapped_where_the_layout_says_and_the_page_below_it_is_not() {
     assert_eq!(layout.stack_top - layout.stack_base, STACK_SIZE as u64);
     assert_eq!(layout.guard_size, PAGE_SIZE);
     assert_eq!(layout.guard_base + PAGE_SIZE, layout.stack_base);
-    assert_eq!(space.stack_pointer(), layout.stack_top);
+    let block = layout.entry_block.expect("an entry block");
+    assert_eq!(
+        space.stack_pointer(),
+        block.address,
+        "SP is the block, not the top"
+    );
+    assert_eq!(block.end, layout.stack_top, "and the block ends at the top");
 
     let stack = layout.region_at(layout.stack_base).expect("stack region");
     assert_eq!(stack.kind, RegionKind::Stack);
@@ -139,11 +145,30 @@ fn a_store_into_zero_filled_memory_is_read_back() {
 fn a_guest_can_spill_to_the_stack() {
     let image = image("spill_stack");
     let space = AddressSpace::from_image(&image).expect("space");
-    let top = space.layout().stack_top;
+    let entry = space.stack_pointer();
     let run = run_image(&image, None, [0; 6]).expect("run");
     assert_eq!(run.fault, Fault::None);
     assert_eq!(run.x0, 55, "the value the guest stored through SP");
-    assert_eq!(run.state.sp, top, "the guest put SP back");
+    assert_eq!(run.state.sp, entry, "the guest put SP back");
+}
+
+#[test]
+fn the_entry_stack_pointer_points_at_the_argument_block() {
+    // A real `_start` loads `argc` from `[sp]` before it does anything else, so
+    // the entry SP has to be an address something is mapped at. The block is the
+    // Linux shape: argc, argv terminated by a null, envp terminated by a null,
+    // then the auxiliary vector's AT_NULL, with the name above them.
+    let image = image("read_sp");
+    let space = AddressSpace::from_image(&image).expect("space");
+    let block = space.layout().entry_block.expect("an entry block");
+    assert_eq!(space.stack_pointer(), block.address, "SP is where argc is");
+    assert!(block.address < block.end, "the block is inside the stack");
+
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.fault, Fault::None, "reading [sp] does not fault");
+    assert_eq!(run.x0, 1, "argc");
+    assert_eq!(run.state.registers[1], block.argv0, "argv[0]");
+    assert_eq!(run.state.sp, block.address, "and SP is still the block");
 }
 
 #[test]

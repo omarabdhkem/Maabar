@@ -235,3 +235,19 @@ Two limits follow, and both are the emulator's rather than the engine's:
   this emulator because nothing outside the guest changed between the two runs. A guest that read
   a value the emulator changed between the runs would break it; there is no such value yet,
   because nothing but a supervisor call can change one.
+
+## 12. The translator does not decode `ADD` (shifted register), which is where a real image gets to
+
+With the stack fixed (milestone 8) and the engine's `X31` and fault-address branches in place, the
+static musl image runs through `_start` and stops in `__libc_start_main`:
+
+```text
+$ maabar hello_aarch64
+maabar: __libc_start_main refused by the engine at 0x25e440: unsupported ARM64 instruction 0x8b21cc42 at code offset 24
+```
+
+`0x8b21cc42` is `add x2, x2, x1, lsl #19`, the shifted-register form of `ADD`. The reference
+interpreter in the same crate decodes `AddShifted` and executes it, so the two backends disagree:
+the interpreter accepts an instruction the translator refuses, and the emulator reports it as a
+refusal because the runtime's chain cannot fall back. That disagreement is the useful part of this
+finding — it is a decode gap in one backend, not an instruction outside the engine's subset.
