@@ -1,8 +1,87 @@
-# State, 28 December 2026, 12:57 EET
+# State, 28 December 2026, 13:00 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `732e101`; every number here was measured on the head named
-beside it, and where a number belongs to another head, that head is named with it.
+an overnight run on `milestone-10-syscall-table`; every number here was measured on the head named
+beside it, and where a number belongs to another head, that head is named with it. The section directly
+below stands on its own: it says where the real image stands, what closed tonight, and what is open.
+
+## Where the real image stands
+
+The image does not print yet. This branch, engine pinned at `ff2bfc9`, 96 tests, fmt and clippy clean by
+exit status. The run is deterministic: two consecutive runs give the same line.
+
+```
+summary exit=none fault=GuestFault fault_address=0x7fff00001006 steps=3824 translations=19 entries=5 syscalls=4 out_bytes=0 err_bytes=0
+```
+
+Four supervisor calls are answered - `set_tid_address`, `ppoll`, `openat` of `/dev/null` returning
+descriptor 3, and one more on the same path - nineteen bodies are translated, and the run stops on a data
+access six bytes past the end of the page mapped above the initial stack pointer. The stack pointer is
+healthy throughout (`0x7ffefffffe50` at the stop).
+
+### The walls closed tonight, in order
+
+1. **The stack pointer went to zero across the atomic helper.** `0xc85f7c40` at `0x26d0d0` is `ldxr x0,
+   [x2]`; the engine's compare-and-swap mask did not look at bits 23:21 and decoded it as a
+   compare-and-swap with `Rs = 31`, and the lowering wrote that field through `register_offset(31)`, which
+   is the frame's stack-pointer slot. Engine-side; fixed at `626edcc`, with the tests in
+   `crates/maabar-tests/tests/stack_pointer.rs` red before and green after.
+2. **The atomic path itself.** `ldxr`/`stxr` and the mask, then the multiply-add family (`0x9b257cc5` is
+   `smull x5, w6, w5`, not `madd`), landed in the engine across `9cd400d` and `206f5f1`.
+3. **`openat` answered `ENOENT` for every path.** A fabricated answer of the same class as a plausible
+   zero. It now serves `/dev/null` on `AT_FDCWD` into a real descriptor and refuses every other path by
+   number, naming the path in the refusal.
+4. **The page above the initial stack pointer was unmapped.** The arguments region was mapped only as far
+   as the block itself (256 bytes). It is a whole zero-filled page now.
+5. **`AT_RANDOM` and `getrandom` read the host's randomness.** Two runs of the same image differed by five
+   steps and one supervisor call. Both now use fixed seeds and the run repeats exactly.
+6. **Two readings of the guest that were wrong.** The argument block does not carry the end of the mapped
+   region, and the auxiliary-vector walk is not skipped - its stores land in `libc.auxv`
+   (`AT_PHDR` = `0x200040`, `AT_PHENT` = `0x38`). Both are recorded below with their evidence.
+
+### The one open question
+
+At the `ppoll` the guest has `X5 = 0` and `X19 = 0x7ffeffffffb8`, a stack address. The code at `0x25e2f4`
+is `add x5, sp, #72` and uses `x5` as the pollfd base two instructions later, and the loop at `0x25e358`
+uses `x19` as an index against the constant 24. Neither register holds what its code needs, both are wrong
+at the same point, and both are wrong immediately after a supervisor call.
+
+Evidence on each side:
+
+- **For the resume path.** The register file handed back at the resume is the one the guest had at the
+  call, field for field, for all four calls - so nothing is lost in transit on this side. But `x19` at the
+  `ppoll` is a frame address that no slot in either frame holds, and the only guest instructions that write
+  `x19` in `__init_libc` set it to its first argument, to an `auxv` type, or add eight to it. A value that
+  is an address, is not stored anywhere, and is not produced by the instructions between the call and the
+  use is the shape of a register reloaded from the wrong slot.
+- **For the guest.** Nothing on this side writes `x5` between the `add` and its use either, so the same
+  argument says the same thing about `x5`. If the engine can show a resumed block reloading guest registers
+  from its frame correctly, then the guest really did reach this code with both registers wrong, and the
+  question moves to what called it.
+
+The engine side has been asked for a direct test of add/sub immediate with `rn = 31` and of a resume across
+a supervisor call; nothing on this side can settle it.
+
+### Reproducing the run
+
+```sh
+cargo test --workspace                                   # 96 tests
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p maabar-cli -- /path/to/hello_aarch64 --stats --trace 512 --peek 0x28fa88
+```
+
+`--stats` prints the register file and the summary line; `--trace 512` prints every body entry with its
+stack pointer and every stack-pointer write with the `pc` that made it; `--peek ADDRESS` reads eight bytes
+of guest memory after the run, which is how the argument block and `libc.auxv` were read. The guest's own
+bytes go to the host's stdout and stderr, so `maabar image > out.bin` captures exactly what the guest
+wrote; the emulator's report never goes there.
+
+### What the run has cost, and what it has not
+
+The engine has taken seven fixes tonight from this image alone, each found by a measurement rather than a
+theory. The image still stops before the print path, and the honest statement is that the next wall is not
+known: it is behind the register question above.
 
 ## main
 
