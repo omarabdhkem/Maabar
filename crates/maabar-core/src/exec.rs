@@ -510,6 +510,28 @@ pub fn run_image_watching(
                         continue;
                     }
                     Err(Unanswered { number, detail }) => {
+                        // A run that stops here has already answered calls, and
+                        // what it wrote is the one fact a stop must not hide.
+                        if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
+                            let numbers: Vec<String> = syscall_log
+                                .iter()
+                                .map(|record| record.number.to_string())
+                                .collect();
+                            eprintln!(
+                                "syscalls answered before the unanswered call: {} ({})",
+                                syscall_log.len(),
+                                numbers.join(", ")
+                            );
+                            for record in syscall_log.iter().filter(|record| record.number == 64) {
+                                eprintln!(
+                                    "  write({}, {:#x}, {:#x}) -> {:#x}",
+                                    record.arguments[0],
+                                    record.arguments[1],
+                                    record.arguments[2],
+                                    record.result
+                                );
+                            }
+                        }
                         return Err(MaabarError::UnimplementedSyscall {
                             number,
                             detail,
