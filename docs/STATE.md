@@ -188,6 +188,15 @@ reproduces that position byte for byte: 113 translations, 13 entries, 12 syscall
 the same refusal at `__libc_malloc_impl+0x390`. That position is therefore the baseline - it was
 reached through an insert that is right for the word it passed through (BFI, immr 52, imms 51).
 
+At `1e2b259` the 32-bit `ADDS`/`SUBS` arm carries the run out of `__libc_malloc_impl` and into
+`__aarch64_swp4_rel`, a libc atomic helper: the guest is taking a lock. It stops there on
+`0xb8608020` (`swpl w0, w0, [x1]`), which the decoder does not have - the atomic group carries
+`CAS` and nothing else. The count at that pin is 112 translations, 13 entries and 12 syscalls, one
+translation *fewer* than the baseline. That is the first time tonight a count went down while the
+guest moved forward: the path diverged before units that no longer get built. So the counts are not
+a progress measure - the guest's position is, and a count is only comparable between two runs that
+walk the same path.
+
 The debug line that names the entry now reads `refusal during the chain entered at 0x261550`. It
 said `refusal while translating entry 0x261550` before, which read as though that entry were the
 failing unit and sent both this side and the engine owner looking for a carried range in a unit
