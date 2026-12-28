@@ -517,15 +517,13 @@ fn check_segment(
             memory_size,
         });
     }
-    if align > 1 {
-        if !align.is_power_of_two() || vaddr % align != offset % align {
-            return Err(ElfError::MisalignedSegment {
-                index,
-                vaddr,
-                offset,
-                align,
-            });
-        }
+    if align > 1 && (!align.is_power_of_two() || vaddr % align != offset % align) {
+        return Err(ElfError::MisalignedSegment {
+            index,
+            vaddr,
+            offset,
+            align,
+        });
     }
     Ok(())
 }
@@ -555,13 +553,13 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, ElfError> {
     Ok(u64::from_le_bytes(slice.try_into().expect("8 bytes")))
 }
 
-fn strings_section<'a>(
-    bytes: &'a [u8],
+fn strings_section(
+    bytes: &[u8],
     shoff: usize,
     shentsize: usize,
     shnum: usize,
     index: usize,
-) -> Result<&'a [u8], ElfError> {
+) -> Result<&[u8], ElfError> {
     if index >= shnum {
         return Err(ElfError::BadHeader { field: "sh_link" });
     }
