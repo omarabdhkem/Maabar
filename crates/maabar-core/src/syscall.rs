@@ -1112,7 +1112,10 @@ fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
             let _ = memory.unmap(page, PAGE_SIZE as usize);
             page += PAGE_SIZE;
         }
-    } else if memory.map_region(address, std::mem::take(&mut pages)).is_err() {
+    } else if memory
+        .map_region(address, std::mem::take(&mut pages))
+        .is_err()
+    {
         let Some(fallback) = process.mapping_top.checked_sub(length) else {
             return negated(ENOMEM);
         };
