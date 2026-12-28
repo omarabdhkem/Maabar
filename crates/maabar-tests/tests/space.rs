@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{elf, guest, image, Load, PF_R, PF_W, PF_X};
+use common::{elf, image, Load, PF_R, PF_W, PF_X};
 
 use maabar_core::{
     run_image, AddressSpace, Backend, Fault, Image, RegionKind, ENGINE_REGION_LIMIT, PAGE_SIZE,

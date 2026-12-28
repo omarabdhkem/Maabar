@@ -1,0 +1,110 @@
+//! Milestone 4: the syscall boundary.
+//!
+//! The engine surfaces an exception instruction rather than answering it: the
+//! block leaves with a fault code of its own, the instruction's immediate beside
+//! it, and the guest register file as it stood. What a supervisor call means is
+//! therefore the emulator's decision, and this milestone makes two of them: the
+//! calls that end the run are answered, and every other call is refused by
+//! number instead of guessing where the guest would continue.
+//!
+//! The tests also measure the three fault codes the emulator mirrors from the
+//! engine, which exports only its memory and step-budget ones.
+
+mod common;
+
+use common::guest;
+
+use maabar_core::{run_image, Fault, Image, MaabarError};
+use translation_core::arm64::ExceptionKind;
+use translation_core::TranslationError;
+
+#[test]
+fn an_exit_status_comes_from_a_supervisor_call() {
+    let image = Image::parse(&guest("exit_status")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+
+    assert_eq!(
+        run.fault,
+        Fault::SupervisorCall,
+        "the engine's fourth fault code is a supervisor call"
+    );
+    let exception = run.exception.expect("the run stopped on an exception");
+    assert_eq!(exception.kind, ExceptionKind::SupervisorCall);
+    assert_eq!(exception.immediate, 0);
+    assert_eq!(exception.symbol.as_deref(), Some("_start"));
+    assert_eq!(
+        exception.address,
+        Some(image.entry + 8),
+        "the third instruction of _start"
+    );
+    assert!(!exception.is_ambiguous(), "one body carries the word");
+    assert_eq!(run.exit, Some(42), "the status the guest asked for");
+}
+
+#[test]
+fn a_supervisor_call_the_emulator_cannot_answer_is_refused_by_number() {
+    let image = Image::parse(&guest("syscall_write")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("write is not implemented");
+    match error {
+        MaabarError::UnimplementedSyscall { number, site } => {
+            assert_eq!(number, 64, "AArch64 Linux's write");
+            assert!(site.contains("_start"), "the refusal names the body: {site}");
+            assert!(site.contains("0x210190"), "and the address: {site}");
+        }
+        other => panic!("expected an unimplemented call, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_breakpoint_is_reported_with_its_own_kind_and_immediate() {
+    let image = Image::parse(&guest("breakpoint")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(
+        run.fault,
+        Fault::Breakpoint,
+        "the fifth fault code is a breakpoint, not a supervisor call"
+    );
+    let exception = run.exception.expect("reported");
+    assert_eq!(exception.kind, ExceptionKind::Breakpoint);
+    assert_eq!(exception.immediate, 7, "the immediate the encoding carries");
+    assert_eq!(exception.address, Some(image.entry));
+    assert_eq!(run.exit, None, "a breakpoint does not end a process");
+}
+
+#[test]
+fn a_halt_is_reported_with_its_own_kind() {
+    let image = Image::parse(&guest("halt")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(
+        run.fault,
+        Fault::Halt,
+        "the sixth fault code is a halt"
+    );
+    let exception = run.exception.expect("reported");
+    assert_eq!(exception.kind, ExceptionKind::Halt);
+    assert_eq!(exception.immediate, 0);
+}
+
+#[test]
+fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
+    let image = Image::parse(&guest("refused_adr")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("adr is not decoded");
+    match error {
+        MaabarError::Refused {
+            symbol,
+            guest_address,
+            error,
+        } => {
+            assert_eq!(symbol, "_start");
+            assert_eq!(guest_address, image.entry);
+            assert!(
+                matches!(
+                    error,
+                    TranslationError::UnsupportedInstruction { word: 0x1000_0001, offset: 0 }
+                ),
+                "the refusal is the word the image carries: {error:?}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
