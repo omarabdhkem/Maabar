@@ -109,6 +109,33 @@ thirty refused words between them. The heavy functions reachable from `main` are
 `__lock` / `__unlock` (loads and stores x8, x3) - the pthread and lock paths std touches while it
 initialises, not while it prints.
 
+## What a run costs at this head
+
+Measured on `4761edf`, 9 repetitions each, on the machine this was written on; the
+absolute times mean nothing on another machine, and the counts do:
+
+| | median | what it is |
+| --- | --- | --- |
+| layout | 5.0 ms | parse the ELF, map the address space, build the code map of 4263 bodies |
+| run | 69.2 ms | layout plus the run, until the engine refuses at `0x264ba4` |
+| census | 20.0 ms | all 4263 bodies translated statically, the whole decode surface |
+
+The run's counts at the moment it stopped: `bodies=4263 translations=4 entries=1
+syscalls=0`. Four call targets were translated and the emulator entered the engine
+once; the refusal is inside that first entry, so nothing the guest asks for was ever
+answered. The code map is built before anything runs, which is why its 4263 bodies
+are all there while the run has translated four.
+
+`entries` counts the emulator's own entries into the engine - once for the process
+and once for every supervisor call it came back from - and is not a count of
+translated blocks entered. A unit chains its blocks without returning to the
+emulator and the engine reports no count for that, so the only block-level number
+available from outside is the number of bodies in the code map.
+
+```sh
+scripts/measure-image.sh /path/to/hello_aarch64
+```
+
 ## Reproducing
 
 ```sh
