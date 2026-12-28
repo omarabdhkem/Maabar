@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:09 EET
+# State, 28 December 2026, 11:16 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `83e33b3`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `0c8f0ba`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `83e33b3`,
-  pinning the engine at `5fe2379`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `0c8f0ba`,
+  pinning the engine at `663fb56`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -225,7 +225,22 @@ interpreter replay does not reproduce the fault at all - the reference interpret
 unit and returns a state rather than faulting - so the two backends disagree about this run, and
 that disagreement is the finding. `5fe2379` does not change it: its `emit_invalid_branch_fault`
 emits the fault with no address on purpose, and the emulator's `Run::chain_exit` will print the
-address the day the engine puts one there. Census at this head: 4263 bodies, 74230 words, 2681 refused
+address the day the engine puts one there.
+
+`663fb56` adds a body-entry trace (`enable_trace`/`trace`, one null check per entry when off) and
+`--trace N` prints it. For this image the trace names the path and the body the run died in:
+
+```text
+_start -> memcpy -> __copy_tls+0x78 -> __init_tls+0x194 -> __init_tp+0x4c ->
+__init_tls+0x198 -> __init_libc+0x10c -> __libc_start_main+0x2c ->
+libc_start_main_stage2 -> __libc_start_init
+```
+
+`__libc_start_init` is 64 bytes and its job is to call the init array, through `blr x0` at
+`0x25e3d8`. Translated on its own the half the loader makes after the `bl` refuses with
+`indirect call BLR through X0 at code offset 20`; the run does not report that refusal, it reports a
+guest fault with no address. A `blr` that is refused alone and fatal inside a unit is the difference
+to chase, and `fault_address_valid` is still clear for this fault even at `663fb56`. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 

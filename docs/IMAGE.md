@@ -92,6 +92,7 @@ Each is the first word the engine refused on that head, with the address it was 
 | `510476f` | - | guest fault, no address | the `br` dispatches; the fault's address is missing at the engine boundary |
 | `6009909` | - | guest fault, no address, 553 steps | the guard, not the step budget |
 | `5fe2379` | - | guest fault, no address, 553 steps | the guard is address-less by design; the interpreter replay does not fault at all |
+| `663fb56` | `0x25e3d8` | `0xd63f0000`, `blr x0` | the body that died is `__libc_start_init`, which calls the init array through a register |
 
 ## What is left, by size
 
