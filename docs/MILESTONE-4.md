@@ -105,13 +105,21 @@ $ maabar guest/bin/sum_blr.elf --arg 0 --arg 0 --arg-symbol accumulate
 maabar: engine: indirect call `BLR` through X2 at code offset 16: the engine cannot resolve a register target
 ```
 
-That is a real loss and it is recorded rather than hidden. The engine's runtime is the fix, and it
-is a milestone of its own: it translates call targets on demand, which also removes the
-one-bad-word-stops-the-image problem the emulator has carried since milestone 1. Two things make
-it more than a call swap, and both are in `docs/ENGINE-FINDINGS.md`: the loader has to name every
-address a chain may re-enter at, which means splitting bodies at call sites, and
-`TranslationRuntime::call` fixes the chain's step allowance, so a caller-supplied budget cannot
-be honoured through it.
+That is a real loss and it is recorded rather than hidden. What would restore it was measured
+rather than assumed, by running the two fixtures through `TranslationRuntime` directly:
+
+- A **direct** call that leaves the body works, with the map holding whole bodies and no split at
+  the call site: `sum_bl` returns 55 through the runtime in one translation.
+- A call through a **register** is still refused at translation, runtime or not:
+  `IndirectCall { mnemonic: BLR, register: 2, offset: 16 }`, fault 3, no translation made. The
+  engine resolves an indirect call only when the target comes from a slot the map recorded, which
+  is the PLT shape, so a function pointer in a bare register is out of reach either way.
+
+So the runtime is worth adopting for on-demand translation, and it would remove the
+one-bad-word-stops-the-image problem, but it does not by itself make a function-pointer call run.
+The other obstacle is unchanged: `TranslationRuntime::call` fixes the chain's step allowance, so a
+caller-supplied budget cannot be honoured through it. Both are in `docs/ENGINE-FINDINGS.md` as
+finding 10.
 
 ## What this milestone does not claim
 
