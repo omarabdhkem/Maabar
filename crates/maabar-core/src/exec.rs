@@ -557,17 +557,140 @@ pub fn run_image_watching(
 /// the caller bound.
 fn code_map(bodies: &[FunctionBody], slots: &[(u64, u64)]) -> Result<CodeMap, MaabarError> {
     let mut map = CodeMap::new();
-    for body in bodies {
-        map.insert(body.address, body.bytes.clone())
-            .map_err(|error| MaabarError::CodeMap {
-                address: body.address,
-                error,
-            })?;
+    for (address, bytes) in entry_segments(bodies) {
+        map.insert(address, bytes)
+            .map_err(|error| MaabarError::CodeMap { address, error })?;
     }
     for (address, target) in slots {
         map.insert_slot(*address, *target);
     }
     Ok(map)
+}
+
+/// The map's entries: every function body, split at every address a branch
+/// inside it targets.
+///
+/// The dispatcher may enter only an address the map holds a body at, so a
+/// branch to an instruction in the middle of a function needs an entry of its
+/// own. The function list stays whole - symbol attribution, the trace names and
+/// the exception search all read it, and none of them care where the map
+/// splits. What is inserted here covers each function's bytes exactly once, in
+/// address order, so the map never holds two regions over one address.
+///
+/// A target is taken only when it is on a four-byte boundary and strictly
+/// inside the function the branch was found in. A target in the middle of an
+/// instruction, or past the end of the function, is not mapped: the dispatcher
+/// then refuses it, which is a wall the run reports, where a map entry at an
+/// invented address would be a plausible wrong program.
+fn entry_segments(bodies: &[FunctionBody]) -> Vec<(u64, Vec<u8>)> {
+    let holds = |address: u64| {
+        bodies
+            .iter()
+            .any(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+    };
+    let mut starts: Vec<u64> = bodies.iter().map(|body| body.address).collect();
+    for body in bodies {
+        for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
+            let pc = body.address + index as u64 * 4;
+            let Some(target) = branch_target(u32::from_le_bytes(*chunk), pc) else {
+                continue;
+            };
+            // The target is taken when it lands inside *some* body, not only the
+            // body the branch sits in: a function's tail branching into the
+            // middle of another function is how a cold path or a shared epilogue
+            // is written. Where it lands decides which body is split, and no
+            // address is ever claimed twice, because the bodies the map was
+            // given do not overlap - `CodeMap::insert` refuses a region that
+            // does. A target on no body's bytes is in a gap or past the end of
+            // a function and is not mapped; the dispatcher refuses it.
+            if target % 4 != 0 || !holds(target) {
+                continue;
+            }
+            // The split is made only where control cannot fall across it: the
+            // instruction before the target has to be a branch or a return that
+            // ends its block. A boundary in the middle of straight-line code
+            // turns a fall-through into the engine's "ran off the end of a body"
+            // fault, because the unit carries the bodies its branches name and
+            // not the one control falls into.
+            let Some(holder) = bodies.iter().find(|holder| {
+                target >= holder.address && target < holder.address + holder.bytes.len() as u64
+            }) else {
+                continue;
+            };
+            let before = target - 4;
+            if before < holder.address {
+                continue;
+            }
+            let Some(word) = holder
+                .bytes
+                .get((before - holder.address) as usize..(before - holder.address) as usize + 4)
+            else {
+                continue;
+            };
+            if ends_its_block(u32::from_le_bytes(word.try_into().expect("four bytes"))) {
+                starts.push(target);
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let mut segments = Vec::with_capacity(starts.len());
+    for (index, start) in starts.iter().copied().enumerate() {
+        let Some(body) = bodies
+            .iter()
+            .find(|body| start >= body.address && start < body.address + body.bytes.len() as u64)
+        else {
+            continue;
+        };
+        let end = body.address + body.bytes.len() as u64;
+        let next = starts
+            .get(index + 1)
+            .copied()
+            .filter(|next| *next < end)
+            .unwrap_or(end);
+        let offset = (start - body.address) as usize;
+        segments.push((
+            start,
+            body.bytes[offset..(next - body.address) as usize].to_vec(),
+        ));
+    }
+    segments
+}
+
+/// The guest address a branch at `pc` targets, when the word is a branch this
+/// emulator can read the target of.
+fn branch_target(word: u32, pc: u64) -> Option<u64> {
+    let displacement = if word & 0x7c00_0000 == 0x1400_0000 {
+        // `b` and `bl`: a signed 26-bit word offset.
+        signed_words(word & 0x03ff_ffff, 26) * 4
+    } else if word & 0xff00_0010 == 0x5400_0000 {
+        // `b.cond`: a signed 19-bit word offset.
+        signed_words((word >> 5) & 0x7ffff, 19) * 4
+    } else if word & 0x7e00_0000 == 0x3400_0000 {
+        // `cbz`/`cbnz`: a signed 19-bit word offset.
+        signed_words((word >> 5) & 0x7ffff, 19) * 4
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        // `tbz`/`tbnz`: a signed 14-bit word offset.
+        signed_words((word >> 5) & 0x3fff, 14) * 4
+    } else {
+        return None;
+    };
+    Some((pc as i64 + displacement) as u64)
+}
+
+/// Whether the word ends the block it sits in, so that nothing falls through it.
+fn ends_its_block(word: u32) -> bool {
+    // `b` (and not `bl`, which returns), `br`, `ret`, and `eret`.
+    word & 0x7c00_0000 == 0x1400_0000
+        || word & 0xffff_fc1f == 0xd61f_0000
+        || word & 0xffff_fc1f == 0xd65f_0000
+        || word == 0xd69f_03e0
+}
+
+/// A branch displacement, sign-extended from `bits`.
+fn signed_words(immediate: u32, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((u64::from(immediate) << shift) as i64) >> shift
 }
 
 /// `X0..=X5`, which is where a call's arguments are.
@@ -748,5 +871,97 @@ fn localise(
             Some(GuestFault { address, width })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    fn body(address: u64, words: &[u32]) -> FunctionBody {
+        FunctionBody {
+            name: format!("body-{address:x}"),
+            address,
+            bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }
+    }
+
+    const NOP: u32 = 0xd503_201f;
+    const RET: u32 = 0xd65f_03c0;
+
+    /// `b` from `pc` to `target`.
+    fn b(pc: u64, target: u64) -> u32 {
+        let displacement = (target as i64 - pc as i64) / 4;
+        0x1400_0000 | (displacement as u32 & 0x03ff_ffff)
+    }
+
+    /// `b.eq` from `pc` to `target`.
+    fn b_eq(pc: u64, target: u64) -> u32 {
+        let displacement = (target as i64 - pc as i64) / 4;
+        0x5400_0000 | ((displacement as u32 & 0x7ffff) << 5)
+    }
+
+    #[test]
+    fn a_branch_target_after_a_return_becomes_an_entry_of_its_own() {
+        let bodies = [body(0x1000, &[b(0x1000, 0x1010), NOP, NOP, RET, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x1010],
+            "the branch names 0x1010, and the return at 0x100c ends the block before it"
+        );
+        assert_eq!(segments[0].1.len(), 16, "0x1000 up to the new entry");
+        assert_eq!(segments[1].1.len(), 8, "0x1010 to the end of the body");
+    }
+
+    #[test]
+    fn a_target_in_the_middle_of_straight_line_code_is_not_a_boundary() {
+        // 0x1004 falls through into 0x1008. A boundary there would make the
+        // fall-through the engine's "ran off the end of a body" fault.
+        let bodies = [body(0x1000, &[b_eq(0x1000, 0x1008), NOP, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000],
+            "no split where control falls across the target"
+        );
+        assert_eq!(segments[0].1.len(), 16);
+    }
+
+    #[test]
+    fn a_target_outside_every_body_is_not_mapped() {
+        let bodies = [body(0x1000, &[b(0x1000, 0x2000), RET])];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000],
+            "an address past the end of the function is refused, not invented"
+        );
+    }
+
+    #[test]
+    fn a_target_in_another_body_splits_that_body() {
+        let bodies = [
+            body(0x1000, &[b(0x1000, 0x2008), RET]),
+            body(0x2000, &[NOP, RET, NOP, RET]),
+        ];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x2000, 0x2008],
+            "a tail branch into another function names an entry in that function"
+        );
     }
 }
