@@ -545,14 +545,14 @@ impl HostFacts {
     /// Read what `/proc` publishes, and nothing that it does not.
     fn read() -> Self {
         let mut facts = Self::default();
-        if let Ok(text) = std::fs::read_to_string("/proc/uptime") {
-            if let Some(seconds) = text.split_whitespace().next() {
-                facts.uptime_seconds = seconds
-                    .split('.')
-                    .next()
-                    .and_then(|whole| whole.parse().ok())
-                    .unwrap_or(0);
-            }
+        if let Ok(text) = std::fs::read_to_string("/proc/uptime")
+            && let Some(seconds) = text.split_whitespace().next()
+        {
+            facts.uptime_seconds = seconds
+                .split('.')
+                .next()
+                .and_then(|whole| whole.parse().ok())
+                .unwrap_or(0);
         }
         if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
             for (index, field) in text.split_whitespace().take(3).enumerate() {
