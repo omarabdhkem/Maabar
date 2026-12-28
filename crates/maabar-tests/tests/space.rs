@@ -6,94 +6,14 @@
 //! address. The fixtures are built by `scripts/build-guest.sh` through the same
 //! `Once` the milestone tests use, so a test run builds them once.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Once;
+mod common;
+
+use common::{elf, guest, image, Load, PF_R, PF_W, PF_X};
 
 use maabar_core::{
     run_image, AddressSpace, Backend, Fault, Image, RegionKind, ENGINE_REGION_LIMIT, PAGE_SIZE,
     STACK_SIZE,
 };
-
-static BUILD: Once = Once::new();
-
-fn repository_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repository root")
-}
-
-fn guest(name: &str) -> Vec<u8> {
-    let root = repository_root();
-    let path = root.join("guest/bin").join(format!("{name}.elf"));
-    BUILD.call_once(|| {
-        let status = Command::new("sh")
-            .arg(root.join("scripts/build-guest.sh"))
-            .current_dir(&root)
-            .status()
-            .expect(
-                "run scripts/build-guest.sh (needs rustc with the aarch64-unknown-none target)",
-            );
-        assert!(status.success(), "guest fixture build failed");
-    });
-    std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-}
-
-fn image(name: &str) -> Image {
-    Image::parse(&guest(name)).expect("parse")
-}
-
-/// One loadable segment for [`elf`].
-struct Load<'a> {
-    vaddr: u64,
-    offset: u64,
-    file_bytes: &'a [u8],
-    memory_size: u64,
-    flags: u32,
-    align: u64,
-}
-
-/// Assemble a minimal ELF64 AArch64 executable around the given segments.
-///
-/// The header and program headers are written by hand so a test can describe
-/// shapes a linker will not produce on demand: overlapping segments, an entry
-/// outside the code, an alignment the kernel would reject.
-fn elf(entry: u64, loads: &[Load<'_>]) -> Vec<u8> {
-    let mut bytes = vec![0u8; 64 + 56 * loads.len()];
-    bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-    bytes[4] = 2; // ELFCLASS64
-    bytes[5] = 1; // ELFDATA2LSB
-    bytes[6] = 1; // EV_CURRENT
-    bytes[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    bytes[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
-    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-    bytes[24..32].copy_from_slice(&entry.to_le_bytes());
-    bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-    bytes[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    bytes[56..58].copy_from_slice(&(loads.len() as u16).to_le_bytes());
-    for (index, load) in loads.iter().enumerate() {
-        let base = 64 + 56 * index;
-        bytes[base..base + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        bytes[base + 4..base + 8].copy_from_slice(&load.flags.to_le_bytes());
-        bytes[base + 8..base + 16].copy_from_slice(&load.offset.to_le_bytes());
-        bytes[base + 16..base + 24].copy_from_slice(&load.vaddr.to_le_bytes());
-        bytes[base + 24..base + 32].copy_from_slice(&load.vaddr.to_le_bytes());
-        bytes[base + 32..base + 40].copy_from_slice(&(load.file_bytes.len() as u64).to_le_bytes());
-        bytes[base + 40..base + 48].copy_from_slice(&load.memory_size.to_le_bytes());
-        bytes[base + 48..base + 56].copy_from_slice(&load.align.to_le_bytes());
-        let end = load.offset as usize + load.file_bytes.len();
-        if bytes.len() < end {
-            bytes.resize(end, 0);
-        }
-        bytes[load.offset as usize..end].copy_from_slice(load.file_bytes);
-    }
-    bytes
-}
-
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
-const PF_R: u32 = 4;
 
 #[test]
 fn every_loadable_segment_is_mapped_and_none_is_dropped() {
@@ -271,6 +191,7 @@ fn overlapping_segments_are_merged_and_the_later_bytes_win() {
                 align: 0,
             },
         ],
+        None,
     );
     let image = Image::parse(&bytes).expect("parse");
     let space = AddressSpace::from_image(&image).expect("space");
@@ -306,6 +227,7 @@ fn an_entry_outside_an_executable_segment_is_refused() {
             flags: PF_R | PF_W,
             align: 0,
         }],
+        None,
     );
     let error = Image::parse(&bytes).expect_err("no executable segment");
     assert!(
@@ -326,6 +248,7 @@ fn a_segment_whose_address_and_offset_disagree_is_refused() {
             flags: PF_R | PF_X,
             align: 0x1000,
         }],
+        None,
     );
     let error = Image::parse(&bytes).expect_err("misaligned segment");
     assert!(
@@ -364,6 +287,7 @@ fn a_segment_over_the_engine_limit_is_refused_by_the_loader() {
             flags: PF_R | PF_X,
             align: 0,
         }],
+        None,
     );
     let image = Image::parse(&bytes).expect("parse");
     let error = AddressSpace::from_image(&image).expect_err("too big for one region");
