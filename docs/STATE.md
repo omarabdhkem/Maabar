@@ -215,13 +215,11 @@ the target, and the only way in is the branch from the other side of the supervi
 refused at `a606974` with `branch target address 0x21019c was not emitted` and exits 5 at `4761edf`.
 `syscalls_poll` runs to the end at `4761edf`: three `ppoll` answers and the exit, status 0.
 
-The image's stop is a decode refusal and nothing else. At `4761edf` the 5.1 MB image still stops at
-`0x264ba4` on `0xad010000`, the same word and the same address as at `1fc66ae`, in the loads and
-stores family. The census at this head is 4263 bodies, 74230 words, 3485 refused (4.69%), 123
-classes, unchanged from `1fc66ae`: the reachability fix moves which block starts are emitted, not
-which words decode.
+The image's stop is a decode refusal and nothing else. `4761edf` changed nothing about it - the same
+word at the same address, and the census identical - because that fix moves which block starts are
+emitted, not which words decode. `718a18c` does move it, seven instructions, and the wall is now the
+one named above.
 
 Bodies are finer than the image's symbol table - one per function, cut again after every call and
 every exception - because the engine enters only an address the code map names as a body. A branch
-into the middle of a body is therefore reported as a memory fault at the address the guest branched
-to, which is the engine's rule and not something the loader can paper over.
+into the middle of a body is the engine's to carry, and it does: see the fixtures above.
