@@ -200,6 +200,9 @@ fn main() -> ExitCode {
     if let Some(exception) = &run.exception {
         eprintln!("exception: {exception}");
     }
+    if let Some(address) = run.chain_exit {
+        eprintln!("the chain left translated code at 0x{address:x}");
+    }
     if let Some(fault) = run.guest_fault {
         eprintln!("{fault}");
     } else if run.fault == Fault::GuestFault {

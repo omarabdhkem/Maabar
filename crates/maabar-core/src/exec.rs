@@ -127,6 +127,11 @@ pub struct Run {
     pub fault: Fault,
     /// Where a guest fault happened, when the interpreter reproduced it.
     pub guest_fault: Option<GuestFault>,
+    /// The address the engine reported when the chain left translated code: the
+    /// address the guest branched to that no body starts at, or the end of the body
+    /// a block ran past. It is not a memory address and carries no width, which is
+    /// why it is not a [`GuestFault`].
+    pub chain_exit: Option<u64>,
     /// The exception instruction the run stopped on, when it stopped on one.
     pub exception: Option<Exception>,
     /// The status a guest asked for with `exit` or `exit_group`.
@@ -245,6 +250,7 @@ pub fn run_image_with_slots(
     let mut exit = None;
     let mut exception = None;
     let mut guest_fault = None;
+    let mut chain_exit = None;
     let fault = loop {
         // The state the call is entered with, kept because the replay that
         // identifies which of several identical exception words ran has to start
@@ -338,6 +344,12 @@ pub fn run_image_with_slots(
                 }
             }
             Fault::GuestFault => {
+                // The engine knows where the chain left translated code; the
+                // interpreter replay is only for a memory access, which the engine
+                // does not put an address on.
+                if context.fault_address_valid != 0 {
+                    chain_exit = Some(context.fault_address);
+                }
                 guest_fault = localise(image, entry_address, arguments, MAX_EXECUTION_STEPS);
                 break fault;
             }
@@ -396,6 +408,7 @@ pub fn run_image_with_slots(
         state,
         fault,
         guest_fault,
+        chain_exit,
         exception,
         exit,
         stdout: process.io.out,
