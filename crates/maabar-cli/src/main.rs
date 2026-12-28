@@ -208,10 +208,7 @@ fn main() -> ExitCode {
             // error because a run that ends here never produces a report, and a
             // stop that drops them reports a program that printed as one that
             // did not.
-            if let MaabarError::UnimplementedSyscall {
-                stdout, stderr, ..
-            } = &error
-            {
+            if let MaabarError::UnimplementedSyscall { stdout, stderr, .. } = &error {
                 use std::io::Write as _;
                 if !stdout.is_empty() {
                     eprintln!(

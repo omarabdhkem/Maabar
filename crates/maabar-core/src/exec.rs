@@ -1354,9 +1354,44 @@ pub fn interpret_image(
         })
         .collect();
     let unit = TranslationUnit::new(&unit_bodies, entry_address);
-    let translated = InterpreterBackend::new()
-        .translate_unit(&unit)
-        .map_err(MaabarError::Engine)?;
+    let translated = match InterpreterBackend::new().translate_unit(&unit) {
+        Ok(translated) => translated,
+        Err(error) => {
+            // Which body holds the word is not in the error, and finding it by
+            // hand means guessing: compile each body alone and say which one
+            // fails, with the words around the offset it names.
+            if std::env::var("MAABAR_UNIT_DEBUG").is_ok() {
+                for body in &unit_bodies {
+                    let single = TranslationUnit::new(std::slice::from_ref(body), body.address);
+                    if let Err(inner) = InterpreterBackend::new().translate_unit(&single)
+                        && format!("{inner}").contains("X31")
+                    {
+                        eprintln!(
+                            "the first body that fails alone is 0x{:x} ({} bytes): {inner}",
+                            body.address,
+                            body.code.len()
+                        );
+                        let words: Vec<String> = (0..body.code.len() / 4)
+                            .take(16)
+                            .map(|index| {
+                                let at = index * 4;
+                                let word = u32::from_le_bytes([
+                                    body.code[at],
+                                    body.code[at + 1],
+                                    body.code[at + 2],
+                                    body.code[at + 3],
+                                ]);
+                                format!("+{at:#04x} 0x{word:08x}")
+                            })
+                            .collect();
+                        eprintln!("  {}", words.join("  "));
+                        break;
+                    }
+                }
+            }
+            return Err(MaabarError::Engine(error));
+        }
+    };
     let Some(plan) = translated.execution_plan() else {
         return Ok(InterpretRun {
             entry: entry_address,

@@ -75,6 +75,7 @@ pub fn call(number: u64) -> Option<Call> {
         // fixture carried it too, so the two agreed with each other and not with the
         // guest. The image's __init_tp is what settled it: it calls 96.
         96 => "set_tid_address",
+        215 => "munmap",
         222 => "mmap",
         226 => "mprotect",
         278 => "getrandom",
@@ -344,6 +345,7 @@ pub fn answer(
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         96 => Ok(Answer::Return(1)),
         222 => Ok(Answer::Return(mmap(arguments, memory, process))),
+        215 => Ok(Answer::Return(munmap(arguments, memory))),
         226 => Ok(Answer::Return(0)),
         132 | 134 => Ok(Answer::Return(0)),
         278 => Ok(Answer::Return(getrandom(arguments, memory))),
@@ -1105,6 +1107,32 @@ fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
         process.mapping_top = address;
     }
     address
+}
+
+/// `munmap(address, length)`: 0 when the range was unmapped, or a negative errno.
+///
+/// The engine owns the address space and does the work: it splits a region when
+/// the range is part of one, refuses a range that is not fully mapped, and
+/// leaves a real hole that a later access faults on. Nothing here checks a
+/// pointer before an access - a use-after-free has to fault at the guest's own
+/// load, not be caught by the syscall that freed it.
+///
+/// A range that is not page-aligned, or is empty, is `EINVAL`, which is what
+/// Linux answers for both. A range that is not fully mapped is `EINVAL` as well:
+/// the engine refuses it with the memory unchanged, and answering anything else
+/// would tell the guest a hole exists where none does.
+fn munmap(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    let (address, length) = (arguments[0], arguments[1]);
+    if length == 0 || address % PAGE_SIZE != 0 {
+        return negated(EINVAL);
+    }
+    let Ok(length) = usize::try_from(length.div_ceil(PAGE_SIZE) * PAGE_SIZE) else {
+        return negated(EINVAL);
+    };
+    match memory.unmap(address, length) {
+        Ok(()) => 0,
+        Err(_) => negated(EINVAL),
+    }
 }
 
 /// The seed `getrandom` starts its stream from.

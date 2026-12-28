@@ -142,9 +142,7 @@ fn a_stop_still_carries_what_the_guest_wrote() {
     let image = Image::parse(&guest("write_then_unknown")).expect("parse");
     let error = run_image(&image, None, [0; 6]).expect_err("futex is not implemented");
     match error {
-        MaabarError::UnimplementedSyscall {
-            number, stdout, ..
-        } => {
+        MaabarError::UnimplementedSyscall { number, stdout, .. } => {
             assert_eq!(number, 98, "AArch64 Linux's futex");
             assert_eq!(
                 stdout, b"hello\n",
