@@ -164,6 +164,16 @@ const ENTRY_AUXV_SIZE: u64 = ENTRY_AUXV_PAIRS * 16;
 /// Bytes `AT_RANDOM` points at.
 const ENTRY_RANDOM_SIZE: u64 = 16;
 
+/// The bytes `AT_RANDOM` points at, fixed rather than fresh.
+///
+/// A run that does not reproduce cannot be compared with the next one, and the
+/// value of this emulator is being able to say exactly what the guest saw. Two runs
+/// of the same image at the same head differed by five steps and one supervisor call
+/// while this was read from `/dev/urandom`, which is five steps nobody can explain.
+/// A caller that wants different bytes can pass its own; nothing in this emulator
+/// needs them to be unpredictable.
+const ENTRY_RANDOM: [u8; ENTRY_RANDOM_SIZE as usize] = *b"maabar-guest-see";
+
 /// Bytes the entry block occupies: the words, the auxiliary vector, the name and
 /// its terminator, and the random bytes, with room for alignment.
 const ENTRY_BLOCK_SIZE: u64 = ENTRY_ARGV_SIZE + ENTRY_AUXV_SIZE + 0x20;
@@ -411,10 +421,7 @@ fn build_entry_block(
     let auxv = address + ENTRY_ARGV_SIZE;
     let name = auxv + ENTRY_AUXV_SIZE;
     let random = name + 8;
-    let mut seed = [0u8; ENTRY_RANDOM_SIZE as usize];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| std::io::Read::read_exact(&mut source, &mut seed))
-        .map_err(MaabarError::NoRandomBytes)?;
+    let seed = ENTRY_RANDOM;
 
     let words = [
         (address, 1), // argc

@@ -1,4 +1,4 @@
-# State, 28 December 2026, 12:44 EET
+# State, 28 December 2026, 12:57 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table` at `732e101`; every number here was measured on the head named
@@ -358,6 +358,20 @@ sixteen random bytes. None of them is the end of the mapped arguments region, an
 coincides numerically at one page - at eight pages the fault moved to `stack_top + 0x8006` while
 `AT_PAGESZ` stayed `0x1000`. The number the guest walks to is the amount of memory mapped, which nothing
 handed to the guest carries. Do not re-open this.
+
+### Two dead ends closed, and one run made repeatable
+
+- **The argument block does not carry the region end.** Every value was dumped in hex; none is the end of
+  the mapped arguments region, and `AT_PAGESZ` only coincides with it at one page - at eight pages the
+  fault moved to `stack_top + 0x8006` while `AT_PAGESZ` stayed `0x1000`.
+- **The auxiliary-vector walk is not skipped.** Its stores land: `libc.auxv[AT_PHDR]` at
+  `0x7ffefffffeb8` holds `0x200040` and `libc.auxv[AT_PHENT]` holds `0x38`. The only branch that could skip
+  it is the `envp` loop's `cbnz` at `0x25e21c`, which can only skip itself.
+- **`AT_RANDOM` is fixed.** It was read from `/dev/urandom` on every run, and two runs of the same image at
+  the same head differed by five steps and one supervisor call. It is now the constant `maabar-guest-see`,
+  and three consecutive runs give the same summary line: `fault_address=0x7fff00001006 steps=3824
+  translations=19 entries=5 syscalls=4`. `getrandom` (278) still reads `/dev/urandom` and needs the same
+  treatment before a run that uses it can be called repeatable.
 
 The path list I reported at `422e431` - seven refused words in five classes between `main` and `write` -
 has been superseded by the delivery agent's decoding: `0x88dffd08` is `ldar w8, [x8]` and `0x089ffd28` is
