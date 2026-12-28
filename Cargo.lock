@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "translation-core"
 version = "0.6.0"
-source = "git+https://github.com/omarabdhkem/Barzek?rev=9bc67ab#9bc67ab926d386222e0ae22d53ed09faeb452b6f"
+source = "git+https://github.com/omarabdhkem/Barzek?rev=a0a2fe5#a0a2fe59048f4d08b3e359f09cb3fbcefefcd66f"
 dependencies = [
  "libc",
  "libloading",
