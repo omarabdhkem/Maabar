@@ -178,11 +178,12 @@ fn main() -> ExitCode {
         // from - and not a count of translated blocks, which the engine does not
         // report.
         eprintln!(
-            "bodies={} translations={} entries={} syscalls={}",
+            "bodies={} translations={} entries={} syscalls={} steps={}",
             run.bodies.len(),
             run.translations,
             run.engine_entries,
-            run.syscalls
+            run.syscalls,
+            run.steps
         );
     }
     eprintln!(
@@ -202,7 +203,12 @@ fn main() -> ExitCode {
     if let Some(fault) = run.guest_fault {
         eprintln!("{fault}");
     } else if run.fault == Fault::GuestFault {
-        eprintln!("guest fault, address not located");
+        // A guest fault without an address is either a run that fell off the end of a
+        // body or one that used its whole step allowance. The count tells them apart.
+        eprintln!(
+            "guest fault, address not located, after {} step(s)",
+            run.steps
+        );
     }
     eprintln!("x0 = {}", run.x0);
     if run.syscalls > 0 {

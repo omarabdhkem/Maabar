@@ -140,6 +140,14 @@ pub struct Run {
     /// How many call targets the runtime translated, which is a cache miss
     /// count: a second run of the same image translates nothing new.
     pub translations: usize,
+    /// How many guest instructions the run executed, summed over its entries.
+    ///
+    /// The engine counts down a step allowance per entry and resets it on every
+    /// entry, so the total is what each entry used: the allowance minus what was
+    /// left when it returned. A run that falls off the end of a body and a run that
+    /// exhausts the allowance both end without an address, and this is what tells
+    /// them apart.
+    pub steps: usize,
     /// How many times the emulator entered the engine: once for the entry, and
     /// once for every supervisor call it answered and came back from. It is not
     /// the number of translated blocks entered - a unit chains its own blocks
@@ -232,6 +240,7 @@ pub fn run_image_with_slots(
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
     let mut syscalls = 0usize;
+    let mut steps = 0usize;
     let mut engine_entries = 0usize;
     let mut exit = None;
     let mut exception = None;
@@ -266,6 +275,9 @@ pub fn run_image_with_slots(
         } else {
             runtime.resume(entry_point, &mut context);
         }
+        // Each entry is handed the whole allowance, so what this one used is the
+        // difference between the allowance and what came back.
+        steps += (MAX_EXECUTION_STEPS as u64).saturating_sub(context.steps) as usize;
         let fault = Fault::from_code(context.fault);
         match fault {
             Fault::SupervisorCall => {
@@ -390,6 +402,7 @@ pub fn run_image_with_slots(
         stderr: process.io.err,
         syscalls,
         translations,
+        steps,
         engine_entries,
     })
 }
