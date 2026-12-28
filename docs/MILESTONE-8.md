@@ -39,10 +39,10 @@ and that the block's end is the stack top.
 - **`envp` is empty and the auxiliary vector holds only `AT_NULL`.** A program that reads
   `getauxval` or walks `envp` finds nothing, which is honest for an emulator that has no
   environment of its own to pass on.
-- **The reference interpreter still starts at the stack's end, not at the block.** The engine's
+- **The reference interpreter started at the stack's end, not at the block.** The engine's
   interpreter takes `SP` from the memory it is given, and the memory's stack pointer is the end of
-  the region. So a replay for fault localisation starts from a different `SP` than the run did,
-  and can fault somewhere else. The engine's own fault address is what makes that acceptable.
+  the region, so a replay began 64 bytes from where the run did. Milestone 9 moves the block to
+  that address to close it.
 - **On main the real image still stops before any of this.** Main pins `c1521ef`, which refuses
   `X31` at `_start`; the block is measured with the engine branches that fix that and report the
   fault address, merged locally and pinned by path.

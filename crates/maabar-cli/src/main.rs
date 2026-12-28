@@ -206,6 +206,13 @@ fn print_layout(image: &Image) -> Result<(), MaabarError> {
                 region.size,
                 layout.tls.map_or(0, |tls| tls.thread_pointer)
             ),
+            RegionKind::Arguments => println!(
+                "  args  0x{:08x}..0x{:08x} {} {:>6} byte(s), the entry stack pointer",
+                region.base,
+                region.end(),
+                region.permissions(),
+                region.size
+            ),
             RegionKind::Stack => println!(
                 "  stack 0x{:08x}..0x{:08x} {} {:>6} byte(s), sp 0x{:x}",
                 region.base,

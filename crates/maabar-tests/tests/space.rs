@@ -10,6 +10,8 @@ mod common;
 
 use common::{Load, PF_R, PF_W, PF_X, elf, image};
 
+const STACK_BLOCK: u64 = 0x40;
+
 use maabar_core::{
     AddressSpace, ENGINE_REGION_LIMIT, Fault, Image, PAGE_SIZE, RegionKind, STACK_SIZE, run_image,
 };
@@ -62,13 +64,23 @@ fn the_stack_is_mapped_where_the_layout_says_and_the_page_below_it_is_not() {
         block.address,
         "SP is the block, not the top"
     );
-    assert_eq!(block.end, layout.stack_top, "and the block ends at the top");
+    assert_eq!(
+        block.address, layout.stack_top,
+        "the block starts where the stack region ends, which is where the engine's interpreter starts"
+    );
 
     let stack = layout.region_at(layout.stack_base).expect("stack region");
     assert_eq!(stack.kind, RegionKind::Stack);
     assert_eq!(stack.size, STACK_SIZE as u64);
     assert!(layout.is_mapped(layout.stack_top - 1), "last stack byte");
-    assert!(!layout.is_mapped(layout.stack_top), "one past the top");
+    assert!(
+        layout.is_mapped(layout.stack_top),
+        "the entry stack pointer is a mapped address: the argument block is there"
+    );
+    assert!(
+        !layout.is_mapped(layout.stack_top + STACK_BLOCK),
+        "and one past the block is not"
+    );
     assert!(layout.is_guard(layout.guard_base), "guard page");
     assert!(
         !layout.is_mapped(layout.guard_base),
@@ -162,7 +174,12 @@ fn the_entry_stack_pointer_points_at_the_argument_block() {
     let space = AddressSpace::from_image(&image).expect("space");
     let block = space.layout().entry_block.expect("an entry block");
     assert_eq!(space.stack_pointer(), block.address, "SP is where argc is");
-    assert!(block.address < block.end, "the block is inside the stack");
+    assert!(block.address < block.end, "the block has bytes");
+    assert_eq!(
+        space.stack_pointer(),
+        space.memory().stack_pointer(),
+        "the reference interpreter starts where the run did, or a replay is unsound"
+    );
 
     let run = run_image(&image, None, [0; 6]).expect("run");
     assert_eq!(run.fault, Fault::None, "reading [sp] does not fault");

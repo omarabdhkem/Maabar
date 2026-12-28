@@ -87,9 +87,10 @@ Milestone 6: a call that returns.
 
 Milestone 8: the stack a process starts on.
 
-- The guest's entry `SP` points at an argument block at the top of the stack: `argc`, `argv`,
-  `envp`, `AT_NULL`, with the strings above them, so `[sp]` is readable the way a real `_start`
-  expects. `--layout` prints the block.
+- The guest's entry `SP` points at an argument block: `argc`, `argv`, `envp`, `AT_NULL`, with the
+  strings above them, so `[sp]` is readable the way a real `_start` expects. The block sits at the
+  address the engine's reference interpreter starts from, so a replay begins where the run did.
+  `--layout` prints the block.
 - With the engine's `X31` and fault-address branches, the static musl image now runs through
   `_start` and stops inside `__libc_start_main` on a decode gap in the engine, not on a layout
   mistake here.
@@ -110,7 +111,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 All three pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
 the `aarch64-unknown-none` target and `rust-lld`, which the standard rustup toolchain has.
 
-`docs/MILESTONE-1.md` to `docs/MILESTONE-8.md` have the milestones with their numbers,
+`docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
 

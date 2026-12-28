@@ -40,6 +40,8 @@ pub enum RegionKind {
     ThreadLocal,
     /// The guest stack the engine allocates.
     Stack,
+    /// The argument block the guest's entry stack pointer points at.
+    Arguments,
 }
 
 /// The initial thread's copy of the image's thread-local storage.
@@ -273,6 +275,15 @@ impl AddressSpace {
         // allocated, so the guest's entry `SP` points at `argc` the way a
         // kernel's does.
         let block = build_entry_block(&mut memory, stack_top)?;
+        regions.push(Region {
+            base: block.address,
+            size: ENTRY_BLOCK_SIZE,
+            kind: RegionKind::Arguments,
+            executable: false,
+            writable: true,
+            segments: Vec::new(),
+        });
+        regions.sort_by_key(|region| region.base);
 
         Ok(Self {
             memory,
@@ -325,7 +336,8 @@ impl AddressSpace {
 /// and `envp` is empty, which is a plausible process entry and nothing more: it
 /// is not the caller's environment and it does not pretend to be.
 fn build_entry_block(memory: &mut GuestMemory, stack_top: u64) -> Result<EntryBlock, MaabarError> {
-    let address = stack_top - ENTRY_BLOCK_SIZE;
+    let address = stack_top;
+    memory.map_region(address, vec![0; ENTRY_BLOCK_SIZE as usize])?;
     let argv0 = address + 0x30;
     let words = [
         (address, 1), // argc
@@ -343,7 +355,7 @@ fn build_entry_block(memory: &mut GuestMemory, stack_top: u64) -> Result<EntryBl
     }
     Ok(EntryBlock {
         address,
-        end: stack_top,
+        end: address + ENTRY_BLOCK_SIZE,
         argc: 1,
         argv0,
         name: ENTRY_NAME,
