@@ -545,11 +545,14 @@ pub fn run_image_watching(
                             );
                             for record in &syscall_log[first..] {
                                 eprintln!(
-                                    "  {}({:#x}, {:#x}, {:#x}) -> {:#x}",
+                                    "  {}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) -> {:#x}",
                                     record.number,
                                     record.arguments[0],
                                     record.arguments[1],
                                     record.arguments[2],
+                                    record.arguments[3],
+                                    record.arguments[4],
+                                    record.arguments[5],
                                     record.result
                                 );
                             }
