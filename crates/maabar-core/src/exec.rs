@@ -126,6 +126,45 @@ impl fmt::Display for GuestFault {
 }
 
 /// The result of one run.
+/// How many single-branch bodies a divergence replay follows before it stops.
+const DIVERGENCE_HOPS: usize = 8;
+
+/// How far a divergence replay runs before it gives up.
+const DIVERGENCE_INSTRUCTIONS: usize = 512;
+
+/// The last body a run entered, and where the two paths first disagree in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergenceReport {
+    /// The body's entry address.
+    pub body: u64,
+    /// The first instruction the translated path and the interpreter disagree on,
+    /// or `None` when they agree for the whole replay.
+    pub found: Option<DivergencePoint>,
+}
+
+/// One instruction where the two paths disagree, with the state each reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergencePoint {
+    /// How many instructions ran before the one that differs.
+    pub instruction: usize,
+    /// The address of the instruction that differs.
+    pub pc: u64,
+    /// The word at that address.
+    pub word: u32,
+    /// The registers the translated path reached.
+    pub translated: [u64; 31],
+    /// The registers the interpreter reached.
+    pub interpreted: [u64; 31],
+    /// The stack pointer the translated path reached.
+    pub translated_sp: u64,
+    /// The stack pointer the interpreter reached.
+    pub interpreted_sp: u64,
+    /// The flags the translated path reached, in the low byte.
+    pub translated_flags: u64,
+    /// The flags the interpreter reached, in the low byte.
+    pub interpreted_flags: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     /// Symbol the run was entered at.
@@ -200,6 +239,9 @@ pub struct Run {
     /// without returning to the emulator, and the engine reports no count for
     /// that - so it is the emulator's side of the traffic and nothing more.
     pub engine_entries: usize,
+    /// The last body the run entered and where the translated path and the
+    /// reference interpreter first disagree in it, when divergence was asked for.
+    pub divergence: Option<DivergenceReport>,
 }
 
 /// Run an image, entered at `entry_symbol` or at the image's own entry point.
@@ -262,7 +304,16 @@ pub fn run_image_observed(
     trace: Option<usize>,
     peeks: &[u64],
 ) -> Result<Run, MaabarError> {
-    run_image_watching(image, entry_symbol, arguments, slots, trace, peeks, None)
+    run_image_watching(
+        image,
+        entry_symbol,
+        arguments,
+        slots,
+        trace,
+        peeks,
+        None,
+        false,
+    )
 }
 
 /// Run an image with a watch on one guest register.
@@ -282,6 +333,7 @@ pub fn run_image_watching(
     trace: Option<usize>,
     peeks: &[u64],
     watched_register: Option<u8>,
+    diverge: bool,
 ) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
@@ -308,6 +360,9 @@ pub fn run_image_watching(
         runtime.enable_trace(capacity);
     }
     runtime.watch_register(watched_register);
+    if diverge {
+        runtime.arm_snapshots();
+    }
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
     let mut registers = [0u64; 31];
     registers[..arguments.len()].copy_from_slice(&arguments);
@@ -512,6 +567,96 @@ pub fn run_image_watching(
         flags: context.flags,
         thread_pointer: context.thread_pointer,
     };
+    let divergence = if diverge {
+        runtime.snapshot().map(|snapshot| {
+            // A body that is a single unconditional branch transfers control
+            // without touching a register, so the callee is entered with exactly
+            // the state the snapshot holds: following the branch and replaying the
+            // callee's bytes is the same replay, one body further in. Without
+            // this the replay stops at a four-byte tail call and reports
+            // agreement that covers one instruction.
+            let mut entry = snapshot.clone();
+            let mut found = None;
+            for _ in 0..DIVERGENCE_HOPS {
+                let Some(code) = code_at(&bodies, entry.pc) else {
+                    break;
+                };
+                found = runtime
+                    .first_divergence_against(&entry, &code, DIVERGENCE_INSTRUCTIONS)
+                    .map(|found| DivergencePoint {
+                        instruction: found.instruction,
+                        pc: found.pc,
+                        word: found.word,
+                        translated: found.translated,
+                        interpreted: found.interpreted,
+                        translated_sp: found.translated_sp,
+                        interpreted_sp: found.interpreted_sp,
+                        translated_flags: found.translated_flags,
+                        interpreted_flags: (u8::from(found.interpreted_flags.n) << 3)
+                            | (u8::from(found.interpreted_flags.z) << 2)
+                            | (u8::from(found.interpreted_flags.c) << 1)
+                            | u8::from(found.interpreted_flags.v),
+                    });
+                if found.is_some() {
+                    break;
+                }
+                // A single `b` is a tail call: the callee sees the state the
+                // branch was taken with, so the replay continues there.
+                let Some(word) = code.get(..4).and_then(|word| word.try_into().ok()) else {
+                    break;
+                };
+                let word = u32::from_le_bytes(word);
+                if code.len() != 4 || word & 0x7c00_0000 != 0x1400_0000 {
+                    break;
+                }
+                let displacement = signed_words(word & 0x03ff_ffff, 26) * 4;
+                let target = (entry.pc as i64 + displacement) as u64;
+                entry = translation_core::runtime::BodySnapshot {
+                    pc: target,
+                    ..entry
+                };
+            }
+            DivergenceReport {
+                body: snapshot.pc,
+                found,
+            }
+        })
+    } else {
+        None
+    };
+    if let Ok(spec) = std::env::var("MAABAR_STEP_PROBE")
+        && let Ok(address) = u64::from_str_radix(spec.trim_start_matches("0x"), 16)
+        && let Some(snapshot) = runtime.snapshot()
+        && let Ok(word) = snapshot.memory.read_width(address, 4)
+    {
+        let mut map = CodeMap::new();
+        let _ = map.insert(address, (word as u32).to_le_bytes().to_vec());
+        let step = TranslationRuntime::new(map);
+        let mut memory = snapshot.memory.clone();
+        let mut context = GuestContext {
+            registers: snapshot.registers,
+            sp: snapshot.sp,
+            flags: snapshot.flags,
+            fault: 0,
+            memory: &mut memory,
+            steps: MAX_EXECUTION_STEPS as u64,
+            thread_pointer: 0,
+            exception: 0,
+            exception_pc: 0,
+            fault_address: 0,
+            fault_address_valid: 0,
+        };
+        let next = step.call(address, &mut context);
+        eprintln!(
+            "step probe 0x{address:x} word 0x{:08x}: fault {} fault_address 0x{:x} valid {} next 0x{next:x} sp 0x{:x} x30 0x{:x}",
+            word as u32,
+            context.fault,
+            context.fault_address,
+            context.fault_address_valid,
+            context.sp,
+            context.registers[30]
+        );
+    }
     let body_names: Vec<String> = bodies.iter().map(|body| body.name.clone()).collect();
     let translations = runtime.translations();
     let peeks: Vec<(u64, Option<u64>)> = peeks
@@ -550,6 +695,7 @@ pub fn run_image_watching(
         register_windows,
         syscall_log,
         engine_entries,
+        divergence,
     })
 }
 
@@ -663,6 +809,15 @@ fn branch_target(word: u32, pc: u64) -> Option<u64> {
 fn signed_words(immediate: u32, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((u64::from(immediate) << shift) as i64) >> shift
+}
+
+/// The code from `address` to the end of the body that holds it.
+fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
+    let body = bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)?;
+    let offset = (address - body.address) as usize;
+    Some(body.bytes[offset..].to_vec())
 }
 
 /// `X0..=X5`, which is where a call's arguments are.

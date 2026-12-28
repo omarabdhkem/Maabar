@@ -21,7 +21,9 @@ targets translated, times the emulator entered the engine, supervisor calls
 answered, guest steps - and leaves the rest of the report as it is. --trace keeps the
 last N body entries the engine made and prints them oldest first; it records entries
 into translated units, not guest calls. --peek reads eight bytes of guest memory at an
-address when the run ends, which is the only way to see what a store left behind.";
+address when the run ends, which is the only way to see what a store left behind.
+--diverge replays the last body the run entered on both the translated path and
+the reference interpreter and reports the first instruction where they differ.";
 
 enum Argument {
     Value(u64),
@@ -37,6 +39,7 @@ fn main() -> ExitCode {
     let mut stats = false;
     let mut trace = None;
     let mut watch: Option<u8> = None;
+    let mut diverge = false;
     let mut peeks: Vec<u64> = Vec::new();
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
@@ -89,6 +92,7 @@ fn main() -> ExitCode {
                 },
                 None => return fail("--peek needs an address"),
             },
+            "--diverge" => diverge = true,
             "--watch" => match arguments.next() {
                 Some(value) => match value.parse::<u8>() {
                     Ok(register) if register < 32 => watch = Some(register),
@@ -173,6 +177,7 @@ fn main() -> ExitCode {
         trace,
         &peeks,
         watch,
+        diverge,
     ) {
         Ok(run) => run,
         Err(error) => {
@@ -258,6 +263,44 @@ fn main() -> ExitCode {
     );
     if let Some(exception) = &run.exception {
         eprintln!("exception: {exception}");
+    }
+    if let Some(report) = &run.divergence {
+        match &report.found {
+            Some(point) => {
+                eprintln!(
+                    "divergence in body 0x{:x} at instruction {}: pc 0x{:x} word 0x{:08x}",
+                    report.body, point.instruction, point.pc, point.word
+                );
+                for (index, (translated, interpreted)) in point
+                    .translated
+                    .iter()
+                    .zip(point.interpreted.iter())
+                    .enumerate()
+                {
+                    if translated != interpreted {
+                        eprintln!(
+                            "  x{index}: translated 0x{translated:x} interpreted 0x{interpreted:x}"
+                        );
+                    }
+                }
+                if point.translated_sp != point.interpreted_sp {
+                    eprintln!(
+                        "  sp: translated 0x{:x} interpreted 0x{:x}",
+                        point.translated_sp, point.interpreted_sp
+                    );
+                }
+                if point.translated_flags != u64::from(point.interpreted_flags) {
+                    eprintln!(
+                        "  flags: translated 0x{:x} interpreted 0x{:x}",
+                        point.translated_flags, point.interpreted_flags
+                    );
+                }
+            }
+            None => eprintln!(
+                "no divergence in body 0x{:x}: the two paths agree",
+                report.body
+            ),
+        }
     }
     if let Some(address) = run.chain_exit {
         eprintln!("the chain left translated code at 0x{address:x}");
