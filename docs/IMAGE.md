@@ -16,23 +16,34 @@ libc does.
 
 ## Where the print actually goes
 
-`__stdio_write` is the only function in the image that contains `writev` (call 66), and it is **not
-reachable from `main`**. The path from `main` to the syscall is three frames deep:
+Two facts about the syscalls, both read from the symbol table and the words:
 
-```text
-main (0x224b58)
-  -> std::rt::lang_start_internal (0x240bc8)
-    -> std::sys::stdio::unix::Stderr's impl (0x2484e0)
-      -> write (0x266128, the musl wrapper) -> svc #0, call 64
-```
+- `writev` (call 66) appears in exactly one function, `__stdio_write` (0x261d88), and
+  `__stdio_write` is **not reachable from `main`** by any chain of direct calls. libc's stdio is not
+  how this program prints.
+- `write` (call 64) appears in exactly one function, `write` (0x266128), and that one **is**
+  reachable from `main` by direct calls, three frames deep:
 
-So Rust's own `std` buffers this program's output and `Stdout` is a `LineWriter`: a line leaves at
-the newline, through `write` (64), and not at exit through libc's stdio. `__stdio_write` and its
-`writev` are dead code here. Two things follow, and both were wrong assumptions at some point:
+  ```text
+  main (0x224b58)
+    -> std::rt::lang_start_internal (0x240bc8)
+      -> std::sys::stdio::unix::Stderr's impl (0x2484e0)
+        -> write (0x266128) -> svc #0, call 64
+  ```
 
-- the bytes appear when the guest calls `write`, not when the process exits;
-- `ioctl` answering `ENOTTY` does not make this program buffer to the end, because `LineWriter` never
-  asks whether the descriptor is a terminal.
+What a static walk cannot show is the last hop from Rust's printing machinery to `write`: `_print`
+(0x241efc) is a symbol in the image, and from it 178 functions are reachable by direct call, but
+`write` is not one of them. That call is indirect, so the claim this document supports is narrower
+than "the print goes through `write`": the only function that can carry the bytes is the `write` at
+0x266128, because it holds the only call 64 site, and it is reachable from `main`; how std reaches it
+is not visible in the call graph.
+
+Two things follow either way, and both were wrong assumptions at some point:
+
+- the bytes leave when the guest calls `write`, not when the process exits - `Stdout` in Rust's std
+  is a `LineWriter`, which flushes at the newline, and the code that would buffer to exit is the
+  libc stdio path this program does not reach;
+- `ioctl` answering `ENOTTY` does not make this program buffer to the end, for the same reason.
 
 ## The syscalls on libc's own startup path
 
