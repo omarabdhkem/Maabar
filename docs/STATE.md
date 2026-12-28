@@ -692,6 +692,19 @@ A golden record does not help with any of the three: it holds our behaviour stil
 was wrong. Only an implementation that is not ours catches this class, which is why the qemu
 comparison belongs in the record as a correctness check and not as a convenience.
 
+### Where the night ends, in the terms a stranger needs
+
+- The run is correct against `qemu-aarch64` 7.2.0 for the real image: `hello 55\n`, exit 3, no fault.
+- The gate has three lines and they answer different questions: our run against our record
+  (consistency), our run against the kernel (correctness), our record against the kernel (how far
+  behind our own gate was). The third is not automated yet - it is read from the two files - and
+  that is the one line still owed.
+- The reference interpreter still cannot compile the image: it stops on an FP move, `0x9e660008` at
+  code offset 12, so the backend differential remains closed and qemu is the oracle.
+- `PROT_NONE` is still unenforced, and it is the one known divergence left that can corrupt silently
+  rather than stop loudly: a guest that maps a guard page and overflows into it will scribble instead
+  of trapping.
+
 ## What is next, in order
 
 1. **The pair decode, then whatever the run hits next.** The image stops on the first word the engine
