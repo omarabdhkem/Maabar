@@ -264,6 +264,28 @@ fn main() -> ExitCode {
             "syscall {name}(0x{a:x}, 0x{b:x}, 0x{c:x}, 0x{d:x}, 0x{e:x}, 0x{f:x}) -> 0x{:x}",
             call.result
         );
+        // What the guest had at the call and what it got back, for the registers the
+        // code around the call depends on, plus anything else that moved.
+        eprintln!(
+            "  at call:   x19=0x{:x} x5=0x{:x} x0=0x{:x} x21=0x{:x}",
+            call.before[19], call.before[5], call.before[0], call.before[21]
+        );
+        eprintln!(
+            "  at resume: x19=0x{:x} x5=0x{:x} x0=0x{:x} x21=0x{:x}",
+            call.after[19], call.after[5], call.after[0], call.after[21]
+        );
+        let moved: Vec<String> = (0..31)
+            .filter(|index| call.before[*index] != call.after[*index])
+            .map(|index| {
+                format!(
+                    "x{index} 0x{:x} -> 0x{:x}",
+                    call.before[index], call.after[index]
+                )
+            })
+            .collect();
+        if !moved.is_empty() {
+            eprintln!("  moved: {}", moved.join(", "));
+        }
     }
     if !run.sp_history.is_empty() {
         eprintln!("stack pointer writes, oldest first:");

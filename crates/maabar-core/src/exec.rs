@@ -100,6 +100,10 @@ pub struct SyscallRecord {
     pub arguments: [u64; 6],
     /// The value the call returned, or the exit status.
     pub result: u64,
+    /// The general registers the guest had when it made the call.
+    pub before: [u64; 31],
+    /// The general registers handed back to the guest when the run resumed.
+    pub after: [u64; 31],
 }
 
 /// A guest memory fault the emulator could put an address on.
@@ -364,6 +368,7 @@ pub fn run_image_observed(
                 let site =
                     attribute_exception(&bodies, ExceptionKind::SupervisorCall, immediate, located);
                 let arguments = arguments_of(&context);
+                let registers_before = context.registers;
                 // The call's number is `X8` and its arguments are `X0..=X5`,
                 // which is where Linux takes them from. The memory the guest
                 // wrote is the memory the engine ran on, so a call reads what
@@ -381,6 +386,8 @@ pub fn run_image_observed(
                             number: context.registers[8],
                             arguments,
                             result: u64::from(status),
+                            before: registers_before,
+                            after: context.registers,
                         });
                         exit = Some(status);
                         exception = Some(site);
@@ -404,6 +411,8 @@ pub fn run_image_observed(
                             number: context.registers[8],
                             arguments,
                             result: value,
+                            before: registers_before,
+                            after: context.registers,
                         });
                         context.registers[0] = value;
                         entry_point = resume;
