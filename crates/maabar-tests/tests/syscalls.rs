@@ -59,6 +59,20 @@ fn writev_assembles_buffers_that_live_in_two_different_regions() {
 }
 
 #[test]
+fn the_descriptor_table_closes_duplicates_and_reports_its_streams() {
+    // Seven calls in a row: close(2), a write to the closed descriptor that must
+    // be EBADF, dup(1) into the free slot, a write through it that must reach
+    // standard output, fstat(1) with a character-device mode, fcntl(1, F_GETFD),
+    // and read(0) as end of file. The exit status is the number of the first check
+    // that failed, so zero means all seven held.
+    let image = Image::parse(&guest("syscalls_fd")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.exit, Some(0), "every check held");
+    assert_eq!(run.stdout, b"y\n", "the bytes written through the copy");
+    assert_eq!(run.syscalls, 8, "seven checks and the exit");
+}
+
+#[test]
 fn a_call_the_table_does_not_hold_still_refuses_by_number() {
     // `futex` is not in the table, and the refusal names it rather than returning a
     // zero the guest would act on.

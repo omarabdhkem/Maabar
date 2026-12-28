@@ -129,7 +129,17 @@ impl FileDescriptors {
         while self.slots.len() < start + 1 {
             self.slots.push(None);
         }
-        let index = self.slots.iter().skip(start).position(Option::is_none)? + start;
+        // A table with no free slot at or above `minimum` grows by one, which is
+        // what the kernel does: the new descriptor is the old length.
+        let index = self
+            .slots
+            .iter()
+            .skip(start)
+            .position(Option::is_none)
+            .map_or(self.slots.len(), |free| free + start);
+        while self.slots.len() <= index {
+            self.slots.push(None);
+        }
         self.slots[index] = Some(stream);
         Some(index as u64)
     }
@@ -403,13 +413,11 @@ fn read(arguments: &[u64; 6], memory: &GuestMemory, process: &Process) -> u64 {
 
 /// `dup(fd)` and `F_DUPFD`: a new descriptor on the same stream.
 fn dup(arguments: &[u64; 6], process: &mut Process, minimum: u64) -> u64 {
+    // `dup` takes one argument. Reading `X1` here would take whatever the guest
+    // happened to leave in it, which on the second call is a pointer from the
+    // first - and a minimum of that size asks for a slot far past any table.
     let Some(stream) = process.descriptors.stream(arguments[0]) else {
         return negated(EBADF);
-    };
-    let minimum = if arguments.len() > 1 && arguments[1] > minimum {
-        arguments[1]
-    } else {
-        minimum
     };
     process
         .descriptors
@@ -1052,6 +1060,20 @@ mod tests {
             negated(EBADF),
             "a descriptor that was never opened"
         );
+    }
+
+    #[test]
+    fn dup_ignores_the_second_argument_the_guest_left_in_x1() {
+        // `dup` takes one argument. A handler that read X1 would take whatever the
+        // guest left there, and on a second call that is a pointer from the first:
+        // the table then grows to that index and the call returns it.
+        let mut process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        assert_eq!(
+            dup(&[1, 0x20_0190, 0, 0, 0, 0], &mut process, 0),
+            3,
+            "the lowest free slot, not the number in X1"
+        );
+        assert_eq!(process.descriptors.len(), 4, "and the table did not grow");
     }
 
     #[test]
