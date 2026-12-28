@@ -2,7 +2,9 @@
 
 use std::process::ExitCode;
 
-use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_watching};
+use maabar_core::{
+    AddressSpace, Fault, Image, MaabarError, RegionKind, interpret_image, run_image_watching,
+};
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
@@ -22,6 +24,9 @@ answered, guest steps - and leaves the rest of the report as it is. --trace keep
 last N body entries the engine made and prints them oldest first; it records entries
 into translated units, not guest calls. --peek reads eight bytes of guest memory at an
 address when the run ends, which is the only way to see what a store left behind.
+--interpret runs the image through the reference interpreter alone and reports
+where it stops; the interpreter has no supervisor-call layer, so it stops at the
+image's first svc.
 --diverge replays the last body the run entered on both the translated path and
 the reference interpreter and reports the first instruction where they differ.";
 
@@ -40,6 +45,7 @@ fn main() -> ExitCode {
     let mut trace = None;
     let mut watch: Option<u8> = None;
     let mut diverge = false;
+    let mut interpret = false;
     let mut peeks: Vec<u64> = Vec::new();
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
@@ -93,6 +99,7 @@ fn main() -> ExitCode {
                 None => return fail("--peek needs an address"),
             },
             "--diverge" => diverge = true,
+            "--interpret" => interpret = true,
             "--watch" => match arguments.next() {
                 Some(value) => match value.parse::<u8>() {
                     Ok(register) if register < 32 => watch = Some(register),
@@ -168,6 +175,22 @@ fn main() -> ExitCode {
             return fail(&format!("no symbol named `{target_name}` in the image"));
         };
         slots.push((address, target));
+    }
+    if interpret {
+        let outcome = match interpret_image(&image, entry.as_deref(), registers) {
+            Ok(outcome) => outcome,
+            Err(error) => return fail(&error.to_string()),
+        };
+        eprintln!(
+            "interpreted from 0x{:x}: stopped {} exception {:?} sp 0x{:x}",
+            outcome.entry, outcome.stopped, outcome.exception, outcome.sp
+        );
+        for (index, value) in outcome.registers.iter().enumerate() {
+            if *value != 0 {
+                eprintln!("  x{index} = 0x{value:x}");
+            }
+        }
+        return ExitCode::SUCCESS;
     }
     let run = match run_image_watching(
         &image,

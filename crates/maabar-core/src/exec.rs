@@ -1177,3 +1177,92 @@ mod attribution_tests {
         assert_eq!(refusal.candidates, vec!["first+0x4", "second+0x4"]);
     }
 }
+
+/// What an interpreter-only run did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterpretRun {
+    /// The address the run was entered at.
+    pub entry: u64,
+    /// Guest `X0..=X30` when it stopped.
+    pub registers: [u64; 31],
+    /// The guest stack pointer when it stopped.
+    pub sp: u64,
+    /// The exception the interpreter stopped on, if it stopped on one.
+    pub exception: Option<(String, u16)>,
+    /// The reason it stopped, when it was not an exception.
+    pub stopped: String,
+}
+
+/// Run the image through the reference interpreter alone.
+///
+/// The interpreter has no supervisor-call layer: it surfaces the exception rather
+/// than answering it, so this stops at the image's first `svc` by construction. It
+/// exists to show how far the interpreter gets on its own and where it stops, which
+/// is a different question from how far the translated path gets.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn interpret_image(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+) -> Result<InterpretRun, MaabarError> {
+    let bodies = image.function_bodies()?;
+    if bodies.is_empty() {
+        return Err(MaabarError::NoFunctionBodies);
+    }
+    let entry_address = match entry_symbol {
+        Some(name) => image
+            .symbol_address(name)
+            .ok_or_else(|| MaabarError::NoSuchSymbol {
+                name: name.to_owned(),
+            })?,
+        None => image.entry,
+    };
+    let unit_bodies: Vec<UnitBody<'_>> = bodies
+        .iter()
+        .map(|body| UnitBody {
+            address: body.address,
+            code: body.bytes.as_slice(),
+        })
+        .collect();
+    let unit = TranslationUnit::new(&unit_bodies, entry_address);
+    let translated = InterpreterBackend::new()
+        .translate_unit(&unit)
+        .map_err(MaabarError::Engine)?;
+    let Some(plan) = translated.execution_plan() else {
+        return Ok(InterpretRun {
+            entry: entry_address,
+            registers: [0u64; 31],
+            sp: 0,
+            exception: None,
+            stopped: "no execution plan".to_string(),
+        });
+    };
+    let plan: Arc<ReferenceInterpreter> = Arc::clone(plan);
+    let mut space = AddressSpace::from_image(image)?;
+    match plan.execute_with_state(arguments, space.memory_mut(), MAX_EXECUTION_STEPS) {
+        Ok(state) => Ok(InterpretRun {
+            entry: entry_address,
+            registers: state.registers,
+            sp: state.sp,
+            exception: None,
+            stopped: "returned".to_string(),
+        }),
+        Err(TranslationError::GuestException { kind, immediate }) => Ok(InterpretRun {
+            entry: entry_address,
+            registers: [0u64; 31],
+            sp: 0,
+            exception: Some((format!("{kind:?}"), immediate)),
+            stopped: "exception".to_string(),
+        }),
+        Err(error) => Ok(InterpretRun {
+            entry: entry_address,
+            registers: [0u64; 31],
+            sp: 0,
+            exception: None,
+            stopped: error.to_string(),
+        }),
+    }
+}
