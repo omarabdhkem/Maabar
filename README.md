@@ -49,12 +49,22 @@ Milestone 2: the guest address space.
 - The loader refuses an entry outside code, a misaligned segment, a segment larger than one
   engine region, and a segment that reaches the stack.
 
+Milestone 3: thread-local storage.
+
+- The image's `PT_TLS` template is copied into a block for the initial thread, zero-filled to
+  the declared size, and placed so that a 16-byte-aligned thread pointer sits at its end, which
+  is where the ABI addresses the block from.
+- `--arg-tls` hands a guest that pointer, and the fixture reads its thread-local words through
+  it. A guest cannot read `TPIDR_EL0` yet: the engine lowers every system register to a
+  constant, so the pointer has to be handed over in a register.
+
 There are still no syscalls, no threads and no signals, and the engine at the pinned commit
 decodes no exception instruction, so a guest cannot make a system call at all. A program that
 needs one does not run. `docs/ENGINE-FINDINGS.md` records what stops a real image, with the
 words and addresses measured.
 
-`docs/MILESTONE-1.md` and `docs/MILESTONE-2.md` have the halves with their numbers,
+`docs/MILESTONE-1.md`, `docs/MILESTONE-2.md` and `docs/MILESTONE-3.md` have the milestones with
+their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
 
@@ -73,7 +83,7 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the six AArch64 test images
+./scripts/build-guest.sh          # the eight AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ```

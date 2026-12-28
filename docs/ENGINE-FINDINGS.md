@@ -1,9 +1,10 @@
 # What building against the engine turned up
 
 **Measured at Barzek `b150ae1`. Findings 1 to 3 were written on 26 December 2026 while
-building milestone 1; 4 to 7 on 28 December 2026 while building milestone 2.**
+building milestone 1; 4 to 7 on 28 December 2026 while building milestone 2; 8 on 28 December
+2026 while building milestone 3.**
 
-Seven findings, in the order they cost time. Each is a fact about the engine as it is today,
+Eight findings, in the order they cost time. Each is a fact about the engine as it is today,
 not a complaint: two are worth fixing because a consumer hits them on the first real program,
 and one is a request that would make the emulator's reports exact.
 
@@ -129,3 +130,29 @@ the same unit again through the interpreter on a fresh address space.
 Two changes would make the report exact without a second run: an address and a width in the
 context next to the fault code, and separate codes for a memory fault and a branch-target
 fault, which are currently the same `1`.
+
+## 8. Every system register is a constant, so a loader cannot set the thread pointer
+
+`SystemRegister::value()` returns a compile-time constant, and both backends lower
+`MRS Xt, <systemreg>` to that constant: `TPIDR_EL0` and `TPIDR2_EL0` read as zero, `CTR_EL0`
+and `DCZID_EL0` as fixed values, the floating-point control and status registers as zero. There
+is no system register in `GuestContext`, so nothing the emulator does can change what a guest
+reads.
+
+The consequence is that the thread pointer cannot be delivered, and thread-local storage cannot
+be found by the code that needs it:
+
+```text
+$ maabar guest/bin/thread_pointer.elf
+entry _start at 0x210244, unit of 2 bodies: _start, _RNvCs3G7pDRQHpOl_7___rustc17rust_begin_unwind
+backend translator, 999 bytes of x86_64, fault None
+x0 = 0
+```
+
+That image declares `PT_TLS`, and the loader built an 8-byte block at `0x7ffefffeeff8` with its
+pointer at `0x7ffefffef000`; the guest reads 0 anyway.
+
+What would close it: `tpidr_el0` (and `tpidr2_el0`) in `GuestContext`, read by the lowered
+`MRS` and written back on return, so a loader or a thread library can set them. The emulator
+already carries the rest of the guest state at every boundary; these two are the part it cannot
+reach.
