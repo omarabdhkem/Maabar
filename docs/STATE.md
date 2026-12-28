@@ -581,10 +581,12 @@ semantics.
 
 ### The reference interpreter is not an oracle for this image
 
-`--interpret` refuses `0x5ac00308` at code offset 228, so the image cannot be run under the
-reference interpreter past that point and there is no differential check for anything the translator
-does after it. That is the gap that would have caught the rule above in a minute, and it is still
-open.
+`--interpret` refuses `0x5ac00308` at code offset 228. That word is `rbit w8, w24`, and the whole
+data-processing (1 source) group is missing from the shared decoder, so `RBIT`, `REV16`, `REV`,
+`REV32`, `CLZ` and `CLS` are missing with it. The refusal is at compile time rather than at
+execution: the interpreter will not compile a unit that contains such a word anywhere, whether or
+not the run would reach it. That is why there is no differential check for what the translator does
+after it, and it is the gap that would have caught the rule above in a minute.
 
 ## What is next, in order
 
