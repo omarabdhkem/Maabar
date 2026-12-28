@@ -16,6 +16,10 @@ README.
 
 ## Branches
 
+- `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
+  probe script, and the refusal fixture moved off `ADR` because `ADR` decodes now. 52 tests, fmt and
+  clippy clean. It is not merged because the image still does not print, and the pin is the one
+  thing that should only move when the run gets somewhere.
 - `milestone-7-fault-address` (pushed, unmerged): narrows a fault replay to the bodies the runtime
   entered and grows it by the branch targets the reference interpreter needs. Two tests fail
   without it. It is unmerged because the engine now reports the fault address itself, which is the
@@ -24,12 +28,11 @@ README.
 
 ## Waiting on the engine
 
-1. **The entry stack pointer.** The engine's guest memory fixes its own stack pointer at the end of
-   the stack region and offers no setter, so milestone 9 put the argument block *above* the stack,
-   at that address, rather than inside the stack where Linux puts it. A setter would let the block
-   move inside; the invariant test (`space.stack_pointer() == space.memory().stack_pointer()`) is
-   what proves the two still agree afterwards.
-2. **`ADR`.** See the wall below.
+The integer load/store batch (unscaled, register-offset, pre/post-index) — see the wall below. The
+`ADR` and extended-register `ADD` gaps are closed, and the entry-SP setter exists, so the block can
+go back inside the stack when someone spends the hour on it: the change is to place the block at
+`stack_top - ENTRY_BLOCK_SIZE` again, set the memory's stack pointer to the block, and keep the
+invariant test (`space.stack_pointer() == space.memory().stack_pointer()`) as it is.
 
 ## The wall, with the bytes
 
