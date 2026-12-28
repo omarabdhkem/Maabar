@@ -168,6 +168,15 @@ const ENTRY_RANDOM_SIZE: u64 = 16;
 /// its terminator, and the random bytes, with room for alignment.
 const ENTRY_BLOCK_SIZE: u64 = ENTRY_ARGV_SIZE + ENTRY_AUXV_SIZE + 0x20;
 
+/// Bytes mapped for the arguments, which is the whole page the block sits in.
+///
+/// The block itself is a couple of hundred bytes, but a kernel's stack mapping does
+/// not end where the argument block does: the page above the initial stack pointer is
+/// mapped and zero. A program that walks past `argc` - and one did, reading a `revents`
+/// field at `stack_top + 0x106` - then reads zero instead of falling off the end of its
+/// own stack.
+const ENTRY_REGION_SIZE: u64 = 4096;
+
 /// The auxiliary vector entry types a static process needs to start.
 ///
 /// A type this block does not emit is one the guest will not find, which is the
@@ -325,7 +334,7 @@ impl AddressSpace {
         let block = build_entry_block(&mut memory, stack_top, image, PAGE_SIZE)?;
         regions.push(Region {
             base: block.address,
-            size: ENTRY_BLOCK_SIZE,
+            size: ENTRY_REGION_SIZE,
             kind: RegionKind::Arguments,
             executable: false,
             writable: true,
@@ -398,7 +407,7 @@ fn build_entry_block(
     page_size: u64,
 ) -> Result<EntryBlock, MaabarError> {
     let address = stack_top;
-    memory.map_region(address, vec![0; ENTRY_BLOCK_SIZE as usize])?;
+    memory.map_region(address, vec![0; ENTRY_REGION_SIZE as usize])?;
     let auxv = address + ENTRY_ARGV_SIZE;
     let name = auxv + ENTRY_AUXV_SIZE;
     let random = name + 8;

@@ -81,8 +81,17 @@ fn the_stack_is_mapped_where_the_layout_says_and_the_page_below_it_is_not() {
         "the block's own end, which the auxiliary vector sized"
     );
     assert!(
-        !layout.is_mapped(block.end),
-        "and one past the block is not"
+        layout.is_mapped(block.end),
+        "the rest of the argument page is mapped, the way a kernel maps the top of its stack"
+    );
+    assert_eq!(
+        space.memory().read_u64(block.end),
+        Ok(0),
+        "and it reads zero, so a guest that walks past the block reads nothing rather than faulting"
+    );
+    assert!(
+        !layout.is_mapped(block.address + 4096),
+        "the page after the argument page is not mapped"
     );
     assert!(layout.is_guard(layout.guard_base), "guard page");
     assert!(

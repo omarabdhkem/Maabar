@@ -16,24 +16,33 @@ libc does.
 
 ## Status, 28 December 2026, engine `206f5f1`
 
-The image does not print yet, and it now runs the guest's own code rather than an emulator artefact:
-the exclusive pair at `0x26d0d0` executes as `ldxr x0, [x2]` and `stxr w17, x1, [x2]`, and the stack
-pointer is healthy at every entry. Everything here was measured on the head named above.
+The image does not print yet. Everything here was measured on the head named above.
 
 ```
-summary exit=none fault=GuestFault fault_address=0x0 steps=924 translations=19 entries=4 syscalls=3 out_bytes=0 err_bytes=0
+summary exit=none fault=GuestFault fault_address=0x7fff00001006 steps=3824 translations=19 entries=5 syscalls=4 out_bytes=0 err_bytes=0
 ```
 
-Three supervisor calls are answered - 96 `set_tid_address`, 73 `ppoll`, 56 `openat` - and the run then
-stops on a guest fault at address zero. The registers say what the address does not: `X8` is 56,
-`X1` is `0x2056a8`, which holds the string `/dev/null`, and `X2` is `0x20002`, so the last call the guest
-made was `openat(AT_FDCWD, "/dev/null", 0x20002)`. The emulator answers `ENOENT` to every `openat`, and
-the guest's next words are its own abort: `mov x0, #0; strb wzr, [x0]; brk #1000` at `0x25e384`. So the
-fault at zero is the guest's deliberate trap after a failed open, and the failure is this emulator's
-fabricated answer rather than anything the guest did.
+The run answers four supervisor calls, executes 3,824 steps across nineteen translated bodies, and stops
+on a data access six bytes past the end of the page mapped for the argument block, at
+`stack_top + 0x1006`. The stack pointer is healthy throughout (`0x7ffefffffe50` at the stop).
 
-The stack pointer is no longer part of the picture: it is `0x7ffefffffe50` at the fault, and the sixteen
-entries of the earlier heads no longer show a boundary.
+Two things were fixed on the way here and both belong to this side rather than the engine's:
+
+- `openat` answered `ENOENT` for every path, which is a fabricated answer of the same kind as a plausible
+  zero. It now serves `/dev/null` on `AT_FDCWD` into a real descriptor and refuses every other path by
+  number, naming the path in the refusal.
+- The arguments page above the initial stack pointer was mapped only as far as the block itself (256
+  bytes), so anything above the block fell off the end of the stack. It is now a whole page, zero-filled,
+  which is what a kernel's stack mapping looks like.
+
+The stop is not a size problem, and the measurement says so: with one page mapped the guest stops at
+`stack_top + 0x1006` after 3,824 steps, and with eight pages mapped it stops at `stack_top + 0x8006` after
+25,323 steps. The address tracks the end of the region exactly and the work grows with the room, so the
+guest is walking upward through the region and stopping where the mapping stops rather than at an address
+it chose. The block it is walking through is well formed - `argc` 1, `argv[0]` pointing at the name,
+`argv` and `envp` terminators, eleven `auxv` pairs ending in `AT_NULL` at `+0xd0`, the name `maabar` at
+`+0xe0`, sixteen random bytes at `+0xf0` - so the walk is not an auxiliary vector scan that should have
+ended. What it is has not been measured yet.
 
 ## Where the print actually goes
 
