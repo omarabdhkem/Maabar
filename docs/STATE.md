@@ -328,7 +328,13 @@ The boundary is between the fifteenth and the sixteenth: the atomic helper at `0
 `0x7ffefffffe70`, and the code after its call, at `0x240c58`, is entered on zero. That body has no word
 that writes the stack pointer, and the controlled test of its compare-and-swap leaves the stack pointer
 alone, so the loss is not in a guest instruction: it is between the helper's `ret` and the dispatcher's
-next entry. The fault itself is `str x8, [sp, #64]` at `0x240c80` (guest address `0x40`), and `add x26,
+next entry. The path list I reported at `422e431` - seven refused words in five classes between `main` and `write` -
+has been superseded by the delivery agent's decoding: `0x88dffd08` is `ldar w8, [x8]` and `0x089ffd28` is
+`stlrb w8, [x9]`, acquire and release single-register forms rather than read-modify-write, both now
+implemented. Of the five classes only the SIMD move-immediate `0x6f00e400` remains. There was never a
+single-structure load on that path.
+
+The fault itself is `str x8, [sp, #64]` at `0x240c80` (guest address `0x40`), and `add x26,
 sp, #48` two words earlier at `0x240c70` leaves `x26 = 0x30`, which is what a zero stack pointer gives.
 
 The stack is not zero at the entry stack pointer - a peek there reads 1 - so a test that reads the

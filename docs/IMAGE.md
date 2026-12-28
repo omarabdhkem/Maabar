@@ -98,6 +98,7 @@ Each is the first word the engine refused on that head, with the address it was 
 | `422e431` | - | chain left at `0x40` | the CAS works; the chain then leaves translated code at an address in no region |
 | `422e431` | `0x40` | data access at `0 + 0x40` | `SP` is zero across a `bl` to `__aarch64_cas8_relax`; `X29` holds a real stack address |
 | `a73cc8a` | `0x40` | the same word at the same address | the variable shifts are not on this image's path |
+| `0f7b102` | `0x40` | the same word at the same address | the stack pointer is zero on entry to the body after the call to `__aarch64_cas8_relax` (see STATE) |
 
 ## What is left, by size
 
