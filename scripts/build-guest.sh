@@ -9,7 +9,7 @@ target=aarch64-unknown-none
 out=${1:-guest/bin}
 mkdir -p "$out"
 
-for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_write breakpoint halt refused_adr plt_call; do
+for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_adr plt_call write_hello write_bad_fd write_twice; do
     extra=""
     case "$name" in
         # The fixtures with a section nothing in .text references keep it by
@@ -22,6 +22,9 @@ for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read
         # as its slot kept: lld relaxes the pair into nop/adr when the target is
         # close, and ADR is not decoded, so the call would never reach the slot.
         plt_call) extra="-C link-arg=--no-gc-sections -C link-arg=--no-relax" ;;
+        # The fixtures that write to a descriptor compute its address with
+        # adrp/add, for the same reason: the pair has to survive relaxation.
+        write_hello|write_bad_fd|write_twice) extra="-C link-arg=--no-relax" ;;
     esac
     rustc \
         --target "$target" \

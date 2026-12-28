@@ -80,11 +80,10 @@ pub enum MaabarError {
         width: usize,
     },
 
-    /// The guest asked for a supervisor call the emulator does not answer.
+    /// The guest asked for a supervisor call the emulator has no answer for.
     ///
-    /// Answering one means resuming the guest after it, and the engine reports
-    /// an exception without the address of the instruction, so the emulator
-    /// refuses by number rather than guess where to continue.
+    /// The table is explicit: a number it does not hold is refused by number
+    /// rather than guessed at.
     #[error("unimplemented supervisor call {number} at {site}")]
     UnimplementedSyscall {
         /// The call number the guest put in `X8`.
@@ -93,6 +92,33 @@ pub enum MaabarError {
         /// when the emulator attributed it, and a plain statement when it could
         /// not.
         site: String,
+    },
+
+    /// The emulator could not find the instruction a supervisor call came from,
+    /// so it cannot tell the guest where to continue.
+    #[error("supervisor call {number} at {site}: the emulator could not locate the instruction")]
+    UnlocatedSyscall {
+        /// The call number the guest put in `X8`.
+        number: u64,
+        /// Where the emulator attributed it, as a person reads it.
+        site: String,
+    },
+
+    /// The instruction after a supervisor call is not an address the code map
+    /// names, so the guest cannot be entered there.
+    #[error(
+        "the instruction after the call at 0x{address:x} is not a body in the code map, so the guest cannot continue there"
+    )]
+    CannotResume {
+        /// Guest address of the call.
+        address: u64,
+    },
+
+    /// A run answered more supervisor calls than the emulator allows.
+    #[error("the guest made more than {count} supervisor calls, which is the emulator's limit")]
+    TooManySyscalls {
+        /// The limit that was reached.
+        count: usize,
     },
 
     /// The thread-local block the image asks for does not fit below the stack.

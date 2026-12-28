@@ -42,12 +42,12 @@ fn an_exit_status_comes_from_a_supervisor_call() {
 }
 
 #[test]
-fn a_supervisor_call_the_emulator_cannot_answer_is_refused_by_number() {
-    let image = Image::parse(&guest("syscall_write")).expect("parse");
-    let error = run_image(&image, None, [0; 6]).expect_err("write is not implemented");
+fn a_supervisor_call_the_table_does_not_hold_is_refused_by_number() {
+    let image = Image::parse(&guest("syscall_unknown")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("read is not implemented");
     match error {
         MaabarError::UnimplementedSyscall { number, site } => {
-            assert_eq!(number, 64, "AArch64 Linux's write");
+            assert_eq!(number, 63, "AArch64 Linux's read");
             assert!(site.contains("_start"), "the refusal names the body: {site}");
             assert!(site.contains("0x210190"), "and the address: {site}");
         }

@@ -9,8 +9,14 @@
 //! A block that leaves early leaves a fault code and no address, so a guest
 //! fault is located by running the same unit again through the interpreter on a
 //! fresh address space, and an exception instruction is located by matching its
-//! encoding against the emulator's own bodies. The emulator reports what it
-//! located and says so plainly when it could not locate it; it never guesses.
+//! encoding against the emulator's own bodies, or, when more than one body
+//! carries the word, by replaying the chain with every candidate replaced by a
+//! `brk` that carries its own index. The emulator reports what it located and
+//! says so plainly when it could not locate it; it never guesses.
+//!
+//! A supervisor call the emulator answers with a value returns to the guest, so
+//! the run is a loop: enter, stop on the call, answer it, enter again at the
+//! instruction after it.
 
 use std::fmt;
 use std::sync::Arc;
@@ -26,6 +32,7 @@ use crate::error::MaabarError;
 use crate::report::{Exception, Refusal};
 use crate::space::AddressSpace;
 use crate::state::GuestState;
+use crate::syscall::{self, Answer, FileDescriptors, StandardIo, Unanswered};
 
 /// Fault code the engine stores for `SVC #imm`.
 ///
@@ -39,6 +46,13 @@ pub const EXCEPTION_FAULT: u64 = 4;
 pub const BREAKPOINT_FAULT: u64 = 5;
 /// See [`EXCEPTION_FAULT`]: the code for `HLT #imm`.
 pub const HALT_FAULT: u64 = 6;
+
+/// How many supervisor calls one run may answer with a value.
+///
+/// A call that returns re-enters the engine, and a guest that loops on one
+/// would loop forever, so the loop is bounded the way the engine bounds a chain:
+/// by a count, and the run fails when it is reached rather than hanging.
+pub const MAX_SYSCALLS: usize = 100_000;
 
 /// How a run left the translated code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +131,12 @@ pub struct Run {
     pub exception: Option<Exception>,
     /// The status a guest asked for with `exit` or `exit_group`.
     pub exit: Option<u8>,
+    /// Bytes the guest wrote to standard output.
+    pub stdout: Vec<u8>,
+    /// Bytes the guest wrote to standard error.
+    pub stderr: Vec<u8>,
+    /// How many supervisor calls the run answered.
+    pub syscalls: usize,
     /// How many call targets the runtime translated, which is a cache miss
     /// count: a second run of the same image translates nothing new.
     pub translations: usize,
@@ -175,18 +195,7 @@ pub fn run_image_with_slots(
         .unwrap_or_else(|| format!("0x{entry_address:x}"));
 
     let mut space = AddressSpace::from_image(image)?;
-    let mut map = CodeMap::new();
-    for body in &bodies {
-        map.insert(body.address, body.bytes.clone())
-            .map_err(|error| MaabarError::CodeMap {
-                address: body.address,
-                error,
-            })?;
-    }
-    let mut map = map;
-    for (address, target) in slots {
-        map.insert_slot(*address, *target);
-    }
+    let map = code_map(&bodies, slots)?;
     let runtime = TranslationRuntime::new(map);
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
     let mut registers = [0u64; 31];
@@ -201,7 +210,121 @@ pub fn run_image_with_slots(
         thread_pointer,
         exception: 0,
     };
-    runtime.call(entry_address, &mut context);
+    let descriptors = FileDescriptors::standard();
+    let mut io = StandardIo::default();
+    // Where the next entry happens: the image's entry point, then the
+    // instruction after each supervisor call the emulator answers with a value.
+    let mut entry_point = entry_address;
+    let mut syscalls = 0usize;
+    let mut exit = None;
+    let mut exception = None;
+    let mut guest_fault = None;
+    let fault = loop {
+        runtime.call(entry_point, &mut context);
+        let fault = Fault::from_code(context.fault);
+        match fault {
+            Fault::SupervisorCall => {
+                syscalls += 1;
+                let immediate = context.exception as u16;
+                let located = locate(
+                    &bodies,
+                    ExceptionKind::SupervisorCall,
+                    immediate,
+                    slots,
+                    entry_point,
+                    &context,
+                );
+                let site = attribute_exception(
+                    &bodies,
+                    ExceptionKind::SupervisorCall,
+                    immediate,
+                    located,
+                );
+                let arguments = arguments_of(&context);
+                // The call's number is `X8` and its arguments are `X0..=X5`,
+                // which is where Linux takes them from. The memory the guest
+                // wrote is the memory the engine ran on, so a call reads what
+                // the guest actually stored.
+                let answer = {
+                    // SAFETY: the pointer is the address space's own memory and
+                    // the runtime call above has returned, so no translation is
+                    // holding it.
+                    let memory = unsafe { &*context.memory };
+                    syscall::answer(
+                        context.registers[8],
+                        &arguments,
+                        memory,
+                        &descriptors,
+                        &mut io,
+                    )
+                };
+                match answer {
+                    Ok(Answer::Exit(status)) => {
+                        exit = Some(status);
+                        exception = Some(site);
+                        break fault;
+                    }
+                    Ok(Answer::Return(value)) => {
+                        let Some(address) = located else {
+                            return Err(MaabarError::UnlocatedSyscall {
+                                number: context.registers[8],
+                                site: site.to_string(),
+                            });
+                        };
+                        let resume = address + 4;
+                        if !bodies.iter().any(|body| body.address == resume) {
+                            return Err(MaabarError::CannotResume { address });
+                        }
+                        if syscalls >= MAX_SYSCALLS {
+                            return Err(MaabarError::TooManySyscalls { count: syscalls });
+                        }
+                        context.registers[0] = value;
+                        entry_point = resume;
+                        continue;
+                    }
+                    Err(Unanswered { number }) => {
+                        return Err(MaabarError::UnimplementedSyscall {
+                            number,
+                            site: site.to_string(),
+                        });
+                    }
+                }
+            }
+            Fault::GuestFault => {
+                guest_fault = localise(image, entry_address, arguments, MAX_EXECUTION_STEPS);
+                break fault;
+            }
+            Fault::Breakpoint | Fault::Halt => {
+                let kind = exception_kind(fault).expect("the two exception faults");
+                exception = Some(attribute_exception(
+                    &bodies,
+                    kind,
+                    context.exception as u16,
+                    None,
+                ));
+                break fault;
+            }
+            Fault::CallTarget => {
+                let error = runtime
+                    .refusal()
+                    .unwrap_or(TranslationError::CallTargetOutsideImage { target: 0 });
+                return Err(match &error {
+                    TranslationError::UnsupportedInstruction { .. }
+                    | TranslationError::UnsupportedRegister { .. }
+                    | TranslationError::IndirectCall { .. } => {
+                        let refusal = attribute(&bodies, &error);
+                        MaabarError::Refused {
+                            symbol: refusal.symbol.clone(),
+                            guest_address: refusal.guest_address(),
+                            error,
+                        }
+                    }
+                    _ => MaabarError::Engine(error),
+                });
+            }
+            Fault::None | Fault::StepBudget | Fault::Unknown(_) => break fault,
+        }
+    };
     // The guest's X0, not the runtime's return value: a chain that leaves on a
     // fault returns zero there, while the guest's own register still holds what
     // it had when the instruction stopped it.
@@ -212,42 +335,8 @@ pub fn run_image_with_slots(
         flags: context.flags,
         thread_pointer: context.thread_pointer,
     };
-    let fault = Fault::from_code(context.fault);
     let body_names: Vec<String> = bodies.iter().map(|body| body.name.clone()).collect();
     let translations = runtime.translations();
-
-    let (guest_fault, exception, exit) = match fault {
-        Fault::GuestFault => (
-            localise(image, entry_address, arguments, MAX_EXECUTION_STEPS),
-            None,
-            None,
-        ),
-        Fault::SupervisorCall | Fault::Breakpoint | Fault::Halt => {
-            let kind = exception_kind(fault).expect("the three exception faults");
-            let exception = attribute_exception(&bodies, kind, context.exception as u16);
-            let exit = dispatch(&exception, &state)?;
-            (None, Some(exception), exit)
-        }
-        Fault::CallTarget => {
-            let error = runtime
-                .refusal()
-                .unwrap_or(TranslationError::CallTargetOutsideImage { target: 0 });
-            return Err(match &error {
-                TranslationError::UnsupportedInstruction { .. }
-                | TranslationError::UnsupportedRegister { .. }
-                | TranslationError::IndirectCall { .. } => {
-                    let refusal = attribute(&bodies, &error);
-                    MaabarError::Refused {
-                        symbol: refusal.symbol.clone(),
-                        guest_address: refusal.guest_address(),
-                        error,
-                    }
-                }
-                _ => MaabarError::Engine(error),
-            });
-        }
-        Fault::None | Fault::StepBudget | Fault::Unknown(_) => (None, None, None),
-    };
 
     Ok(Run {
         entry,
@@ -259,8 +348,135 @@ pub fn run_image_with_slots(
         guest_fault,
         exception,
         exit,
+        stdout: io.out,
+        stderr: io.err,
+        syscalls,
         translations,
     })
+}
+
+/// The code map a run is entered through: one body per address, and the slots
+/// the caller bound.
+fn code_map(bodies: &[FunctionBody], slots: &[(u64, u64)]) -> Result<CodeMap, MaabarError> {
+    let mut map = CodeMap::new();
+    for body in bodies {
+        map.insert(body.address, body.bytes.clone())
+            .map_err(|error| MaabarError::CodeMap {
+                address: body.address,
+                error,
+            })?;
+    }
+    for (address, target) in slots {
+        map.insert_slot(*address, *target);
+    }
+    Ok(map)
+}
+
+/// `X0..=X5`, which is where a call's arguments are.
+fn arguments_of(context: &GuestContext) -> [u64; 6] {
+    let mut arguments = [0u64; 6];
+    arguments.copy_from_slice(&context.registers[..6]);
+    arguments
+}
+
+/// Find the address of the exception instruction a chain just stopped on.
+///
+/// The engine reports the kind and the immediate and no address, so the emulator
+/// finds it in its own bodies. One body carrying the word is the answer. Several
+/// bodies carrying it is the common case, because an image's supervisor calls are
+/// all `svc #0`, and then the address is measured rather than guessed: the chain
+/// is replayed from the same entry and the same state over a map in which every
+/// candidate carries a `brk` whose immediate is its index. The guest cannot tell
+/// the difference until it reaches the instruction that stopped it, so the first
+/// exception the replay meets is that instruction, and it says which one it is.
+///
+/// `None` means the emulator could not locate it, and the caller refuses rather
+/// than continuing at an address it invented.
+fn locate(
+    bodies: &[FunctionBody],
+    kind: ExceptionKind,
+    immediate: u16,
+    slots: &[(u64, u64)],
+    entry: u64,
+    context: &GuestContext,
+) -> Option<u64> {
+    let word = Exception {
+        kind,
+        immediate,
+        symbol: None,
+        address: None,
+        candidates: Vec::new(),
+    }
+    .word();
+    let candidates: Vec<(usize, usize)> = bodies
+        .iter()
+        .enumerate()
+        .flat_map(|(index, body)| {
+            body.bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, chunk)| u32::from_le_bytes(**chunk) == word)
+                .map(move |(position, _)| (index, position * 4))
+        })
+        .collect();
+    match candidates.as_slice() {
+        [] => None,
+        [(body, offset)] => Some(bodies[*body].address + *offset as u64),
+        _ => replay_to_identify(bodies, &candidates, slots, entry, context),
+    }
+}
+
+/// The replay half of [`locate`]: every candidate becomes a `brk` carrying its
+/// own index, and the first exception the chain meets says which one ran.
+fn replay_to_identify(
+    bodies: &[FunctionBody],
+    candidates: &[(usize, usize)],
+    slots: &[(u64, u64)],
+    entry: u64,
+    context: &GuestContext,
+) -> Option<u64> {
+    // A `brk` immediate is 16 bits, so the markers run out before the indices do.
+    if candidates.len() > 0xffff {
+        return None;
+    }
+    let mut map = CodeMap::new();
+    for (index, body) in bodies.iter().enumerate() {
+        let mut bytes = body.bytes.clone();
+        for (position, (candidate_body, offset)) in candidates.iter().enumerate() {
+            if *candidate_body != index {
+                continue;
+            }
+            let marker = 0xd420_0000u32 | ((position as u32 + 1) << 5);
+            bytes[*offset..*offset + 4].copy_from_slice(&marker.to_le_bytes());
+        }
+        map.insert(body.address, bytes).ok()?;
+    }
+    for (address, target) in slots {
+        map.insert_slot(*address, *target);
+    }
+    let runtime = TranslationRuntime::new(map);
+    let mut replay = GuestContext {
+        registers: context.registers,
+        sp: context.sp,
+        flags: context.flags,
+        fault: 0,
+        memory: context.memory,
+        steps: MAX_EXECUTION_STEPS as u64,
+        thread_pointer: context.thread_pointer,
+        exception: 0,
+    };
+    runtime.call(entry, &mut replay);
+    if replay.fault != BREAKPOINT_FAULT {
+        return None;
+    }
+    let position = replay.exception as usize;
+    if position == 0 || position > candidates.len() {
+        return None;
+    }
+    let (body, offset) = candidates[position - 1];
+    Some(bodies[body].address + offset as u64)
 }
 
 /// The exception kind a fault code names, if it names one.
@@ -273,43 +489,31 @@ fn exception_kind(fault: Fault) -> Option<ExceptionKind> {
     }
 }
 
-/// Answer a supervisor call, or refuse it by number.
-///
-/// The engine answers nothing: it surfaces the request and leaves the guest
-/// register file as it stood, so the emulator decides what a call means. Two
-/// calls are implemented, and they are the two that do not need the guest to
-/// continue afterwards: `exit` (93) and `exit_group` (94), both of which end the
-/// run with the status in `X0`.
-///
-/// Every other call needs the address of the instruction after the `svc`, and
-/// the engine does not report it, so the emulator refuses the call by number
-/// instead of guessing where to resume. `docs/ENGINE-FINDINGS.md` records the
-/// gap.
-fn dispatch(exception: &Exception, state: &GuestState) -> Result<Option<u8>, MaabarError> {
-    if exception.kind != ExceptionKind::SupervisorCall {
-        return Ok(None);
-    }
-    let number = state.registers[8];
-    match number {
-        93 | 94 => Ok(Some((state.registers[0] & 0xff) as u8)),
-        _ => Err(MaabarError::UnimplementedSyscall {
-            number,
-            site: match (&exception.symbol, exception.address) {
-                (Some(symbol), Some(address)) => format!("{symbol} (0x{address:x})"),
-                (Some(symbol), None) => format!("{symbol}, address not unique"),
-                _ => "a body the emulator could not attribute".to_owned(),
-            },
-        }),
-    }
-}
-
 /// Attribute an exception instruction to a body by matching its encoding.
 ///
 /// The engine reports the kind and the immediate but not the address, so the
 /// emulator builds the word the instruction must be and looks for it in its own
 /// bodies. One match is the answer; several are reported as candidates, because
-/// picking the first would be a guess.
-fn attribute_exception(bodies: &[FunctionBody], kind: ExceptionKind, immediate: u16) -> Exception {
+/// picking the first would be a guess. A caller that has already measured the
+/// address passes it in, and then the report names the body it falls in.
+fn attribute_exception(
+    bodies: &[FunctionBody],
+    kind: ExceptionKind,
+    immediate: u16,
+    located: Option<u64>,
+) -> Exception {
+    if let Some(address) = located {
+        let body = bodies
+            .iter()
+            .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64);
+        return Exception {
+            kind,
+            immediate,
+            symbol: body.map(|body| body.name.clone()),
+            address: Some(address),
+            candidates: body.map(|body| vec![body.name.clone()]).unwrap_or_default(),
+        };
+    }
     let word = Exception {
         kind,
         immediate,

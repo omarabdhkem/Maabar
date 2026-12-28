@@ -160,6 +160,18 @@ fn main() -> ExitCode {
         println!("guest fault, address not located");
     }
     println!("x0 = {}", run.x0);
+    if run.syscalls > 0 {
+        println!("syscalls answered: {}", run.syscalls);
+    }
+    for (name, bytes) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+        if bytes.is_empty() {
+            continue;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => println!("{name}: {text:?}"),
+            Err(_) => println!("{name}: {} byte(s), not text", bytes.len()),
+        }
+    }
     match run.exit {
         Some(status) => {
             println!("exit {status}");
