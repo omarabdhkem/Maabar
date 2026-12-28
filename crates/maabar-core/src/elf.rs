@@ -474,8 +474,8 @@ impl Image {
     }
 }
 
-/// Split a body after every exception instruction, so the instruction after one
-/// is an address the code map names.
+/// Split a body after every instruction that leaves translated code and comes
+/// back, so the instruction after it is an address the code map names.
 ///
 /// A supervisor call is a place the guest leaves translated code and comes back:
 /// the engine surfaces the instruction and reports no address, and the emulator
@@ -492,7 +492,7 @@ fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<Function
     for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let word = u32::from_le_bytes(*chunk);
         let after = (index + 1) * 4;
-        if is_exception(word) && after < bytes.len() {
+        if (is_exception(word) || is_call(word)) && after < bytes.len() {
             starts.push(after);
         }
     }
@@ -525,6 +525,20 @@ fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<Function
 fn is_exception(word: u32) -> bool {
     const MASK: u32 = 0xffe0_001f;
     matches!(word & MASK, 0xd400_0001 | 0xd420_0000 | 0xd440_0000)
+}
+
+/// Whether `word` is a call, which puts a return address into `X30`.
+///
+/// `BL` is the immediate form and `BLR` the register one. Both are split points
+/// for the same reason a supervisor call is: the guest comes back to the
+/// instruction after the call, and the engine enters only an address the code map
+/// names as a body, so that address has to be one before the run starts.
+fn is_call(word: u32) -> bool {
+    const BL: u32 = 0x9400_0000;
+    const BL_MASK: u32 = 0xfc00_0000;
+    const BLR: u32 = 0xd63f_0000;
+    const BLR_MASK: u32 = 0xffff_fc1f;
+    word & BL_MASK == BL || word & BLR_MASK == BLR
 }
 
 /// Read the `PT_TLS` header into the template a loader copies per thread.

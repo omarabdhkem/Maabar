@@ -272,3 +272,39 @@ fn a_sized_symbol_still_ends_the_body_before_it() {
         .expect("the first body");
     assert_eq!(first.bytes.len(), 0x08, "clamped to where second starts");
 }
+
+#[test]
+fn a_body_is_split_after_a_call_so_the_return_lands_on_a_body_start() {
+    // The engine enters only an address the code map names as a body, and a
+    // return is a branch to the instruction after the call. A body that carried
+    // its own return address would send the guest to an address no body starts
+    // at, which the engine reports as a memory fault at the return address.
+    const CALL: [u8; 0x10] = [
+        0x04, 0x00, 0x00, 0x94, // bl +0x10
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    let load = Load {
+        vaddr: 0x2000,
+        offset: 0x200,
+        file_bytes: &CALL,
+        memory_size: 0x10,
+        flags: PF_R | PF_X,
+        align: 0,
+    };
+    let bytes = elf_with_symbols(
+        0x2000,
+        &[load],
+        &[Sym {
+            name: "caller",
+            value: 0x2000,
+            size: 0x10,
+        }],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    let names: Vec<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
+    assert_eq!(names, ["caller", "caller+0x4"], "cut after the call");
+    assert_eq!(bodies[0].bytes.len(), 4, "the call is the first body");
+}

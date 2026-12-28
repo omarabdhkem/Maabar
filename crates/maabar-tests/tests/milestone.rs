@@ -52,10 +52,18 @@ fn loader_reads_the_freestanding_image() {
     let image = Image::parse(&guest("sum_bl")).expect("parse");
     let bodies = image.function_bodies().expect("bodies");
     let names: Vec<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
-    assert_eq!(names, ["_start", "accumulate"]);
+    // `_start` is cut after its call, because the instruction the callee returns
+    // to has to be an address the code map names as a body: the engine enters
+    // only a body start, and a return is a branch to that address.
+    assert_eq!(names, ["_start", "_start+0x14", "accumulate"]);
     assert_eq!(image.entry, image.symbol_address("_start").expect("_start"));
-    assert_eq!(bodies[0].bytes.len(), 28, "_start is seven instructions");
-    assert_eq!(bodies[1].bytes.len(), 20, "accumulate is five instructions");
+    assert_eq!(
+        bodies[0].bytes.len(),
+        20,
+        "_start is five instructions, up to and including the call"
+    );
+    assert_eq!(bodies[1].bytes.len(), 8, "the two instructions after it");
+    assert_eq!(bodies[2].bytes.len(), 20, "accumulate is five instructions");
 }
 
 #[test]
