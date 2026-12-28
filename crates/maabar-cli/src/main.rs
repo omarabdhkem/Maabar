@@ -138,13 +138,22 @@ fn main() -> ExitCode {
         }
         maabar_core::Backend::Interpreter => println!("backend interpreter"),
     }
+    if let Some(exception) = &run.exception {
+        println!("exception: {exception}");
+    }
     if let Some(fault) = run.guest_fault {
         println!("{fault}");
     } else if run.fault == Fault::GuestFault {
         println!("guest fault, address not located");
     }
     println!("x0 = {}", run.x0);
-    ExitCode::SUCCESS
+    match run.exit {
+        Some(status) => {
+            println!("exit {status}");
+            ExitCode::from(status)
+        }
+        None => ExitCode::SUCCESS,
+    }
 }
 
 fn print_layout(image: &Image) -> Result<(), MaabarError> {
