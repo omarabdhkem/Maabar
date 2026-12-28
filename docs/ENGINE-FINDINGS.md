@@ -1,8 +1,9 @@
 # What building against the engine turned up
 
-**Measured at Barzek `b150ae1`, 26 December 2026, while building milestone 1.**
+**Measured at Barzek `b150ae1`. Findings 1 to 3 were written on 26 December 2026 while
+building milestone 1; 4 to 7 on 28 December 2026 while building milestone 2.**
 
-Three findings, in the order they cost time. Each is a fact about the engine as it is today,
+Seven findings, in the order they cost time. Each is a fact about the engine as it is today,
 not a complaint: two are worth fixing because a consumer hits them on the first real program,
 and one is a request that would make the emulator's reports exact.
 
@@ -49,5 +50,82 @@ they are in these fixtures. It is not correct for an image whose functions are s
 data or padding, and a loader that skips an unreachable function would silently move every
 later address.
 
-The emulator has not hit this yet because both fixtures are two adjacent functions. It will
-hit it on the first real ELF, so it is recorded here before that happens rather than after.
+Measured on a real image on 28 December 2026: a statically linked
+`aarch64-unknown-linux-musl` hello world (5,130,736 bytes) has 936 `STT_FUNC` symbols in its
+executable sections, 927 of them with a declared size, and 38 places where one sized function
+ends before the next begins, 152 bytes in total. Maabar hands every body in the image to the
+engine as one unit, so an `ADRP` in a body after the first gap resolves against
+`entry + index * 4` rather than against that body's own address. The fixtures do not hit it
+because they are one or two adjacent functions; a real image hits it on the first function
+that reaches its own data.
+
+## 4. There is no exception instruction, so there is no syscall boundary
+
+`svc` is not decoded. A freestanding fixture whose only unusual instruction is `svc #0` is
+refused by both backends before it runs:
+
+```text
+$ maabar guest/svc.elf
+maabar: _start refused by the engine at 0x210190: unsupported ARM64 instruction 0xd4000001 at code offset 16
+```
+
+`0xd4000001` is the word at offset 16; the emulator attributes it to `_start` and prints the
+guest address. Nothing in the engine produces a syscall exit or any other trap a host could
+intercept: a translated block leaves through its return, through a guest fault, or through the
+step budget, and the interpreter leaves through its return or an error.
+
+This is the one that decides what the emulator can build next. The syscall milestone cannot
+start from this side: there is no instruction a guest can execute that Maabar could catch and
+answer. R-2 in the engine's own plan is exactly this, and until it lands a real program cannot
+make its first system call.
+
+## 5. `ADR` is not decoded, and `lld` turns `adrp` + `add` into it
+
+The decoder accepts `ADRP` and not `ADR`. A fixture that reaches its `.data` the ordinary way,
+
+```text
+adrp x1, table
+add  x1, x1, :lo12:table
+```
+
+is linked by `lld` as `nop` followed by `adr x1, table` when the target is within a megabyte,
+because that pair is exactly what the `ADRP_PREL_PG_HI21` and `ADD_ABS_LO12_NC` relocations
+allow the linker to relax to. The image then contains `0xd503201f` and `0x100800a1`, and
+`translate_unit` refuses the second:
+
+```text
+maabar: engine: unsupported ARM64 instruction 0x100800a1 at code offset 4
+```
+
+So the ordinary way a program reaches its own data does not translate at this commit, even
+though the unrelaxed pair would. The milestone 2 fixtures work around it by taking the address
+of their data in a register, resolved by the emulator from the image's symbol table, which is
+also the shape a loader hands a guest. Decoding `ADR` would remove the workaround.
+
+## 6. Register 31 is refused in the `AND`-immediate form, which stops a real `_start`
+
+The static musl image above stops at the sixth instruction of `_start`, and both backends
+refuse it the same way:
+
+```text
+$ maabar hello_aarch64
+maabar: _start refused by the engine at 0x224964: unsupported ARM64 register X31 at code offset 20
+```
+
+`_start` is at `0x224950`; the word at `+20` is `0x927cec1f`, an `AND` immediate whose
+destination is register 31, the stack pointer. `check_gpr` rejects register 31 for this form,
+so the instruction that aligns the stack at process entry cannot be translated or interpreted.
+An image built by a normal toolchain aligns its stack there, so no such image runs past its
+sixth instruction regardless of what the emulator does with memory.
+
+## 7. A translated guest fault carries no address
+
+`GuestContext::fault` is one `u64`: `1` for a guest memory or branch-target fault and
+`STEP_BUDGET_FAULT` for the budget. There is no address and no width, so a translated run can
+say that it faulted and not where. The interpreter's error does carry both
+(`MemoryOutOfBounds { address, width }`), which is why milestone 2 locates a fault by running
+the same unit again through the interpreter on a fresh address space.
+
+Two changes would make the report exact without a second run: an address and a width in the
+context next to the fault code, and separate codes for a memory fault and a branch-target
+fault, which are currently the same `1`.

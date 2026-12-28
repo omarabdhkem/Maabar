@@ -30,7 +30,7 @@ moving and nothing here should freeze it.
 
 ## Status
 
-Milestone 1 only: the seam, proved in both directions.
+Milestone 1: the seam, proved in both directions.
 
 - A freestanding AArch64 ELF, built with `-nostdlib`, whose entry calls a second function,
   is loaded by Maabar's own loader, translated by Barzek, and returns the value the host
@@ -38,11 +38,25 @@ Milestone 1 only: the seam, proved in both directions.
 - A function Barzek refuses is caught, reported with its symbol, its offending word and its
   offset, handed to the interpreter backend, and still returns the correct value.
 
-There are no syscalls, no threads, no signals and no real address space yet. A program that
-needs any of those does not run.
+Milestone 2: the guest address space.
 
-`docs/MILESTONE-1.md` has the two halves with their numbers, `docs/SEAM.md` has the split,
-and `docs/ENGINE-FINDINGS.md` records what building against the engine turned up.
+- Every loadable segment is mapped, including the bytes past the end of the file and the bytes
+  two segments both describe; the stack is a region with `SP` at its top and an unmapped guard
+  page below it.
+- A guest stores into a data segment, into zero-filled memory and through `SP`, and reads each
+  value back; a store into the guard page stops the run with the guest address and the width
+  of the access.
+- The loader refuses an entry outside code, a misaligned segment, a segment larger than one
+  engine region, and a segment that reaches the stack.
+
+There are still no syscalls, no threads and no signals, and the engine at the pinned commit
+decodes no exception instruction, so a guest cannot make a system call at all. A program that
+needs one does not run. `docs/ENGINE-FINDINGS.md` records what stops a real image, with the
+words and addresses measured.
+
+`docs/MILESTONE-1.md` and `docs/MILESTONE-2.md` have the halves with their numbers,
+`docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
+engine turned up.
 
 ## The engine commit this is built against
 
@@ -59,8 +73,9 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the two AArch64 test images
+./scripts/build-guest.sh          # the six AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
+./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ```
 
 ```text
@@ -86,6 +101,22 @@ x0 = 55
 image's own symbol table and the address arrives in X2, so the guest can call through a
 register. The translator cannot lower `blr`, because a register target is not a static
 branch, so the run falls to the interpreter and still returns 55.
+
+Four more fixtures exercise memory: `store_data` stores into a data segment and reads it back,
+`store_bss` does the same in zero-filled memory, `spill_stack` stores through `SP`, and
+`fault_store` stores at whatever address it is given, which is how the guard page below the
+stack is tested at its exact boundary:
+
+```sh
+./target/debug/maabar guest/bin/fault_store.elf --arg 140733193318400
+```
+
+```text
+entry _start at 0x210180, unit of 1 bodies: _start
+backend translator, 1596 bytes of x86_64, fault GuestFault
+guest fault at 0x7ffefffef000, 8 byte(s)
+x0 = 140733193318400
+```
 
 ## Licence
 
