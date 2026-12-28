@@ -2,11 +2,11 @@
 
 use std::process::ExitCode;
 
-use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_traced};
+use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_observed};
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
-              [--slot SLOT=SYMBOL]... [--layout] [--stats] [--trace N]
+              [--slot SLOT=SYMBOL]... [--layout] [--stats] [--trace N] [--peek ADDRESS]...
 
 Runs the image's function bodies as one translation unit through the engine.
 With no --entry, the image's own entry point is used. --arg, --arg-symbol and
@@ -20,7 +20,8 @@ run it. --stats prints one line of counts for the run - bodies in the code map,
 targets translated, times the emulator entered the engine, supervisor calls
 answered, guest steps - and leaves the rest of the report as it is. --trace keeps the
 last N body entries the engine made and prints them oldest first; it records entries
-into translated units, not guest calls.";
+into translated units, not guest calls. --peek reads eight bytes of guest memory at an
+address when the run ends, which is the only way to see what a store left behind.";
 
 enum Argument {
     Value(u64),
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
     let mut layout = false;
     let mut stats = false;
     let mut trace = None;
+    let mut peeks: Vec<u64> = Vec::new();
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
     while let Some(argument) = arguments.next() {
@@ -78,6 +80,13 @@ fn main() -> ExitCode {
                     _ => return fail(&format!("`{pair}` is not SLOT=SYMBOL")),
                 },
                 None => return fail("--slot needs SLOT=SYMBOL"),
+            },
+            "--peek" => match arguments.next() {
+                Some(value) => match u64::from_str_radix(value.trim_start_matches("0x"), 16) {
+                    Ok(address) => peeks.push(address),
+                    Err(_) => return fail(&format!("`{value}` is not an address")),
+                },
+                None => return fail("--peek needs an address"),
             },
             "--layout" => layout = true,
             "--stats" => stats = true,
@@ -148,7 +157,7 @@ fn main() -> ExitCode {
         };
         slots.push((address, target));
     }
-    let run = match run_image_traced(&image, entry.as_deref(), registers, &slots, trace) {
+    let run = match run_image_observed(&image, entry.as_deref(), registers, &slots, trace, &peeks) {
         Ok(run) => run,
         Err(error) => {
             // A refused run still has a cost, and it is the one worth recording:
@@ -212,6 +221,15 @@ fn main() -> ExitCode {
     }
     if let Some(address) = run.chain_exit {
         eprintln!("the chain left translated code at 0x{address:x}");
+    }
+    for (index, (before, after)) in run.sp_by_entry.iter().enumerate() {
+        eprintln!("entry {index}: sp 0x{before:x} -> 0x{after:x}");
+    }
+    for (address, value) in &run.peeks {
+        match value {
+            Some(value) => eprintln!("peek 0x{address:x} = 0x{value:x}"),
+            None => eprintln!("peek 0x{address:x} = not mapped"),
+        }
     }
     if !run.trace.is_empty() {
         eprintln!("bodies entered, oldest first:");

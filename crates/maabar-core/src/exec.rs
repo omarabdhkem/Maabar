@@ -127,6 +127,13 @@ pub struct Run {
     pub fault: Fault,
     /// Where a guest fault happened, when the interpreter reproduced it.
     pub guest_fault: Option<GuestFault>,
+    /// The stack pointer before and after each entry into the engine. The emulator
+    /// sees one entry per dispatcher turn, not per body: a unit chains its own bodies,
+    /// so a run of sixteen bodies can be two entries.
+    pub sp_by_entry: Vec<(u64, u64)>,
+    /// Eight bytes read from the guest's memory at each address asked for after the
+    /// run ended, in the order asked. `None` where the address is not mapped.
+    pub peeks: Vec<(u64, Option<u64>)>,
     /// The bodies the run entered, oldest first, when a trace was asked for. The
     /// engine records one entry per translated unit entered, which is not the same as
     /// one per guest call: a unit carries the callee and the return inside it, so a
@@ -214,6 +221,18 @@ pub fn run_image_traced(
     slots: &[(u64, u64)],
     trace: Option<usize>,
 ) -> Result<Run, MaabarError> {
+    run_image_observed(image, entry_symbol, arguments, slots, trace, &[])
+}
+
+/// Run an image, and read eight bytes from each address in `peeks` when it ends.
+pub fn run_image_observed(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
@@ -268,6 +287,7 @@ pub fn run_image_traced(
     let mut entry_point = entry_address;
     let mut syscalls = 0usize;
     let mut steps = 0usize;
+    let mut sp_by_entry: Vec<(u64, u64)> = Vec::new();
     let mut engine_entries = 0usize;
     let mut exit = None;
     let mut exception = None;
@@ -298,11 +318,13 @@ pub fn run_image_traced(
         // guest needs: a body that writes and then returns would return to zero
         // and the chain would end as if the process had finished.
         engine_entries += 1;
+        let sp_before = context.sp;
         if syscalls == 0 {
             runtime.call(entry_point, &mut context);
         } else {
             runtime.resume(entry_point, &mut context);
         }
+        sp_by_entry.push((sp_before, context.sp));
         // Each entry is handed the whole allowance, so what this one used is the
         // difference between the allowance and what came back.
         steps += (MAX_EXECUTION_STEPS as u64).saturating_sub(context.steps) as usize;
@@ -421,6 +443,10 @@ pub fn run_image_traced(
     };
     let body_names: Vec<String> = bodies.iter().map(|body| body.name.clone()).collect();
     let translations = runtime.translations();
+    let peeks: Vec<(u64, Option<u64>)> = peeks
+        .iter()
+        .map(|&address| (address, space.memory().read_u64(address).ok()))
+        .collect();
     let trace = if trace.is_some() {
         runtime.trace()
     } else {
@@ -443,6 +469,8 @@ pub fn run_image_traced(
         syscalls,
         translations,
         steps,
+        sp_by_entry,
+        peeks,
         trace,
         engine_entries,
     })
