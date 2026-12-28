@@ -30,9 +30,9 @@ use translation_core::{
 use crate::elf::{FunctionBody, Image};
 use crate::error::MaabarError;
 use crate::report::{Exception, Refusal};
-use crate::space::AddressSpace;
+use crate::space::{AddressSpace, Region};
 use crate::state::GuestState;
-use crate::syscall::{self, Answer, FileDescriptors, StandardIo, Unanswered};
+use crate::syscall::{self, Answer, Unanswered};
 
 /// Fault code the engine stores for `SVC #imm`.
 ///
@@ -212,8 +212,16 @@ pub fn run_image_with_slots(
         fault_address: 0,
         fault_address_valid: 0,
     };
-    let descriptors = FileDescriptors::standard();
-    let mut io = StandardIo::default();
+    let layout = space.layout();
+    let image_end = layout
+        .regions
+        .iter()
+        .filter(|region| region.kind == crate::space::RegionKind::Image)
+        .map(Region::end)
+        .max()
+        .unwrap_or(layout.stack_base);
+    let mapping_top = layout.tls.map_or(layout.guard_base, |tls| tls.base);
+    let mut process = syscall::Process::new(image_end, mapping_top);
     // Where the next entry happens: the image's entry point, then the
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
@@ -247,14 +255,8 @@ pub fn run_image_with_slots(
                     // SAFETY: the pointer is the address space's own memory and
                     // the runtime call above has returned, so no translation is
                     // holding it.
-                    let memory = unsafe { &*context.memory };
-                    syscall::answer(
-                        context.registers[8],
-                        &arguments,
-                        memory,
-                        &descriptors,
-                        &mut io,
-                    )
+                    let memory = unsafe { &mut *context.memory };
+                    syscall::answer(context.registers[8], &arguments, memory, &mut process)
                 };
                 match answer {
                     Ok(Answer::Exit(status)) => {
@@ -346,8 +348,8 @@ pub fn run_image_with_slots(
         guest_fault,
         exception,
         exit,
-        stdout: io.out,
-        stderr: io.err,
+        stdout: process.io.out,
+        stderr: process.io.err,
         syscalls,
         translations,
     })

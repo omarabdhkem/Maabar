@@ -26,6 +26,22 @@ README.
   better source, and the decision on whether to keep the replay at all is open.
 - `renovate/configure` is the repository's own automation.
 
+## The syscall table, as of this branch
+
+`write`, `writev`, `exit`, `exit_group`, `brk`, `mmap` (anonymous only), `getrandom`,
+`set_tid_address`, `ioctl`, `prctl`, `mprotect`, `sigaltstack`, `rt_sigaction`. The heap grows up
+from the first page after the image; an anonymous mapping grows down from the page below the thread
+block. Everything else refuses by number.
+
+**An open anomaly, with a repro.** A fixture that makes six calls in a row and exits with the sum of
+their answers works. A fixture that calls `mmap` and then stores and loads through the mapping
+(`/tmp/cand/mmapmin.elf`, 13 instructions, two `svc #0`) does not: the run reports the *second* call
+as `mmap` again with `X8` still holding 222, as if the instructions between the two `svc`s were
+skipped, and then faults. A shorter version with only three instructions after the `mmap` works and
+returns the mapped address. So the shape is "a resumed body with several instructions after the call",
+and it is not yet established whether the engine is skipping them or the emulator is resuming
+somewhere it should not. That is the first thing the next run should settle.
+
 ## Waiting on the engine
 
 The integer load/store batch (unscaled, register-offset, pre/post-index) — see the wall below. The

@@ -9,7 +9,7 @@ target=aarch64-unknown-none
 out=${1:-guest/bin}
 mkdir -p "$out"
 
-for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_simd plt_call write_hello write_bad_fd write_twice read_sp; do
+for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_simd plt_call write_hello write_bad_fd write_twice read_sp syscall_noops; do
     extra=""
     case "$name" in
         # The fixtures with a section nothing in .text references keep it by
@@ -24,7 +24,7 @@ for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read
         plt_call) extra="-C link-arg=--no-gc-sections -C link-arg=--no-relax" ;;
         # The fixtures that write to a descriptor compute its address with
         # adrp/add, for the same reason: the pair has to survive relaxation.
-        write_hello|write_bad_fd|write_twice) extra="-C link-arg=--no-relax" ;;
+        write_hello|write_bad_fd|write_twice|syscall_noops) extra="-C link-arg=--no-relax" ;;
     esac
     rustc \
         --target "$target" \
