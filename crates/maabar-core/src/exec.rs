@@ -134,6 +134,10 @@ pub struct Run {
     /// Eight bytes read from the guest's memory at each address asked for after the
     /// run ended, in the order asked. `None` where the address is not mapped.
     pub peeks: Vec<(u64, Option<u64>)>,
+    /// The last stack-pointer writes the engine recorded, oldest first, each with
+    /// the guest `pc` that made it. The newest entry is the instruction that left
+    /// the pointer where the end of the run found it.
+    pub sp_history: Vec<(u64, u64)>,
     /// The bodies the run entered, oldest first, when a trace was asked for. The
     /// engine records one entry per translated unit entered, which is not the same as
     /// one per guest call: a unit carries the callee and the return inside it, so a
@@ -453,6 +457,7 @@ pub fn run_image_observed(
     } else {
         Vec::new()
     };
+    let sp_history = space.memory().stack_pointer_history();
 
     Ok(Run {
         entry,
@@ -473,6 +478,7 @@ pub fn run_image_observed(
         sp_by_entry,
         peeks,
         trace,
+        sp_history,
         engine_entries,
     })
 }

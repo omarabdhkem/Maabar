@@ -255,6 +255,12 @@ fn main() -> ExitCode {
             None => eprintln!("peek 0x{address:x} = not mapped"),
         }
     }
+    if !run.sp_history.is_empty() {
+        eprintln!("stack pointer writes, oldest first:");
+        for (pc, sp) in &run.sp_history {
+            eprintln!("  0x{pc:x} sp=0x{sp:x}");
+        }
+    }
     if !run.trace.is_empty() {
         eprintln!("bodies entered, oldest first:");
         for entry in &run.trace {

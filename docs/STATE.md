@@ -1,4 +1,4 @@
-# State, 28 December 2026, 12:00 EET
+# State, 28 December 2026, 12:44 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table` at `732e101`; every number here was measured on the head named
@@ -347,6 +347,17 @@ when the engine fix lands. What the image needs next is `ldxr`/`stxr`: `0x26d0d0
 compare-exchange loop, so the run will not stop at the atomic once they decode - the wall moves on to
 whatever that loop's body does. The three tests that passed before them used the image's *other* CAS word,
 `0xc8a07c41`, whose `Rs` is 0 - two words away from the one that breaks.
+
+### Dead end closed: the argument block does not carry the region end
+
+Every value in the entry block was dumped in hex on `ff2bfc9`: `argc` 1, `argv[0]` at `+0x8` pointing at
+the name, the `argv` and `envp` terminators, eleven `auxv` pairs (`AT_PHDR` `0x200040`, `AT_PHENT` `0x38`,
+`AT_PHNUM` 9, `AT_PAGESZ` `0x1000`, `AT_BASE` 0, `AT_FLAGS` 0, `AT_ENTRY` `0x224950`, `AT_HWCAP` 0,
+`AT_SECURE` 0, `AT_RANDOM` `0x7fff000000e8`, `AT_EXECFN` `0x7fff000000e0`), `AT_NULL`, the name `maabar` and
+sixteen random bytes. None of them is the end of the mapped arguments region, and `AT_PAGESZ` only
+coincides numerically at one page - at eight pages the fault moved to `stack_top + 0x8006` while
+`AT_PAGESZ` stayed `0x1000`. The number the guest walks to is the amount of memory mapped, which nothing
+handed to the guest carries. Do not re-open this.
 
 The path list I reported at `422e431` - seven refused words in five classes between `main` and `write` -
 has been superseded by the delivery agent's decoding: `0x88dffd08` is `ldar w8, [x8]` and `0x089ffd28` is
