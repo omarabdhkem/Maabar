@@ -532,6 +532,26 @@ pub fn run_image_watching(
                                 );
                             }
                         }
+                        // A stop must not hide what the guest wrote. The run
+                        // ends on an unanswered call rather than on a report, so
+                        // the collected output goes to the sink here, with its
+                        // length on stderr, instead of being dropped with the
+                        // buffer.
+                        {
+                            use std::io::Write as _;
+                            if !process.io.out.is_empty() {
+                                eprintln!(
+                                    "the guest wrote {} byte(s) to stdout before the stop",
+                                    process.io.out.len()
+                                );
+                                let _ = std::io::stdout().write_all(&process.io.out);
+                                let _ = std::io::stdout().flush();
+                            }
+                            if !process.io.err.is_empty() {
+                                let _ = std::io::stderr().write_all(&process.io.err);
+                                let _ = std::io::stderr().flush();
+                            }
+                        }
                         return Err(MaabarError::UnimplementedSyscall {
                             number,
                             detail,
