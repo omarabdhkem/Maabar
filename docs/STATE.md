@@ -1,4 +1,4 @@
-# State, 28 December 2026, 11:53 EET
+# State, 28 December 2026, 12:00 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table` at `732e101`; every number here was measured on the head named
@@ -328,7 +328,24 @@ The boundary is between the fifteenth and the sixteenth: the atomic helper at `0
 `0x7ffefffffe70`, and the code after its call, at `0x240c58`, is entered on zero. That body has no word
 that writes the stack pointer, and the controlled test of its compare-and-swap leaves the stack pointer
 alone, so the loss is not in a guest instruction: it is between the helper's `ret` and the dispatcher's
-next entry. The path list I reported at `422e431` - seven refused words in five classes between `main` and `write` -
+next entry. ### The cause of the zero stack pointer, found on `0f7b102`
+
+The engine's frame keeps the guest stack pointer at `SP_OFFSET = GUEST_REGISTERS * 8 = 31 * 8 = 248`, and
+`register_offset(index)` is `index * 8`, so `register_offset(31)` *is* `SP_OFFSET`. `lower_compare_and_swap`
+special-cases `rn == 31` for the base address and then uses `register_offset(rs)` and `register_offset(rt)`
+raw. The image's second compare-and-swap, `0xc85f7c40` at `0x26d0d0`, has `Rs = 31`, which is the zero
+register. The lowering therefore compares the slot against the stack pointer instead of zero, mismatches,
+and the mismatch path's `store_frame(register_offset(rs), RAX)` writes the loaded word into the stack
+pointer slot. That is the zero, and the register file agrees with it: `x0 = x16 = 0` makes the compare at
+`0x26d0d4` equal, `0xc8117c41` then stores `x1 = 1` (the `peek 0x28fa88 = 0x1`), `cbnz w17` leaves the
+loop with `x17 = 0`, and the dispatcher enters `0x240c58` with `SP = 0`.
+
+`tests/stack_pointer.rs` carries the reproduction as two tests over `0xc85f7c40` and `0xc89f7c41`. They are
+red on `0f7b102` and are marked `#[ignore]` with that reason so the suite stays green; the ignore comes off
+when the engine fix lands. The three tests that passed before them used the image's *other* CAS word,
+`0xc8a07c41`, whose `Rs` is 0 - two words away from the one that breaks.
+
+The path list I reported at `422e431` - seven refused words in five classes between `main` and `write` -
 has been superseded by the delivery agent's decoding: `0x88dffd08` is `ldar w8, [x8]` and `0x089ffd28` is
 `stlrb w8, [x9]`, acquire and release single-register forms rather than read-modify-write, both now
 implemented. Of the five classes only the SIMD move-immediate `0x6f00e400` remains. There was never a

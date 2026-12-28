@@ -145,3 +145,61 @@ fn a_compare_and_swap_that_misses_does_not_move_the_stack_pointer() {
         "the miss left the slot alone"
     );
 }
+
+/// The same word with `Rs` = 31, which is the zero register, as the image's
+/// `0xc85f7c40` at `0x26d0d0` has it.
+const CAS_ZERO_REG: [u32; 8] = [
+    0xd286_0002, // mov x2, #0x3000 (the slot starts at zero)
+    0xc85f_7c40, // cas xzr, x0, [x2]: compare the slot with zero, store x0
+    0xd280_0ba8, // mov x8, #93
+    0xd280_0000, // mov x0, #0
+    0xd400_0001, // svc #0
+    0xd503_201f, // nop
+    0xd503_201f, // nop
+    0xd503_201f, // nop
+];
+
+/// The zero-register form with a value to store, so the match is visible.
+const CAS_ZERO_REG_STORE: [u32; 8] = [
+    0xd286_0002, // mov x2, #0x3000
+    0xd280_0021, // mov x1, #1
+    0xc89f_7c41, // cas xzr, x1, [x2]: compare the slot with zero, store x1
+    0xd280_0ba8, // mov x8, #93
+    0xd280_0000, // mov x0, #0
+    0xd400_0001, // svc #0
+    0xd503_201f, // nop
+    0xd503_201f, // nop
+];
+
+#[test]
+#[ignore = "red on engine 0f7b102: the CAS lowering writes the frame's SP slot for Rs = 31; un-ignore when the engine fix lands"]
+fn the_zero_register_compare_form_does_not_move_the_stack_pointer() {
+    // `Rs = 31` in a compare-and-swap is the zero register, not the stack pointer.
+    // The frame slot the translator keeps the guest SP in is at `31 * 8`, which is
+    // the same offset `register_offset(31)` computes, so a lowering that does not
+    // special-case 31 writes the stack pointer instead of discarding.
+    let (image, entry_sp) = image(&CAS_ZERO_REG);
+    let run = run_image_observed(&image, None, [0; 6], &[], None, &[SLOT]).expect("run");
+    assert_eq!(run.exit, Some(0));
+    assert_eq!(
+        run.state.sp, entry_sp,
+        "a compare against the zero register is not a stack operation"
+    );
+}
+
+#[test]
+#[ignore = "red on engine 0f7b102: the CAS lowering writes the frame's SP slot for Rs = 31; un-ignore when the engine fix lands"]
+fn the_zero_register_compare_form_stores_on_a_match_and_leaves_the_stack_pointer() {
+    let (image, entry_sp) = image(&CAS_ZERO_REG_STORE);
+    let run = run_image_observed(&image, None, [0; 6], &[], None, &[SLOT]).expect("run");
+    assert_eq!(run.exit, Some(0));
+    assert_eq!(
+        run.state.sp, entry_sp,
+        "a compare against the zero register is not a stack operation"
+    );
+    assert_eq!(
+        run.peeks,
+        vec![(SLOT, Some(1))],
+        "the slot held zero, so the compare matched and the store landed"
+    );
+}
