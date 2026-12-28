@@ -240,6 +240,13 @@ fn main() -> ExitCode {
                     |address| format!("0x{:x}", address + refusal.offset as u64),
                 );
                 let symbol = refusal.symbol.as_deref().unwrap_or("unknown");
+                if refusal.candidates.len() > 1 {
+                    eprintln!(
+                        "the word is in {} bodies: {}",
+                        refusal.candidates.len(),
+                        refusal.candidates.join(", ")
+                    );
+                }
                 if let MaabarError::Refused {
                     syscall_numbers,
                     trace,
