@@ -14,7 +14,7 @@
 
 use translation_core::GuestMemory;
 
-use crate::space::PAGE_SIZE;
+use crate::space::{PAGE_SIZE, STACK_SIZE};
 
 /// Linux's `EBADF`: the descriptor is not open for this.
 pub const ENOENT: u64 = 2;
@@ -27,6 +27,7 @@ pub const ENOMEM: u64 = 12;
 pub const EINVAL: u64 = 22;
 /// Linux's `ENOTTY`: the descriptor is not a terminal.
 pub const ENOTTY: u64 = 25;
+pub const ESPIPE: u64 = 29;
 
 /// One call the emulator knows by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,12 @@ pub struct Call {
 pub fn call(number: u64) -> Option<Call> {
     let name = match number {
         17 => "getcwd",
+        62 => "lseek",
+        99 => "set_robust_list",
+        160 => "uname",
+        163 => "getrlimit",
+        169 => "gettimeofday",
+        261 => "prlimit64",
         23 => "dup",
         24 => "dup3",
         25 => "fcntl",
@@ -301,6 +308,12 @@ pub fn answer(
         80 => Ok(Answer::Return(fstat(arguments, memory, process))),
         113 => Ok(Answer::Return(clock_gettime(arguments, memory))),
         135 => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
+        62 => Ok(Answer::Return(lseek(arguments, process))),
+        99 => Ok(Answer::Return(0)),
+        160 => Ok(Answer::Return(uname(arguments, memory))),
+        163 => Ok(Answer::Return(getrlimit(arguments, memory))),
+        169 => Ok(Answer::Return(gettimeofday(arguments, memory))),
+        261 => Ok(Answer::Return(prlimit64(arguments, memory))),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         218 => Ok(Answer::Return(1)),
@@ -383,6 +396,135 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
 /// asks about the device behind it is answered with `ENOTTY`, which is what Linux
 /// answers for a pipe, and that is a fact about this process rather than a
 /// placeholder.
+/// `lseek(fd, offset, whence)`: a stream cannot be seeked, and says `ESPIPE`.
+///
+/// That is the answer a pipe gives, and it is the true one here: the descriptors
+/// name streams the process writes to, with no file behind them and no position to
+/// move.
+fn lseek(arguments: &[u64; 6], process: &Process) -> u64 {
+    match process.descriptors.stream(arguments[0]) {
+        Some(_) => negated(ESPIPE),
+        None => negated(EBADF),
+    }
+}
+
+/// `uname(buffer)`: the six names this emulator can truthfully give.
+///
+/// The machine is `aarch64` because that is the instruction set the guest runs.
+/// The kernel name is `Linux` because the ABI the guest is written against is
+/// Linux's. The release and version are this emulator's own, not a kernel's: a
+/// guest that reads them is reading what it is running on, and inventing a kernel
+/// version would tell it something false about the features it may use.
+fn uname(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    use crate::layout::{UTSNAME, UTSNAME_SIZE, field};
+    let names = [
+        ("sysname", "Linux"),
+        ("nodename", "maabar"),
+        ("release", env!("CARGO_PKG_VERSION")),
+        ("version", env!("CARGO_PKG_VERSION")),
+        ("machine", "aarch64"),
+        ("domainname", ""),
+    ];
+    for byte in 0..UTSNAME_SIZE as u64 {
+        if memory.write_width(arguments[0] + byte, 1, 0).is_err() {
+            return negated(EFAULT);
+        }
+    }
+    for (name, value) in names {
+        let Some(at) = field(UTSNAME, name) else {
+            return negated(EINVAL);
+        };
+        for (index, byte) in value.as_bytes().iter().enumerate() {
+            if memory
+                .write_width(
+                    arguments[0] + at.offset as u64 + index as u64,
+                    1,
+                    u64::from(*byte),
+                )
+                .is_err()
+            {
+                return negated(EFAULT);
+            }
+        }
+    }
+    0
+}
+
+/// `getrlimit(resource, limit)` and `prlimit64(pid, resource, new, old)`.
+///
+/// The one limit this emulator enforces is the stack: the guest gets `STACK_SIZE`
+/// bytes with a guard page below them, and that is the number it is told. Reporting
+/// the host's limit instead would let a guest size a thread's stack for 8 MB and
+/// fault at 64 KB. A resource this emulator does not model is `EINVAL`, which says
+/// so rather than inventing a number.
+fn getrlimit(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    const RLIMIT_STACK: u64 = 3;
+    use crate::layout::{RLIMIT, field};
+    if arguments[0] != RLIMIT_STACK {
+        return negated(EINVAL);
+    }
+    let Some(cur_at) = field(RLIMIT, "rlim_cur") else {
+        return negated(EINVAL);
+    };
+    let Some(max_at) = field(RLIMIT, "rlim_max") else {
+        return negated(EINVAL);
+    };
+    let written = memory
+        .write_width(arguments[1] + cur_at.offset as u64, 8, STACK_SIZE as u64)
+        .and_then(|()| {
+            memory.write_width(arguments[1] + max_at.offset as u64, 8, STACK_SIZE as u64)
+        });
+    match written {
+        Ok(()) => 0,
+        Err(_) => negated(EFAULT),
+    }
+}
+
+/// `prlimit64(pid, resource, new_limit, old_limit)`: the same limit, and no
+/// changing it. A guest that asks to raise the stack would be told it succeeded and
+/// then fault at the guard page, so the new limit is ignored and only the old one
+/// is written.
+fn prlimit64(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    if arguments[3] == 0 {
+        return 0;
+    }
+    getrlimit(&[arguments[1], arguments[3], 0, 0, 0, 0], memory)
+}
+
+/// `gettimeofday(timeval, timezone)`: the host's wall clock.
+///
+/// The timezone is not written: this process has no timezone of its own and the
+/// second argument is obsolete everywhere it is still passed.
+fn gettimeofday(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    use crate::layout::{TIMEVAL, field};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    if arguments[0] == 0 {
+        return 0;
+    }
+    let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return negated(EINVAL);
+    };
+    let Some(sec_at) = field(TIMEVAL, "tv_sec") else {
+        return negated(EINVAL);
+    };
+    let Some(usec_at) = field(TIMEVAL, "tv_usec") else {
+        return negated(EINVAL);
+    };
+    let written = memory
+        .write_width(arguments[0] + sec_at.offset as u64, 8, elapsed.as_secs())
+        .and_then(|()| {
+            memory.write_width(
+                arguments[0] + usec_at.offset as u64,
+                8,
+                u64::from(elapsed.subsec_micros()),
+            )
+        });
+    match written {
+        Ok(()) => 0,
+        Err(_) => negated(EFAULT),
+    }
+}
+
 /// `close(fd)`: zero, or `EBADF` when nothing is open there.
 fn close(arguments: &[u64; 6], process: &mut Process) -> u64 {
     if process.descriptors.close(arguments[0]) {
@@ -1132,6 +1274,62 @@ mod tests {
             read(&[0, 0x30_0000, 4, 0, 0, 0], &memory, &process),
             negated(EBADF)
         );
+    }
+
+    #[test]
+    fn getrlimit_reports_the_stack_this_emulator_enforces() {
+        use crate::layout::{RLIMIT, field};
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x30_0000, vec![0u8; 0x1000])
+            .expect("map");
+        assert_eq!(
+            getrlimit(&[3, 0x30_0000, 0, 0, 0, 0], &mut memory),
+            0,
+            "RLIMIT_STACK is a limit this process has"
+        );
+        let cur_at = field(RLIMIT, "rlim_cur").expect("rlim_cur").offset as u64;
+        assert_eq!(
+            memory.read_width(0x30_0000 + cur_at, 8).expect("cur"),
+            STACK_SIZE as u64,
+            "the stack the loader maps, not the host's"
+        );
+        assert_eq!(
+            getrlimit(&[7, 0x30_0000, 0, 0, 0, 0], &mut memory),
+            negated(EINVAL),
+            "a resource this emulator does not model"
+        );
+    }
+
+    #[test]
+    fn lseek_says_espipe_for_a_stream_and_ebadf_for_nothing() {
+        let process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        assert_eq!(
+            lseek(&[1, 0, 0, 0, 0, 0], &process),
+            negated(ESPIPE),
+            "a stream has no position"
+        );
+        assert_eq!(lseek(&[9, 0, 0, 0, 0, 0], &process), negated(EBADF));
+    }
+
+    #[test]
+    fn uname_names_the_machine_the_guest_runs_on() {
+        use crate::layout::{UTSNAME, field};
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x30_0000, vec![0u8; 0x1000])
+            .expect("map");
+        assert_eq!(uname(&[0x30_0000, 0, 0, 0, 0, 0], &mut memory), 0);
+        let machine_at = field(UTSNAME, "machine").expect("machine").offset as u64;
+        let mut machine = Vec::new();
+        for index in 0..7 {
+            machine.push(
+                memory
+                    .read_width(0x30_0000 + machine_at + index, 1)
+                    .expect("byte") as u8,
+            );
+        }
+        assert_eq!(machine, b"aarch64");
     }
 
     #[test]

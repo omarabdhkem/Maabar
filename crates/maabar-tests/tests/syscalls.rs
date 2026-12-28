@@ -59,6 +59,19 @@ fn writev_assembles_buffers_that_live_in_two_different_regions() {
 }
 
 #[test]
+fn the_calls_that_describe_the_process_answer_with_what_is_true_here() {
+    // lseek on a stream is ESPIPE, uname names aarch64, getrlimit and prlimit64
+    // report the stack the loader actually maps, gettimeofday gives a real wall
+    // clock and set_robust_list is bookkeeping. The exit status is the number of
+    // the first check that failed.
+    let image = Image::parse(&guest("syscalls_meta")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.exit, Some(0), "every check held");
+    assert_eq!(run.syscalls, 7, "six checks and the exit");
+    assert!(run.stdout.is_empty(), "none of these calls writes anything");
+}
+
+#[test]
 fn bytes_written_from_a_function_called_at_exit_still_come_out() {
     // The shape libc uses once it decides stdout is not a terminal: the write
     // happens at the flush, several frames deep and after everything else. Six

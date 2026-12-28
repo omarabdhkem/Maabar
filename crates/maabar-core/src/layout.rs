@@ -151,6 +151,38 @@ pub const STAT: &[Field] = &[
     },
 ];
 
+/// `struct timeval`: seconds and microseconds, 16 bytes.
+pub const TIMEVAL_SIZE: usize = 16;
+/// `struct timeval` fields.
+pub const TIMEVAL: &[Field] = &[
+    Field {
+        name: "tv_sec",
+        offset: 0,
+        size: 8,
+    },
+    Field {
+        name: "tv_usec",
+        offset: 8,
+        size: 8,
+    },
+];
+
+/// `struct rlimit`: two limits, 16 bytes.
+pub const RLIMIT_SIZE: usize = 16;
+/// `struct rlimit` fields.
+pub const RLIMIT: &[Field] = &[
+    Field {
+        name: "rlim_cur",
+        offset: 0,
+        size: 8,
+    },
+    Field {
+        name: "rlim_max",
+        offset: 8,
+        size: 8,
+    },
+];
+
 /// `struct utsname`: six names of 65 bytes each.
 pub const UTSNAME_SIZE: usize = 390;
 /// `struct utsname` fields.
@@ -284,6 +316,13 @@ mod tests {
     fn iovec_and_timespec_are_what_the_calls_already_assume() {
         assert_eq!(IOVEC_SIZE, 16);
         tiles(IOVEC, IOVEC_SIZE);
+        tiles(TIMEVAL, TIMEVAL_SIZE);
+        tiles(RLIMIT, RLIMIT_SIZE);
+        assert_eq!(
+            (field(TIMEVAL, "tv_usec").expect("tv_usec").offset, 8),
+            (8, 8),
+            "microseconds follow the seconds"
+        );
         assert_eq!(TIMESPEC_SIZE, 16);
         tiles(TIMESPEC, TIMESPEC_SIZE);
         assert_eq!(field(IOVEC, "iov_len").map(|f| f.offset), Some(8));

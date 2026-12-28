@@ -29,9 +29,23 @@ README.
 ## The syscall table, as of this branch
 
 `write`, `writev`, `exit`, `exit_group`, `brk`, `mmap` (anonymous only), `getrandom`,
-`set_tid_address`, `ioctl`, `prctl`, `mprotect`, `sigaltstack`, `rt_sigaction`. The heap grows up
-from the first page after the image; an anonymous mapping grows down from the page below the thread
-block. Everything else refuses by number.
+`set_tid_address`, `ioctl`, `prctl`, `mprotect`, `sigaltstack`, `rt_sigaction`, and the descriptor
+and identity calls: `close`, `read`, `dup`, `dup3`, `fcntl`, `fstat`, `newfstatat`, `lseek`, `getcwd`,
+`uname`, `getrlimit`, `prlimit64`, `gettimeofday`, `clock_gettime`, `rt_sigprocmask`,
+`set_robust_list`. The heap grows up from the first page after the image; an anonymous mapping grows
+down from the page below the thread block. Everything else refuses by number, including `futex`,
+`tgkill`, `munmap` and `mremap`: a futex that returns success in a process with one thread is a lie
+that hides a real concurrency bug, and there is no unmap to promise.
+
+**What each of those answers is grounded in.** `read` is end of file on input because the emulator
+gives the guest no input. `lseek` is `ESPIPE` because a stream has no position. `fstat` reports a
+character device with the bytes written to that stream as its size, and `-1` for the user and group
+because this process has no identity and zero would be a claim to be root. `newfstatat` is `ENOENT`
+because there is no filesystem. `getcwd` says `/`. `uname` names `Linux` and `aarch64` because that is
+the ABI and the instruction set, and carries this emulator's own version rather than a kernel's.
+`getrlimit` and `prlimit64` report the stack the loader actually maps, not the host's limit: a guest
+told it has 8 MB and faulting at 64 KB would size a thread's stack wrong. `clock_gettime` and
+`gettimeofday` are the host's clock, and `rt_sigprocmask` keeps the mask and delivers nothing.
 
 **A guest's entry stack carries a real auxiliary vector.** `argc`, `argv[0]`, the two terminators,
 then `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, `AT_HWCAP`,
