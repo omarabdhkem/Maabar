@@ -14,32 +14,26 @@ It is not in this repository because it is five megabytes of somebody else's lib
 is read out of the file itself - its symbol table, its words and the census - not from memory of what
 libc does.
 
-## Status, 28 December 2026, at commit `626edcc` pinned, engine `626edcc`
+## Status, 28 December 2026, engine `206f5f1`
 
-The image does not print yet, and it no longer stops on the atomic. Everything here was measured on the
-head named above and belongs to it.
-
-The run answers one supervisor call (`set_tid_address`, 96), and now stops on a refusal rather than a
-fault: `0x9b257cc5` at `0x261700`, in the body the code map names `poll`, is a multiply-add the engine
-does not lower. The stack pointer is no longer zeroed on the way there - the word that did it,
-`0xc85f7c40` at `0x26d0d0`, is `ldxr x0, [x2]` and is executed by this head without touching SP.
-
-One caveat on this stopping point, and it is not cosmetic: the engine's mask for `CompareAndSwap` still
-does not look at bits 23:21, so `0x26d0d0` is still executed as a compare-and-swap rather than as a
-load-exclusive, and `0x26d0dc` still runs as one rather than as `stxr`. The run gets past the atomic, but
-what it executed there is not yet what the guest wrote. So `0x261700` is where this head stops; it is not
-yet established as the guest's own path.
-
-Each run prints one line that can be used to disbelieve it:
+The image does not print yet, and it now runs the guest's own code rather than an emulator artefact:
+the exclusive pair at `0x26d0d0` executes as `ldxr x0, [x2]` and `stxr w17, x1, [x2]`, and the stack
+pointer is healthy at every entry. Everything here was measured on the head named above.
 
 ```
-summary exit=none fault=Refused word=0x9b257cc5 guest=0x261700 symbol=poll steps=unknown translations=16 entries=2 syscalls=1 out_bytes=unknown err_bytes=unknown
+summary exit=none fault=GuestFault fault_address=0x0 steps=924 translations=19 entries=4 syscalls=3 out_bytes=0 err_bytes=0
 ```
 
-A finished run prints the same fields with its own numbers: `exit` or `exit=none` with the fault kind,
-the fault address, steps, translations, entries, syscalls, and the bytes on each stream separately. A run
-that never reached `exit` is not a success - the command exits 1 and says so. Guest stdout and guest
-stderr are counted separately and go to the host's own streams, so `out_bytes` is standard output only.
+Three supervisor calls are answered - 96 `set_tid_address`, 73 `ppoll`, 56 `openat` - and the run then
+stops on a guest fault at address zero. The registers say what the address does not: `X8` is 56,
+`X1` is `0x2056a8`, which holds the string `/dev/null`, and `X2` is `0x20002`, so the last call the guest
+made was `openat(AT_FDCWD, "/dev/null", 0x20002)`. The emulator answers `ENOENT` to every `openat`, and
+the guest's next words are its own abort: `mov x0, #0; strb wzr, [x0]; brk #1000` at `0x25e384`. So the
+fault at zero is the guest's deliberate trap after a failed open, and the failure is this emulator's
+fabricated answer rather than anything the guest did.
+
+The stack pointer is no longer part of the picture: it is `0x7ffefffffe50` at the fault, and the sixteen
+entries of the earlier heads no longer show a boundary.
 
 ## Where the print actually goes
 

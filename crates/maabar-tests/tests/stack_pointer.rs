@@ -161,16 +161,16 @@ const CAS_ZERO_REG: [u32; 8] = [
     0xd503_201f, // nop
 ];
 
-/// The same misdecoded shape with a value to store, so a store that lands is visible. This
-/// word is built for the test rather than taken from the image.
-const CAS_ZERO_REG_STORE: [u32; 8] = [
-    0xd286_0002, // mov x2, #0x3000
+/// The image's own load-exclusive/store-exclusive pair: `ldxr x0, [x2]` then
+/// `stxr w17, x1, [x2]`, the two words at `0x26d0d0` and `0x26d0dc`.
+const EXCLUSIVE_PAIR: [u32; 8] = [
+    0xd286_0002, // mov x2, #0x3000 (the data slot, which starts at zero)
     0xd280_0021, // mov x1, #1
-    0xc89f_7c41, // cas xzr, x1, [x2]: compare the slot with zero, store x1
+    0xc85f_7c40, // ldxr x0, [x2]
+    0xc811_7c41, // stxr w17, x1, [x2]
     0xd280_0ba8, // mov x8, #93
     0xd280_0000, // mov x0, #0
     0xd400_0001, // svc #0
-    0xd503_201f, // nop
     0xd503_201f, // nop
 ];
 
@@ -194,16 +194,19 @@ fn a_load_exclusive_word_does_not_move_the_stack_pointer() {
 
 #[test]
 fn the_store_that_follows_stores_and_leaves_the_stack_pointer() {
-    let (image, entry_sp) = image(&CAS_ZERO_REG_STORE);
+    // The pair the image actually runs at 0x26d0d0: a load-exclusive followed by a
+    // store-exclusive. The store must land in the slot and neither word may touch the
+    // stack pointer.
+    let (image, entry_sp) = image(&EXCLUSIVE_PAIR);
     let run = run_image_observed(&image, None, [0; 6], &[], None, &[SLOT]).expect("run");
     assert_eq!(run.exit, Some(0));
     assert_eq!(
         run.state.sp, entry_sp,
-        "a compare against the zero register is not a stack operation"
+        "an exclusive pair is not a stack operation"
     );
     assert_eq!(
         run.peeks,
         vec![(SLOT, Some(1))],
-        "the slot held zero, so the compare matched and the store landed"
+        "the store-exclusive stored the new value into the slot"
     );
 }
