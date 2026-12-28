@@ -603,31 +603,12 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<(u64, Vec<u8>)> {
             // given do not overlap - `CodeMap::insert` refuses a region that
             // does. A target on no body's bytes is in a gap or past the end of
             // a function and is not mapped; the dispatcher refuses it.
-            if target % 4 != 0 || !holds(target) {
-                continue;
-            }
-            // The split is made only where control cannot fall across it: the
-            // instruction before the target has to be a branch or a return that
-            // ends its block. A boundary in the middle of straight-line code
-            // turns a fall-through into the engine's "ran off the end of a body"
-            // fault, because the unit carries the bodies its branches name and
-            // not the one control falls into.
-            let Some(holder) = bodies.iter().find(|holder| {
-                target >= holder.address && target < holder.address + holder.bytes.len() as u64
-            }) else {
-                continue;
-            };
-            let before = target - 4;
-            if before < holder.address {
-                continue;
-            }
-            let Some(word) = holder
-                .bytes
-                .get((before - holder.address) as usize..(before - holder.address) as usize + 4)
-            else {
-                continue;
-            };
-            if ends_its_block(u32::from_le_bytes(word.try_into().expect("four bytes"))) {
+            // Every target inside a body is an entry, wherever it lands: the
+            // engine now hands a body's end back to the chain when the map holds
+            // a body there, so a cut in the middle of straight-line code is a
+            // dispatch rather than a fall off the end. A target on no body's
+            // bytes is in a gap or past the end of a function and is not mapped.
+            if target % 4 == 0 && holds(target) {
                 starts.push(target);
             }
         }
@@ -676,15 +657,6 @@ fn branch_target(word: u32, pc: u64) -> Option<u64> {
         return None;
     };
     Some((pc as i64 + displacement) as u64)
-}
-
-/// Whether the word ends the block it sits in, so that nothing falls through it.
-fn ends_its_block(word: u32) -> bool {
-    // `b` (and not `bl`, which returns), `br`, `ret`, and `eret`.
-    word & 0x7c00_0000 == 0x1400_0000
-        || word & 0xffff_fc1f == 0xd61f_0000
-        || word & 0xffff_fc1f == 0xd65f_0000
-        || word == 0xd69f_03e0
 }
 
 /// A branch displacement, sign-extended from `bits`.
@@ -918,9 +890,11 @@ mod map_tests {
     }
 
     #[test]
-    fn a_target_in_the_middle_of_straight_line_code_is_not_a_boundary() {
-        // 0x1004 falls through into 0x1008. A boundary there would make the
-        // fall-through the engine's "ran off the end of a body" fault.
+    fn a_target_in_the_middle_of_straight_line_code_is_an_entry_too() {
+        // 0x1004 falls through into 0x1008. The cut is still made: the engine
+        // hands the body's end back to the chain when the map holds a body at
+        // the address after it, so the fall-through dispatches instead of
+        // running off the end.
         let bodies = [body(0x1000, &[b_eq(0x1000, 0x1008), NOP, NOP, RET])];
         let segments = entry_segments(&bodies);
         assert_eq!(
@@ -928,10 +902,10 @@ mod map_tests {
                 .iter()
                 .map(|(address, _)| *address)
                 .collect::<Vec<_>>(),
-            vec![0x1000],
-            "no split where control falls across the target"
+            vec![0x1000, 0x1008]
         );
-        assert_eq!(segments[0].1.len(), 16);
+        assert_eq!(segments[0].1.len(), 8, "0x1000 up to the new entry");
+        assert_eq!(segments[1].1.len(), 8, "0x1008 to the end of the body");
     }
 
     #[test]
