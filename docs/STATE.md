@@ -33,6 +33,30 @@ README.
 from the first page after the image; an anonymous mapping grows down from the page below the thread
 block. Everything else refuses by number.
 
+**A guest's entry stack carries a real auxiliary vector.** `argc`, `argv[0]`, the two terminators,
+then `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, `AT_HWCAP`,
+`AT_SECURE`, `AT_RANDOM`, `AT_EXECFN` and `AT_NULL`, with the name and the 16 random bytes above
+them. `AT_PAGESZ` is the same constant the loader guards the stack with and rounds `brk` and `mmap`
+to; `AT_PHDR` is resolved against the segment that contains the header table and is 0 when none
+does; `AT_HWCAP` is 0 because the engine implements the base set and none of the optional
+extensions; `AT_UID` and its group are absent rather than zero, because this process has no identity
+to report. Fixture `auxv_walk` walks the vector itself and prints seven lines, and the test compares
+those printed numbers with the loader's own, so the two cannot drift apart.
+
+**A body ends where the next symbol that describes code begins.** `lld` emits a `NOTYPE` symbol for
+every label in an assembly body, and ending a body at one of those cut a function in two, which made
+a conditional branch over the label name an address no body held. A local label carries no extent, so
+it is not a body. Bodies also end after every supervisor call and after every `BL`/`BLR`: the engine
+enters only an address the code map names as a body, and both a resumed guest and a returned one come
+back to the instruction after the call.
+
+**A continuation resumes the chain; it does not call it afresh.** `TranslationRuntime::call` zeroes
+`X30` to mark a chain root, which for a continuation throws away the return address the guest needs,
+so the `ret` after a `write` went to zero and the run ended silently with the output written and no
+exit status. The loop calls only for the process's first entry and resumes every entry after that
+(Barzek `1fc66ae` adds `resume`). Fixture `resume_after_syscall` is that shape - two functions, each
+writes a line and returns - and asserts both lines, three calls and exit 0.
+
 **The output path is proven end to end.** A guest's `write` and `writev` bytes go to the host's own
 stdout and stderr; the emulator's report goes to stderr, so `maabar image > out` gives exactly what
 the guest wrote. `scripts/prove-output.sh` checks two fixtures byte for byte: `write_hello` prints
@@ -51,6 +75,19 @@ maabar: memset refused by the engine at 0x264b30: unsupported ARM64 instruction 
 
 with the bytes at file offset `0x54b30` being `20 0c 01 4e`, `Q`=1, size=0, `Rd`=v0, `Rn`=v1: the
 three-same SIMD data-processing group, the largest family left in the census.
+
+**Where it stops at the engine's `1fc66ae`** (which decodes the three-same group and the byte form of
+the SIMD&FP load/store):
+
+```text
+maabar: memset refused by the engine at 0x264ba4: unsupported ARM64 instruction 0xad010000 at code offset 116
+```
+
+Bytes at file offset `0x54ba4` are `00 00 01 ad`, family "loads and stores", class bits 31..21 =
+`10101101000` - the largest refused class in the image, 272 words, first example `0xad018500` at
+`0x00225150`. The mnemonic is not named here because no AArch64 disassembler is available in this
+environment and a mnemonic written from memory is not evidence. Census at this head: 4263 bodies,
+74230 words, 3485 refused (4.69%), 123 classes, against 5971 (8.04%) at `faee369`.
 
 **What the anomaly was, for the record.** A fixture that makes six calls in a row and exits with the sum of
 their answers works. A fixture that calls `mmap` and then stores and loads through the mapping
@@ -134,8 +171,14 @@ printed anything yet.
 
 ## Not claimed
 
-The emulator answers `write`, `exit` and `exit_group` and no other call; there is no `open`, `read`
-or `close`, no page table, no threads, and a call through a bare register is refused by design. The
-argument block's `envp` is empty and its auxiliary vector holds only `AT_NULL`. The extended-register
-`ADD` and the fault address are engine branches, not released engine commits, which is why the pin
-on `main` is still `c1521ef`.
+The emulator answers the calls in the table above and no others; there is no `open`, `read` or
+`close`, no page table, no threads, and a call through a bare register is refused by design. The
+argument block's `envp` is empty: the emulator does not pass the caller's environment and does not
+pretend to. The engine reports the kind and the immediate of an exception but not its address, so the
+emulator identifies which supervisor call ran by matching the word and, when several bodies carry it,
+by replaying the chain from the entry state with a marker on each candidate.
+
+Bodies are finer than the image's symbol table - one per function, cut again after every call and
+every exception - because the engine enters only an address the code map names as a body. A branch
+into the middle of a body is therefore reported as a memory fault at the address the guest branched
+to, which is the engine's rule and not something the loader can paper over.
