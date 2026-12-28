@@ -91,6 +91,17 @@ impl Fault {
     }
 }
 
+/// One answered supervisor call: what it asked and what it got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallRecord {
+    /// The call number the guest put in `X8`.
+    pub number: u64,
+    /// The arguments from `X0..=X5`.
+    pub arguments: [u64; 6],
+    /// The value the call returned, or the exit status.
+    pub result: u64,
+}
+
 /// A guest memory fault the emulator could put an address on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestFault {
@@ -134,6 +145,10 @@ pub struct Run {
     /// Eight bytes read from the guest's memory at each address asked for after the
     /// run ended, in the order asked. `None` where the address is not mapped.
     pub peeks: Vec<(u64, Option<u64>)>,
+    /// Every supervisor call the run answered, oldest first, with the arguments it
+    /// was given and the value it returned. A memory call's request and its answer
+    /// are what a reader needs to see whether an address came from the emulator.
+    pub syscall_log: Vec<SyscallRecord>,
     /// The last stack-pointer writes the engine recorded, oldest first, each with
     /// the guest `pc` that made it. The newest entry is the instruction that left
     /// the pointer where the end of the run found it.
@@ -292,6 +307,7 @@ pub fn run_image_observed(
     let mut syscalls = 0usize;
     let mut steps = 0usize;
     let mut sp_by_entry: Vec<(u64, u64)> = Vec::new();
+    let mut syscall_log: Vec<SyscallRecord> = Vec::new();
     let mut engine_entries = 0usize;
     let mut exit = None;
     let mut exception = None;
@@ -361,6 +377,11 @@ pub fn run_image_observed(
                 };
                 match answer {
                     Ok(Answer::Exit(status)) => {
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: u64::from(status),
+                        });
                         exit = Some(status);
                         exception = Some(site);
                         break fault;
@@ -379,6 +400,11 @@ pub fn run_image_observed(
                         if syscalls >= MAX_SYSCALLS {
                             return Err(MaabarError::TooManySyscalls { count: syscalls });
                         }
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: value,
+                        });
                         context.registers[0] = value;
                         entry_point = resume;
                         continue;
@@ -479,6 +505,7 @@ pub fn run_image_observed(
         peeks,
         trace,
         sp_history,
+        syscall_log,
         engine_entries,
     })
 }

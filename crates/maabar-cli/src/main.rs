@@ -255,6 +255,16 @@ fn main() -> ExitCode {
             None => eprintln!("peek 0x{address:x} = not mapped"),
         }
     }
+    for call in &run.syscall_log {
+        let [a, b, c, d, e, f] = call.arguments;
+        let name = maabar_core::syscall::call(call.number)
+            .map(|call| call.name.to_owned())
+            .unwrap_or_else(|| format!("call {}", call.number));
+        eprintln!(
+            "syscall {name}(0x{a:x}, 0x{b:x}, 0x{c:x}, 0x{d:x}, 0x{e:x}, 0x{f:x}) -> 0x{:x}",
+            call.result
+        );
+    }
     if !run.sp_history.is_empty() {
         eprintln!("stack pointer writes, oldest first:");
         for (pc, sp) in &run.sp_history {
