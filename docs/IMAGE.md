@@ -14,35 +14,28 @@ It is not in this repository because it is five megabytes of somebody else's lib
 is read out of the file itself - its symbol table, its words and the census - not from memory of what
 libc does.
 
-## Status, 28 December 2026, engine `206f5f1`
+## Status, 28 December 2026, engine `76d2f00`
 
-The image does not print yet. Everything here was measured on the head named above.
+The image does not print yet. Everything here was measured on the head named above, and the run repeats
+exactly: two consecutive runs give the same line.
 
 ```
 summary exit=none fault=GuestFault fault_address=0x7fff00001006 steps=3824 translations=19 entries=5 syscalls=4 out_bytes=0 err_bytes=0
 ```
 
-The run answers four supervisor calls, executes 3,824 steps across nineteen translated bodies, and stops
-on a data access six bytes past the end of the page mapped for the argument block, at
-`stack_top + 0x1006`. The stack pointer is healthy throughout (`0x7ffefffffe50` at the stop).
+Four supervisor calls are answered - `set_tid_address`, `ppoll`, and two `openat` calls for `/dev/null`
+returning descriptors 3 and 4 - and the run stops on a data access six bytes past the end of the page
+mapped above the initial stack pointer. The stack pointer is healthy throughout.
 
-Two things were fixed on the way here and both belong to this side rather than the engine's:
+The stack-pointer ring now records writebacks as well, and it shows the frames going in and out cleanly:
+`0x25e340` to `0x7ffefffffe40`, `0x25e3a4` to `0x7ffeffffffd0`, `0x25e468`, `0x25e474` to
+`0x7fff00000000`. Nothing raises the stack pointer past the top of the stack.
 
-- `openat` answered `ENOENT` for every path, which is a fabricated answer of the same kind as a plausible
-  zero. It now serves `/dev/null` on `AT_FDCWD` into a real descriptor and refuses every other path by
-  number, naming the path in the refusal.
-- The arguments page above the initial stack pointer was mapped only as far as the block itself (256
-  bytes), so anything above the block fell off the end of the stack. It is now a whole page, zero-filled,
-  which is what a kernel's stack mapping looks like.
-
-The stop is not a size problem, and the measurement says so: with one page mapped the guest stops at
-`stack_top + 0x1006` after 3,824 steps, and with eight pages mapped it stops at `stack_top + 0x8006` after
-25,323 steps. The address tracks the end of the region exactly and the work grows with the room, so the
-guest is walking upward through the region and stopping where the mapping stops rather than at an address
-it chose. The block it is walking through is well formed - `argc` 1, `argv[0]` pointing at the name,
-`argv` and `envp` terminators, eleven `auxv` pairs ending in `AT_NULL` at `+0xd0`, the name `maabar` at
-`+0xe0`, sixteen random bytes at `+0xf0` - so the walk is not an auxiliary vector scan that should have
-ended. What it is has not been measured yet.
+The open question is one register. At the `ppoll` the guest has `X19 = 0x7ffeffffffb8`, a stack address,
+where the loop at `0x25e358` uses `X19` as an index against the constant 24; the loop then steps by eight
+through the argument block and off the end of the page. The auxiliary-vector walk leaves `X19` at zero and
+the only calls between it and the poll setup are `bl 0x25e5b8`, whose whole body never touches `X19`, and
+`bl 0x25e1d0`, which is a four-byte body that is nothing but `ret`.
 
 ## Where the print actually goes
 
