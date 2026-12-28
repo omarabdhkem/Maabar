@@ -1364,7 +1364,7 @@ pub fn interpret_image(
                 for body in &unit_bodies {
                     let single = TranslationUnit::new(std::slice::from_ref(body), body.address);
                     if let Err(inner) = InterpreterBackend::new().translate_unit(&single)
-                        && format!("{inner}").contains("X31")
+                        && format!("{inner}").contains("unsupported ARM64 instruction")
                     {
                         eprintln!(
                             "the first body that fails alone is 0x{:x} ({} bytes): {inner}",
