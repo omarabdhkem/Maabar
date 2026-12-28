@@ -167,6 +167,27 @@ pub const TIMEVAL: &[Field] = &[
     },
 ];
 
+/// `struct pollfd`: a descriptor, the events asked for, and the ones that happened.
+pub const POLLFD_SIZE: usize = 8;
+/// `struct pollfd` fields.
+pub const POLLFD: &[Field] = &[
+    Field {
+        name: "fd",
+        offset: 0,
+        size: 4,
+    },
+    Field {
+        name: "events",
+        offset: 4,
+        size: 2,
+    },
+    Field {
+        name: "revents",
+        offset: 6,
+        size: 2,
+    },
+];
+
 /// `struct rlimit`: two limits, 16 bytes.
 pub const RLIMIT_SIZE: usize = 16;
 /// `struct rlimit` fields.
@@ -317,6 +338,7 @@ mod tests {
         assert_eq!(IOVEC_SIZE, 16);
         tiles(IOVEC, IOVEC_SIZE);
         tiles(TIMEVAL, TIMEVAL_SIZE);
+        tiles(POLLFD, POLLFD_SIZE);
         tiles(RLIMIT, RLIMIT_SIZE);
         assert_eq!(
             (field(TIMEVAL, "tv_usec").expect("tv_usec").offset, 8),

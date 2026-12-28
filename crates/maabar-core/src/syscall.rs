@@ -45,6 +45,7 @@ pub fn call(number: u64) -> Option<Call> {
         17 => "getcwd",
         56 => "openat",
         62 => "lseek",
+        73 => "ppoll",
         78 => "readlinkat",
         99 => "set_robust_list",
         160 => "uname",
@@ -313,6 +314,10 @@ pub fn answer(
         56 => Ok(Answer::Return(negated(ENOENT))),
         62 => Ok(Answer::Return(lseek(arguments, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
+        73 => match ppoll(arguments, memory, process) {
+            Some(value) => Ok(Answer::Return(value)),
+            None => unanswered,
+        },
         99 => Ok(Answer::Return(0)),
         160 => Ok(Answer::Return(uname(arguments, memory))),
         163 => Ok(Answer::Return(getrlimit(arguments, memory))),
@@ -400,6 +405,66 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
 /// asks about the device behind it is answered with `ENOTTY`, which is what Linux
 /// answers for a pipe, and that is a fact about this process rather than a
 /// placeholder.
+/// `ppoll(fds, nfds, timeout, sigmask, sigsetsize)`.
+///
+/// The readiness this process can report is the readiness it has: a standard
+/// output or error stream is writable and never readable, a stream that is not open
+/// at all is `POLLNVAL`, and standard input is never readable because the emulator
+/// gives the guest no input. A poll that asks about descriptors this process holds
+/// therefore has an answer, and it is the true one.
+///
+/// Two cases have no answer here. A poll with nothing ready and an infinite
+/// timeout would block for ever, since nothing in this process can become ready
+/// after it starts waiting, so it is refused by number instead of hanging or
+/// spinning. A finite timeout is honoured by waiting it out on the host, which is
+/// the same thing the kernel would do and is why the wait can be reported as
+/// having happened.
+fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> Option<u64> {
+    use crate::layout::{POLLFD, POLLFD_SIZE, field};
+    const POLLIN: u64 = 0x1;
+    const POLLOUT: u64 = 0x4;
+    const POLLNVAL: u64 = 0x20;
+    let (fds, count, timeout) = (arguments[0], arguments[1], arguments[2]);
+    let fd_at = field(POLLFD, "fd")?.offset as u64;
+    let events_at = field(POLLFD, "events")?.offset as u64;
+    let revents_at = field(POLLFD, "revents")?.offset as u64;
+    let mut ready = 0u64;
+    for index in 0..count {
+        let base = fds + index * POLLFD_SIZE as u64;
+        let descriptor = memory.read_width(base + fd_at, 4).ok()?;
+        let asked = memory.read_width(base + events_at, 2).ok()?;
+        let revents = match process.descriptors.stream(descriptor) {
+            Some(Stream::Output | Stream::Error) => asked & POLLOUT,
+            // Nothing is ever readable: the emulator gives the guest no input, so
+            // a read is end of file and a poll for POLLIN waits for nothing.
+            Some(Stream::Input) => {
+                let _ = (asked, POLLIN);
+                0
+            }
+            None => POLLNVAL,
+        };
+        memory.write_width(base + revents_at, 2, revents).ok()?;
+        if revents != 0 {
+            ready += 1;
+        }
+    }
+    if ready > 0 {
+        return Some(ready);
+    }
+    match timeout {
+        0 => None,
+        address => {
+            let seconds = memory.read_width(address, 8).ok()?;
+            let nanoseconds = memory.read_width(address + 8, 8).ok()?;
+            if seconds == 0 && nanoseconds == 0 {
+                return Some(0);
+            }
+            std::thread::sleep(std::time::Duration::new(seconds, nanoseconds as u32));
+            Some(0)
+        }
+    }
+}
+
 /// `openat(dirfd, path, flags, mode)`: there is no filesystem, and that is the
 /// answer.
 ///
@@ -1314,6 +1379,68 @@ mod tests {
             getrlimit(&[7, 0x30_0000, 0, 0, 0, 0], &mut memory),
             negated(EINVAL),
             "a resource this emulator does not model"
+        );
+    }
+
+    #[test]
+    fn ppoll_reports_the_readiness_this_process_actually_has() {
+        use crate::layout::{POLLFD, field};
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x30_0000, vec![0u8; 0x1000])
+            .expect("map");
+        let process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        let fd_at = field(POLLFD, "fd").expect("fd").offset as u64;
+        let events_at = field(POLLFD, "events").expect("events").offset as u64;
+        let revents_at = field(POLLFD, "revents").expect("revents").offset as u64;
+        let ask = |memory: &mut GuestMemory, descriptor: u64, events: u64| {
+            memory
+                .write_width(0x30_0000 + fd_at, 4, descriptor)
+                .expect("fd");
+            memory
+                .write_width(0x30_0000 + events_at, 2, events)
+                .expect("events");
+        };
+        let timeout = 0x30_0100;
+
+        ask(&mut memory, 1, 0x4);
+        assert_eq!(
+            ppoll(&[0x30_0000, 1, timeout, 0, 0, 0], &mut memory, &process),
+            Some(1),
+            "standard output is writable, and that is true"
+        );
+        assert_eq!(
+            memory
+                .read_width(0x30_0000 + revents_at, 2)
+                .expect("revents"),
+            0x4
+        );
+
+        ask(&mut memory, 1, 0x1);
+        assert_eq!(
+            ppoll(&[0x30_0000, 1, timeout, 0, 0, 0], &mut memory, &process),
+            Some(0),
+            "nothing is readable and the timeout is zero"
+        );
+
+        ask(&mut memory, 9, 0x1);
+        assert_eq!(
+            ppoll(&[0x30_0000, 1, timeout, 0, 0, 0], &mut memory, &process),
+            Some(1),
+            "a descriptor that is not open is ready with POLLNVAL"
+        );
+        assert_eq!(
+            memory
+                .read_width(0x30_0000 + revents_at, 2)
+                .expect("revents"),
+            0x20
+        );
+
+        ask(&mut memory, 1, 0x1);
+        assert_eq!(
+            ppoll(&[0x30_0000, 1, 0, 0, 0, 0], &mut memory, &process),
+            None,
+            "nothing ready and no timeout: the one case with no answer here"
         );
     }
 
