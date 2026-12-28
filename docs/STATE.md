@@ -181,8 +181,9 @@ engine decodes and refuses on purpose. At `c2a6265` that word lowers, the guest 
 for `__libc_malloc_impl`, and the run reaches 113 translations, 13 entries and 12 syscalls with
 `out_bytes=0`, then refuses `0x6b140074` (`subs w20, w3, w20`) at `__libc_malloc_impl+0x390`, a
 32-bit ADDS/SUBS the decoder has no arm for. `c2a6265` has a known-wrong path: its BFI half is
-wrong, and the run's word is the BFXIL alias, so 113 is evidence that the insert works on that one
-word and not evidence that the insert is correct.
+wrong, and the run's word is BFI - immr 52, imms 51, so lsb 12 and width 40 - which is the wrong
+half, so 113 is evidence that the guest moved and nothing crashed, not evidence that its values were
+right.
 
 The debug line that names the entry now reads `refusal during the chain entered at 0x261550`. It
 said `refusal while translating entry 0x261550` before, which read as though that entry were the
