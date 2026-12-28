@@ -320,6 +320,7 @@ pub fn run_image_watching(
         steps: MAX_EXECUTION_STEPS as u64,
         thread_pointer,
         exception: 0,
+        exception_pc: 0,
         fault_address: 0,
         fault_address_valid: 0,
     };
@@ -352,18 +353,6 @@ pub fn run_image_watching(
         // here and not from the state the fault left: a body that has already
         // moved the stack pointer would read its arguments from the wrong place
         // on the second run and never reach the instruction that faulted.
-        let entry_state = GuestContext {
-            registers: context.registers,
-            sp: context.sp,
-            flags: context.flags,
-            fault: 0,
-            memory: context.memory,
-            steps: context.steps,
-            thread_pointer: context.thread_pointer,
-            exception: 0,
-            fault_address: 0,
-            fault_address_valid: 0,
-        };
         // The first entry is the process's own, so it is a chain root; every
         // later one continues a chain that stopped on a supervisor call, and it
         // must be resumed rather than called. A call zeroes `X30` to mark the
@@ -386,14 +375,15 @@ pub fn run_image_watching(
             Fault::SupervisorCall => {
                 syscalls += 1;
                 let immediate = context.exception as u16;
-                let located = locate(
-                    &bodies,
-                    ExceptionKind::SupervisorCall,
-                    immediate,
-                    slots,
-                    entry_point,
-                    &entry_state,
-                );
+                // The engine knows where the instruction was: `exception_pc` is
+                // set beside the fault code, and zero means no fault rather than
+                // address zero. A resume at the wrong `svc` runs plausible code in a
+                // context it never had, which is the most expensive kind of wrong.
+                let located = if context.exception_pc != 0 {
+                    Some(context.exception_pc)
+                } else {
+                    None
+                };
                 let site =
                     attribute_exception(&bodies, ExceptionKind::SupervisorCall, immediate, located);
                 let arguments = arguments_of(&context);
@@ -600,98 +590,6 @@ fn arguments_of(context: &GuestContext) -> [u64; 6] {
 ///
 /// `None` means the emulator could not locate it, and the caller refuses rather
 /// than continuing at an address it invented.
-fn locate(
-    bodies: &[FunctionBody],
-    kind: ExceptionKind,
-    immediate: u16,
-    slots: &[(u64, u64)],
-    entry: u64,
-    context: &GuestContext,
-) -> Option<u64> {
-    let word = Exception {
-        kind,
-        immediate,
-        symbol: None,
-        address: None,
-        candidates: Vec::new(),
-    }
-    .word();
-    let candidates: Vec<(usize, usize)> = bodies
-        .iter()
-        .enumerate()
-        .flat_map(|(index, body)| {
-            body.bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(_, chunk)| u32::from_le_bytes(**chunk) == word)
-                .map(move |(position, _)| (index, position * 4))
-        })
-        .collect();
-    match candidates.as_slice() {
-        [] => None,
-        [(body, offset)] => Some(bodies[*body].address + *offset as u64),
-        _ => replay_to_identify(bodies, &candidates, slots, entry, context),
-    }
-}
-
-/// The replay half of [`locate`]: every candidate becomes a `brk` carrying its
-/// own index, and the first exception the chain meets says which one ran.
-fn replay_to_identify(
-    bodies: &[FunctionBody],
-    candidates: &[(usize, usize)],
-    slots: &[(u64, u64)],
-    entry: u64,
-    context: &GuestContext,
-) -> Option<u64> {
-    // A `brk` immediate is 16 bits, so the markers run out before the indices do.
-    if candidates.len() > 0xffff {
-        return None;
-    }
-    let mut map = CodeMap::new();
-    for (index, body) in bodies.iter().enumerate() {
-        let mut bytes = body.bytes.clone();
-        for (position, (candidate_body, offset)) in candidates.iter().enumerate() {
-            if *candidate_body != index {
-                continue;
-            }
-            let marker = 0xd420_0000u32 | ((position as u32 + 1) << 5);
-            bytes[*offset..*offset + 4].copy_from_slice(&marker.to_le_bytes());
-        }
-        map.insert(body.address, bytes).ok()?;
-    }
-    for (address, target) in slots {
-        map.insert_slot(*address, *target);
-    }
-    let runtime = TranslationRuntime::new(map);
-    let mut replay = GuestContext {
-        registers: context.registers,
-        sp: context.sp,
-        flags: context.flags,
-        fault: 0,
-        memory: context.memory,
-        steps: MAX_EXECUTION_STEPS as u64,
-        thread_pointer: context.thread_pointer,
-        exception: 0,
-        fault_address: 0,
-        fault_address_valid: 0,
-    };
-    // A resume, not a call: the replay continues a chain that stopped on a
-    // supervisor call, and a call would zero `X30` and send the `ret` after the
-    // call to zero instead of back to its caller.
-    runtime.resume(entry, &mut replay);
-    if replay.fault != BREAKPOINT_FAULT {
-        return None;
-    }
-    let position = replay.exception as usize;
-    if position == 0 || position > candidates.len() {
-        return None;
-    }
-    let (body, offset) = candidates[position - 1];
-    Some(bodies[body].address + offset as u64)
-}
-
 /// The exception kind a fault code names, if it names one.
 fn exception_kind(fault: Fault) -> Option<ExceptionKind> {
     match fault {

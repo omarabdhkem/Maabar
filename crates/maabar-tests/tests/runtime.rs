@@ -83,6 +83,7 @@ fn the_engine_sets_the_chain_allowance() {
         steps: 3,
         thread_pointer: 0,
         exception: 0,
+        exception_pc: 0,
         fault_address: 0,
         fault_address_valid: 0,
     };

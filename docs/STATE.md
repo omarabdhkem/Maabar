@@ -1,4 +1,4 @@
-# State, 28 December 2026, 13:43 EET
+# State, 28 December 2026, 13:48 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table`; every number here was measured on the head named
@@ -83,27 +83,29 @@ The fix is to resume at the address the engine executed, and where the engine ca
 the call rather than guess a resume point - a guessed resume runs plausible code, which is the most
 expensive kind of wrong.
 
-### The one open item, and it is an engine request
+### The resume fix, and the wall behind it
 
-The engine reports the exception's immediate but not the `pc` it executed, so this emulator has to find the
-call site itself: `locate` builds the word, finds every body that holds it, and where there are several it
-replays the chain with `brk` markers to see which one ran. The replay picked the wrong `svc #0` in a run
-whose ppoll went through the trampoline, which is the cause of everything this document has been chasing.
+The engine now reports `GuestContext::exception_pc`, the guest address of the exception instruction, set
+beside `fault` and `exception`; zero means no fault is set, and it is read only with the fault code. The
+harness resumes at `exception_pc + 4`, and `locate` and its replay are deleted - the guess that caused every
+symptom this document chased is gone rather than patched.
 
-The fix belongs in the engine and is one field: the guest `pc` of the exception instruction, stored beside
-`exception` in the lowering of `Arm64Instruction::Exception` in `crates/translation-core/src/translator.rs`,
-where the instruction's address is already known. With it, `locate` becomes a lookup and the replay
-disappears.
+The run changed the moment it landed. The ppoll now resumes at `0x265250`, the instruction after the
+trampoline's `svc #0`, then returns to `0x261738` inside `poll`, and the run goes on:
 
-A narrowing that needs no engine change was tried and reverted: keeping only the candidates inside the body
-the chain entered last. It is sound in principle and wrong in this image - the first call of the run is
-`set_tid_address` at `svc #0` in `sysconf+0x108`, and the last body the trace names is a different one, so
-the filter emptied the candidate list and the run refused. It is recorded here so it is not tried again
-without a reason to think the last-body rule holds.
+```
+summary exit=none fault=GuestFault fault_address=0x240fd0 steps=697 translations=20 entries=3 syscalls=2 out_bytes=0 err_bytes=0
+```
 
-The harness refuses rather than guesses in the meantime. The test for the fix is a caller with two `svc`
-sites that share an immediate, calling through the one that is not first, asserting the resume lands after
-the site that actually executed - written against the engine field, not against the replay.
+Two supervisor calls (`set_tid_address`, `ppoll`), 697 steps, and a fault at `0x240fd0`. That address is the
+target of `b.ne 0x240fd0` at `0x240c9c`, inside `lang_start_internal`, and the instruction there is
+`add x8, sp, #48`. The chain left translated code because no body starts at `0x240fd0`: a branch inside a
+body targets an address the code map does not carry as an entry.
+
+So the next wall is the map's, not the engine's: every branch target inside a function has to be a valid
+entry, because the dispatcher will only enter an address a body starts at. The sanitizer loop never runs now
+- `X19` stays `0x7ffeffffffb8`, the argument `main` passed, and the two `openat` calls for `/dev/null` are
+gone with it.
 
 ### Reproducing the run
 
