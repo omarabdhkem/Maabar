@@ -265,7 +265,14 @@ fn main() -> ExitCode {
             eprintln!("exit {status}");
             ExitCode::from(status)
         }
-        None => ExitCode::SUCCESS,
+        None => {
+            // A run that never reached `exit` is a run the emulator stopped, and
+            // reporting that as success would make `maabar image > out` look like
+            // a clean run with no output. The guest's own status is the only
+            // success this command has.
+            eprintln!("no exit: the run ended on {:?}", run.fault);
+            ExitCode::FAILURE
+        }
     }
 }
 

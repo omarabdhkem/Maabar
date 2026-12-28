@@ -69,6 +69,26 @@ abort               0x25e7fc   124  rt_sigaction (134), tgkill (130), rt_sigproc
 
 Every one of those is answered by the emulator except `tgkill`, which refuses by number.
 
+## What moves the stack pointer, and what a scan for it has to include
+
+A scan for words that write the stack pointer cannot look only for `rd == 31`. Three forms move it
+without naming register 31 in that field:
+
+- `sub sp, sp, #imm` and `add sp, sp, #imm`, where 31 is both `rd` and `rn`;
+- `stp x29, x30, [sp, #-N]!` and `ldp x29, x30, [sp], #N`, the pre- and post-index pair forms, whose
+  `rd` fields are 29 and 30 and which write the stack pointer through the addressing mode;
+- `and sp, x0, #imm`, which is the stack-alignment instruction a real `_start` runs, and whose `rd` of
+  31 means the stack pointer rather than the zero register.
+
+The first form is the one an `rd == 31` scan finds. The other two are why a list built that way came
+back short: `_start`'s own body ends with `ldp x29, x30, [sp], #16` at `0x2249d8`.
+
+Two words on the print path that a first pass called read-modify-write are not: `0x88dffd08` is
+`ldar w8, [x8]` and `0x089ffd28` is `stlrb w8, [x9]`, the acquire and release single-register forms.
+Both are implemented on `0f7b102`, at every width, and `LDAPR` with them; the 64-bit RCpc encoding is
+unallocated and refused by name. That leaves the SIMD move-immediate `0x6f00e400` as the only refusal
+class on the direct path from `main` to `write`.
+
 ## The decode walls, in the order they were measured
 
 Each is the first word the engine refused on that head, with the address it was refused at.
