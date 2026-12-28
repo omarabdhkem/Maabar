@@ -220,6 +220,16 @@ entry that accepts an address inside a body for a *resume*, since that address c
 emulator's attribution and not from the guest. Fixture `syscalls_poll` is the reproduction; it builds
 and is not wired into a test until it runs.
 
+**Where that stands.** Barzek `4166971` carries the body a conditional branch lands inside, and the
+shape now works: fixtures `branch_into_body_32` and `branch_into_body_64` jump over a supervisor call
+to an address four bytes past the start of the body on the other side, and both exit 5. Fixture
+`syscalls_poll` still refuses at `0x2102ac`, and removing its third check makes it pass, so what is
+left is narrower than "a branch into another body" and is not yet named: the unit is entered after a
+supervisor call returns rather than at the process entry, and the target body branches twice to
+mid-body addresses inside itself. The engine's on-demand path discards the closure's error and
+reports the single-body fallback's instead, which is why the remaining cause is not visible from
+here.
+
 Bodies are finer than the image's symbol table - one per function, cut again after every call and
 every exception - because the engine enters only an address the code map names as a body. A branch
 into the middle of a body is therefore reported as a memory fault at the address the guest branched
