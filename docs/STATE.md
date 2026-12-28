@@ -559,6 +559,33 @@ stack is not a controlled read. Both CAS fixtures target a mapped data slot that
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
+### At `7757bd9`: the run reaches its own `write`, with a length the engine invented
+
+The swap lowers and the guest gets as far as asking to write. It stops with
+`write(1, 0x20170b, 0xffffffffffffff65)` answered `-14` (EFAULT) and then a `GuestFault` with no
+address located, after 3433 steps, 130 translations, 14 entries and 13 syscalls, `out_bytes=0`. The
+bytes at that buffer, read out of the image, are `68 65 6c 6c 6f 20 c0 01 0a 00`: nine bytes of
+string and a terminator.
+
+The length is not a miscomputed subtraction, it is a register read as the wrong thing. At
+`memrchr_aligned+0xf0` the guest executes `sub x12, xzr, x9` (`0xcb0903ec`, Rn = 31, S clear, shifted
+form) with x9 = 5, and the run leaves `sp - 5` in x12 instead of `-5`. That makes the backward scan's
+lower bound a pointer, so its exit test `add x13, x12, x8; cmn x13, #1; b.ne` never fires, and the
+scan walks 156 bytes down through the guest's stack until it finds a `0x0a` at offset -156 and
+reports that index. The caller adds one and passes it as the length. The engine's decoder states the
+rule wrongly in a comment at the shifted-register arm ("`Rn` is the stack pointer when it reads 31
+here") and the lowerer follows it: `Sub` and `Add` read `sp_or_register_offset(rn)`. In the
+shifted-register form a field of 31 is the zero register in every position; the stack pointer is
+readable only in the extended-register form, and the immediate forms keep their stack-pointer
+semantics.
+
+### The reference interpreter is not an oracle for this image
+
+`--interpret` refuses `0x5ac00308` at code offset 228, so the image cannot be run under the
+reference interpreter past that point and there is no differential check for anything the translator
+does after it. That is the gap that would have caught the rule above in a minute, and it is still
+open.
+
 ## What is next, in order
 
 1. **The pair decode, then whatever the run hits next.** The image stops on the first word the engine
