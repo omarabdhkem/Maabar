@@ -7,17 +7,19 @@ use maabar_core::{
 };
 
 const USAGE: &str = "\
-usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL]... [--layout]
+usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]... [--layout]
 
 Runs the image's function bodies as one translation unit through the engine.
-With no --entry, the image's own entry point is used. --arg and --arg-symbol
-fill X0..X5 in the order they appear, up to six: --arg-symbol resolves a name
-from the image's own symbol table, the way a loader hands a guest an address.
+With no --entry, the image's own entry point is used. --arg, --arg-symbol and
+--arg-tls fill X0..X5 in the order they appear, up to six: --arg-symbol resolves
+a name from the image's own symbol table and --arg-tls the initial thread's
+thread pointer, the way a loader hands a guest an address.
 --layout prints the address space the image produces and does not run it.";
 
 enum Argument {
     Value(u64),
     Symbol(String),
+    ThreadPointer,
 }
 
 fn main() -> ExitCode {
@@ -53,6 +55,12 @@ fn main() -> ExitCode {
                     None => return fail("--arg-symbol needs a symbol name"),
                 }
             }
+            "--arg-tls" => {
+                if pending.len() == 6 {
+                    return fail("at most six arguments fit in X0..X5");
+                }
+                pending.push(Argument::ThreadPointer);
+            }
             "--layout" => layout = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -81,12 +89,26 @@ fn main() -> ExitCode {
         };
     }
     let mut registers = [0u64; 6];
+    let mut thread_pointer = None;
     for (index, argument) in pending.into_iter().enumerate() {
         registers[index] = match argument {
             Argument::Value(value) => value,
             Argument::Symbol(name) => match image.symbol_address(&name) {
                 Some(address) => address,
                 None => return fail(&format!("no symbol named `{name}` in the image")),
+            },
+            Argument::ThreadPointer => match thread_pointer {
+                Some(pointer) => pointer,
+                None => match AddressSpace::from_image(&image) {
+                    Ok(space) => match space.layout().tls {
+                        Some(tls) => {
+                            thread_pointer = Some(tls.thread_pointer);
+                            tls.thread_pointer
+                        }
+                        None => return fail("the image declares no thread-local storage"),
+                    },
+                    Err(error) => return fail(&format!("{error}")),
+                },
             },
         };
     }
@@ -143,6 +165,14 @@ fn print_layout(image: &Image) -> Result<(), MaabarError> {
                     .map(usize::to_string)
                     .collect::<Vec<_>>()
                     .join(",")
+            ),
+            RegionKind::ThreadLocal => println!(
+                "  tls   0x{:08x}..0x{:08x} {} {:>6} byte(s), thread pointer 0x{:x}",
+                region.base,
+                region.end(),
+                region.permissions(),
+                region.size,
+                layout.tls.map_or(0, |tls| tls.thread_pointer)
             ),
             RegionKind::Stack => println!(
                 "  stack 0x{:08x}..0x{:08x} {} {:>6} byte(s), sp 0x{:x}",
