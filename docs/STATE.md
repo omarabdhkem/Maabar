@@ -651,6 +651,18 @@ Until then, a divergence at instruction 0 in `x30` alone should be read as a sta
 harness's call convention rather than about the guest, and not as evidence that the two backends
 disagree about an instruction.
 
+### The image prints `hello 55`, and how the number got there
+
+At engine `ab148b0` the run and a kernel write the same nine bytes: `hello 55\n`, exit 3, 3552
+steps, 212 translations, 15 entries, 15 syscalls. The number was `27` until the `extr` fix, and the
+record now says how it moved rather than only that it did.
+
+`EXTR` concatenates `Xn:Xm` with `Xn` as the high half, so `extr x10, x10, x12, #1` with x10 = 0 and
+x12 = 0x38 is 0x1c. The lowering emitted `shrd` with `rn` in the low slot, which computes the mirror
+of that and gave 0. `ror` is `extr Xd, Xn, Xn, #lsb`, both slots the same register, so every
+ROR-shaped test in the tree passed with the halves exchanged; the test that fails is two different
+registers with a non-zero low half.
+
 ### The oracle, and why the wrong number survived a night of green runs
 
 `qemu-aarch64` 7.2.0 from `multiarch/qemu-user-static` release `v7.2.0-1` is a real kernel
@@ -669,6 +681,12 @@ times tonight a defect escaped because the test around it could not fail:
 - a stack-pointer fixture whose stack pointer is zero cannot tell `xzr` from `sp`;
 - and `ror` is `extr Xd, Xn, Xn, #lsb`, both slots the same register, so every ROR-shaped test
   passes with the two halves swapped - which is exactly the shape of this bug.
+
+The corpus meant to catch that last class had the same misreading baked into its own reference
+models, so it agreed with the translator all the way: two independent opinions, both of which were
+ours. That is the argument for keeping the qemu comparison in the tree as a correctness check that
+is separate from the consistency record, which is what `crates/maabar-tests/tests/golden.rs` now
+does - one test against our record, one against the kernel.
 
 A golden record does not help with any of the three: it holds our behaviour still, and our behaviour
 was wrong. Only an implementation that is not ours catches this class, which is why the qemu
