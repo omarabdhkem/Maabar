@@ -359,7 +359,7 @@ pub fn run_image_watching(
         .unwrap_or_else(|| format!("0x{entry_address:x}"));
 
     let mut space = AddressSpace::from_image(image)?;
-    let map = code_map(&bodies, slots)?;
+    let (map, segments) = code_map(&bodies, slots)?;
     let mut runtime = TranslationRuntime::new(map);
     if let Some(capacity) = trace {
         runtime.enable_trace(capacity);
@@ -546,7 +546,10 @@ pub fn run_image_watching(
                     TranslationError::UnsupportedInstruction { .. }
                     | TranslationError::UnsupportedRegister { .. }
                     | TranslationError::IndirectCall { .. } => {
-                        let refusal = attribute(&bodies, &error);
+                        if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
+                            eprintln!("refusal while translating entry 0x{entry_point:x}");
+                        }
+                        let refusal = attribute(&segments, &bodies, entry_point, &error);
                         MaabarError::Refused {
                             refusal: Box::new(refusal),
                             bodies: bodies.len(),
@@ -720,16 +723,20 @@ pub fn run_image_watching(
 
 /// The code map a run is entered through: one body per address, and the slots
 /// the caller bound.
-fn code_map(bodies: &[FunctionBody], slots: &[(u64, u64)]) -> Result<CodeMap, MaabarError> {
+fn code_map(
+    bodies: &[FunctionBody],
+    slots: &[(u64, u64)],
+) -> Result<(CodeMap, Vec<(u64, Vec<u8>)>), MaabarError> {
     let mut map = CodeMap::new();
-    for (address, bytes) in entry_segments(bodies) {
+    let segments = entry_segments(bodies);
+    for (address, bytes) in segments.iter().cloned() {
         map.insert(address, bytes)
             .map_err(|error| MaabarError::CodeMap { address, error })?;
     }
     for (address, target) in slots {
         map.insert_slot(*address, *target);
     }
-    Ok(map)
+    Ok((map, segments))
 }
 
 /// The map's entries: every function body, split at every address a branch
@@ -839,6 +846,18 @@ fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
     Some(body.bytes[offset..].to_vec())
 }
 
+/// The name of the function that holds `address`, with the offset into it.
+fn name_of(bodies: &[FunctionBody], address: u64) -> String {
+    match bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+    {
+        Some(body) if address == body.address => body.name.clone(),
+        Some(body) => format!("{}+0x{:x}", body.name, address - body.address),
+        None => format!("0x{address:x}"),
+    }
+}
+
 /// `X0..=X5`, which is where a call's arguments are.
 fn arguments_of(context: &GuestContext) -> [u64; 6] {
     let mut arguments = [0u64; 6];
@@ -934,7 +953,12 @@ fn attribute_exception(
 /// an unsupported instruction, by offset alone for a register or a call through
 /// one. One match is the answer; several are reported as candidates rather than
 /// resolved by picking the first.
-fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
+fn attribute(
+    segments: &[(u64, Vec<u8>)],
+    bodies: &[FunctionBody],
+    entered: u64,
+    error: &TranslationError,
+) -> Refusal {
     let (word, offset, register) = match error {
         TranslationError::UnsupportedInstruction { word, offset } => (Some(*word), *offset, None),
         TranslationError::UnsupportedRegister { register, offset } => {
@@ -958,23 +982,38 @@ fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
             candidates: Vec::new(),
         };
     };
-    let matches: Vec<&FunctionBody> = bodies
+    // The engine's body is an entry of the code map, not a function: a function
+    // is cut at every branch target the dispatcher has to enter, so a refused
+    // word can sit at offset 0 of a map entry that begins inside a function. The
+    // match is made against the map's entries for that reason, and each match is
+    // named by the function it falls in plus its offset.
+    let matches: Vec<u64> = segments
         .iter()
-        .filter(|body| {
-            let Some(bytes) = body.bytes.get(offset..offset + 4) else {
+        .filter(|(_, bytes)| {
+            let Some(bytes) = bytes.get(offset..offset + 4) else {
                 return false;
             };
             u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word
         })
+        .map(|(address, _)| *address)
         .collect();
-    if let Some(body) = matches.first() {
+    // The body the run entered is the one being translated, so a word that sits
+    // at the reported offset in more than one entry is attributed to that one
+    // first. Naming the first match instead sends a reader to the wrong function,
+    // which is exactly what happened with 0xeb4183ff: it is at offset 0 of both
+    // `__libc_sigaction` and a demangler body, and the run was in the former.
+    let entered_match = matches.iter().copied().find(|address| *address == entered);
+    if let Some(address) = entered_match.or_else(|| matches.first().copied()) {
         return Refusal {
-            symbol: Some(body.name.clone()),
-            address: Some(body.address),
+            symbol: Some(name_of(bodies, address)),
+            address: Some(address),
             word: Some(word),
             register,
             offset,
-            candidates: matches.iter().map(|body| body.name.clone()).collect(),
+            candidates: matches
+                .iter()
+                .map(|entry| name_of(bodies, *entry))
+                .collect(),
         };
     }
     // The engine's offset is relative to a body it does not name, so a word that
@@ -982,25 +1021,30 @@ fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
     // bodies for the word at any aligned offset instead of reporting an
     // unattributable refusal: one occurrence names the body and the address, and
     // several are reported as candidates rather than resolved by picking one.
-    let mut found: Vec<(&FunctionBody, usize)> = Vec::new();
-    for body in bodies {
-        for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
+    let mut found: Vec<u64> = Vec::new();
+    for (address, bytes) in segments {
+        for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
             if u32::from_le_bytes(*chunk) == word {
-                found.push((body, index * 4));
+                found.push(address + (index as u64) * 4);
             }
         }
     }
     match found.first() {
-        Some((body, at)) => Refusal {
-            symbol: Some(body.name.clone()),
-            address: Some(body.address),
+        Some(address) => Refusal {
+            symbol: Some(name_of(bodies, *address)),
+            address: Some(*address),
             word: Some(word),
             register,
-            offset: *at,
-            candidates: found
-                .iter()
-                .map(|(body, at)| format!("{}+0x{at:x}", body.name))
-                .collect(),
+            offset: (address
+                - segments
+                    .iter()
+                    .filter(|(start, bytes)| {
+                        *start <= *address && *address < start + bytes.len() as u64
+                    })
+                    .map(|(start, _)| *start)
+                    .next()
+                    .unwrap_or(*address)) as usize,
+            candidates: found.iter().map(|entry| name_of(bodies, *entry)).collect(),
         },
         None => Refusal {
             symbol: None,
