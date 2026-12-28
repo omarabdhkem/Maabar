@@ -228,6 +228,7 @@ fn main() -> ExitCode {
                 translations,
                 engine_entries,
                 syscalls,
+                out_bytes,
                 ..
             } = &error
             {
@@ -240,7 +241,7 @@ fn main() -> ExitCode {
                 );
                 let symbol = refusal.symbol.as_deref().unwrap_or("unknown");
                 eprintln!(
-                    "summary exit=none fault=Refused word={word} guest={guest} symbol={symbol} steps=unknown translations={translations} entries={engine_entries} syscalls={syscalls} out_bytes=unknown err_bytes=unknown"
+                    "summary exit=none fault=Refused word={word} guest={guest} symbol={symbol} steps=unknown translations={translations} entries={engine_entries} syscalls={syscalls} out_bytes={out_bytes} err_bytes=unknown"
                 );
             }
             return fail(&format!("{error}"));

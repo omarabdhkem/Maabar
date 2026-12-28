@@ -553,6 +553,7 @@ pub fn run_image_watching(
                             translations: runtime.translations(),
                             engine_entries,
                             syscalls,
+                            out_bytes: process.io.out.len(),
                             error,
                         }
                     }

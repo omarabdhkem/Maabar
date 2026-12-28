@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         }
     };
 
+    let tsv = arguments.next().as_deref() == Some("--tsv");
     let mut words = 0usize;
     let mut refused = 0usize;
     let mut distinct: BTreeMap<u32, usize> = BTreeMap::new();
@@ -97,6 +98,42 @@ fn main() -> ExitCode {
         }
     }
 
+    if tsv {
+        println!(
+            "address\tword_hex\tfamily\tsymbol\tbits31_25\tbits24_21\tbits20_16\tbits15_10\tbits9_5\tbits4_0\treason"
+        );
+        for body in &bodies {
+            for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
+                let word = u32::from_le_bytes(*chunk);
+                let reason = match decode(word, index * 4) {
+                    Ok(_) => continue,
+                    Err(translation_core::TranslationError::UnsupportedInstruction { .. }) => {
+                        "unsupported instruction".to_owned()
+                    }
+                    Err(translation_core::TranslationError::UnsupportedRegister {
+                        register,
+                        ..
+                    }) => {
+                        format!("unsupported register X{register}")
+                    }
+                    Err(other) => format!("{other:?}"),
+                };
+                let address = body.address + (index as u64) * 4;
+                println!(
+                    "0x{address:x}\t0x{word:08x}\t{}\t{}\t{:07b}\t{:04b}\t{}\t{}\t{}\t{}\t{reason}",
+                    family(word),
+                    body.name,
+                    (word >> 25) & 0x7f,
+                    (word >> 21) & 0xf,
+                    (word >> 16) & 0x1f,
+                    (word >> 10) & 0x3f,
+                    (word >> 5) & 0x1f,
+                    word & 0x1f
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     println!(
         "{} bodies, {words} words, {refused} refused ({:.2}%), {} distinct word(s), {} class(es)",
         bodies.len(),

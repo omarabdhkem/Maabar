@@ -158,6 +158,12 @@ pub enum MaabarError {
         engine_entries: usize,
         /// How many supervisor calls the run had answered by then.
         syscalls: usize,
+        /// How many bytes the guest had written to standard output by then.
+        ///
+        /// A refusal exits before the run state is built, and without this the
+        /// one fact worth having on a refused run - whether anything was printed
+        /// before it stopped - is lost.
+        out_bytes: usize,
         /// The engine's own refusal.
         error: translation_core::TranslationError,
     },
