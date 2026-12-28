@@ -116,6 +116,7 @@ name = "maabar-cli"
 version = "0.1.0"
 dependencies = [
  "maabar-core",
+ "translation-core",
 ]
 
 [[package]]
@@ -244,7 +245,7 @@ dependencies = [
 [[package]]
 name = "translation-core"
 version = "0.6.0"
-source = "git+https://github.com/omarabdhkem/Barzek?rev=c1521ef#c1521efa0e1f7eb6341d475525908885293e7f61"
+source = "git+https://github.com/omarabdhkem/Barzek?rev=faee369#faee369101ff7fd85e4d52be0c38b171ce1c4de9"
 dependencies = [
  "libc",
  "libloading",

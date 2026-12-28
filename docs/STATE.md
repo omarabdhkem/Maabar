@@ -33,24 +33,42 @@ README.
 
 ## The wall, with the bytes
 
-Pinning the engine at `f3139b0` (which carries `X31`, the fault address, and the extended-register
-`ADD`) and adding the two new `GuestContext` fields to the two literals in `exec.rs`, the 5.1 MB
-static musl image runs through `_start` and into `__libc_start_main`, and stops here:
+`main` pins the engine's own main, `faee369`, which carries `X31`, the extended-register `ADD`, the
+fault address and the entry-SP setter. The 5.1 MB static musl image runs through `_start`, through
+`__libc_start_main`, and stops inside `__init_libc`:
 
 ```text
-maabar: __libc_start_main refused by the engine at 0x25e464: unsupported ARM64 instruction 0x10fffc43 at code offset 60
+maabar: __init_libc refused by the engine at 0x25e2c0: unsupported ARM64 instruction 0x385ff001 at code offset 236
 ```
 
-The bytes at `0x25e464`, read from the image at file offset `0x4e464`:
+The bytes at `0x25e2c0`, read from the image at file offset `0x4e2c0`:
 
 ```text
-43 fc ff 10        -> word 0x10fffc43
+01 f0 5f 38        -> word 0x385ff001
 ```
 
-Fields: bit 31 = 0, bits 28-24 = `10000`, `immlo` = 0, `immhi` = `0x7ffe2`, `Rd` = x3. That is
-`ADR` with a negative immediate of 120, so its target is `0x25e3ec`; the bytes there are
-`fd 7b bd a9`, `stp x29, x30, [sp, #-48]!`, a function entry. `ADR` is finding 5, measured at
-milestone 2: the engine does not decode it, and `lld` emits it wherever a local label is in range.
+Fields: size (bits 31-30) = 0, bits 29-27 = `111`, V = 0, bits 25-24 = `00`, bits 11-10 = `00`,
+imm9 = -1, Rn = x0, Rt = x1: the load/store unscaled immediate group at byte size, which is what a
+byte-at-a-time string scan emits.
+
+## The census, and the command that keeps it current
+
+`scripts/probe-real-image.sh [image]` prints the census and then where the run stops, so one
+command answers "how far does it get now" after every engine change. On `faee369`:
+
+```text
+1008 bodies, 74226 words, 5971 refused (8.04%), 3475 distinct word(s), 147 class(es)
+  3067  loads and stores
+  1133  data processing (immediate)
+   968  data processing (SIMD and FP)
+   648  data processing (register)
+    72  branch, exception or system
+    72  data processing (register), register X31
+    11  unallocated or reserved
+```
+
+A word in a body can be a literal pool rather than an instruction, so the census is a list of
+candidate walls, not a proof of them: the run is what decides.
 
 ## How far the real image gets
 

@@ -209,6 +209,8 @@ pub fn run_image_with_slots(
         steps: MAX_EXECUTION_STEPS as u64,
         thread_pointer,
         exception: 0,
+        fault_address: 0,
+        fault_address_valid: 0,
     };
     let descriptors = FileDescriptors::standard();
     let mut io = StandardIo::default();
@@ -462,6 +464,8 @@ fn replay_to_identify(
         steps: MAX_EXECUTION_STEPS as u64,
         thread_pointer: context.thread_pointer,
         exception: 0,
+        fault_address: 0,
+        fault_address_valid: 0,
     };
     runtime.call(entry, &mut replay);
     if replay.fault != BREAKPOINT_FAULT {
