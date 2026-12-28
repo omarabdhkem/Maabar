@@ -1,0 +1,106 @@
+# The 5.1 MB image, read from the inside
+
+What the emulator is being measured against is a static AArch64 musl binary: `hello_aarch64`,
+5,130,736 bytes, built with
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+printf 'fn main(){println!("hello from aarch64");}\n' > hello.rs
+rustc --target aarch64-unknown-linux-musl -C target-feature=+crt-static \
+      -C linker=rust-lld -C link-arg=-static hello.rs -o hello_aarch64
+```
+
+It is not in this repository because it is five megabytes of somebody else's libc. Everything below
+is read out of the file itself - its symbol table, its words and the census - not from memory of what
+libc does.
+
+## Where the print actually goes
+
+`__stdio_write` is the only function in the image that contains `writev` (call 66), and it is **not
+reachable from `main`**. The path from `main` to the syscall is three frames deep:
+
+```text
+main (0x224b58)
+  -> std::rt::lang_start_internal (0x240bc8)
+    -> std::sys::stdio::unix::Stderr's impl (0x2484e0)
+      -> write (0x266128, the musl wrapper) -> svc #0, call 64
+```
+
+So Rust's own `std` buffers this program's output and `Stdout` is a `LineWriter`: a line leaves at
+the newline, through `write` (64), and not at exit through libc's stdio. `__stdio_write` and its
+`writev` are dead code here. Two things follow, and both were wrong assumptions at some point:
+
+- the bytes appear when the guest calls `write`, not when the process exits;
+- `ioctl` answering `ENOTTY` does not make this program buffer to the end, because `LineWriter` never
+  asks whether the descriptor is a terminal.
+
+## The syscalls on libc's own startup path
+
+Read off each function's words, in address order. A static listing, not a proven execution order:
+`_start` ends in a computed branch, so the call graph cannot be walked from it.
+
+```text
+_start              0x224950    28  -
+__libc_start_main   0x25e428    84  -
+__init_libc         0x25e1d4   472  ppoll (73), openat (56)
+__init_tp           0x25e47c   144  set_tid_address (96)
+static_init_tls     0x25e5b8   432  mmap (222)
+__init_ssp          0x25e1d0     4  -
+libc_start_init     0x25e3ac    64  -
+main                0x224b58    64  -
+__stdio_write       0x261d88   252  writev (66)   [unreachable from main]
+fflush              0x261f84   372  -
+__stdio_exit        0x26217c    84  -
+exit                0x25e8e8    36  -
+_Exit               0x25e90c    32  exit_group (94), exit (93)
+abort               0x25e7fc   124  rt_sigaction (134), tgkill (130), rt_sigprocmask (135)
+```
+
+Every one of those is answered by the emulator except `tgkill`, which refuses by number.
+
+## The decode walls, in the order they were measured
+
+Each is the first word the engine refused on that head, with the address it was refused at.
+
+| head | address | word | family |
+| --- | --- | --- | --- |
+| `f3139b0` | `0x25e440` | `0x8b21cc42` | ADD extended register |
+| `f3139b0` | `0x25e464` | `0x10fffc43` | ADR |
+| `f3139b0` | `0x25e2c0` | `0x385ff001` | unscaled byte load |
+| `821e798` | `0x264b30` | `0x4e010c20` | three-same SIMD data processing |
+| `aff6bca` | `0x264b84` | `0x3d800000` | SIMD&FP byte load/store |
+| `1fc66ae` | `0x264ba4` | `0xad010000` | loads and stores, class `10101101000` |
+
+## What is left, by size
+
+At the census on `1fc66ae`: 4263 bodies, 74230 words, 3485 refused (4.69%), 123 classes. Twelve
+classes account for 2956 of the refused words:
+
+```text
+   272  0xad018500  loads and stores
+   248  0x53087eda  data processing (immediate)
+   236  0xd3483f0b  data processing (immediate)
+   219  0xad4807e0  loads and stores
+   208  0xd37f1914  data processing (immediate)
+   147  0x6f00e400  SIMD and FP
+   116  0x7200035f  data processing (immediate)
+   103  0x7a421a82  data processing (register)
+    97  0x93407c02  data processing (immediate)
+    91  0xfa4a2120  data processing (register)
+    75  0x3319199b  data processing (immediate)
+    72  0xd50339bf  branch, exception or system
+```
+
+The print path itself is cheap: `main`, `lang_start_internal`, the stdio impl and `write` hold about
+thirty refused words between them. The heavy functions reachable from `main` are
+`std::sys::pal::unix::...` (branch/system x21, data processing x17, x16, x5, x3, x2, x1) and
+`__lock` / `__unlock` (loads and stores x8, x3) - the pthread and lock paths std touches while it
+initialises, not while it prints.
+
+## Reproducing
+
+```sh
+scripts/probe-real-image.sh /path/to/hello_aarch64
+```
+
+prints the census and then where the run stops, in one command.
