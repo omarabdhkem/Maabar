@@ -230,6 +230,15 @@ fn main() -> ExitCode {
         );
     }
     eprintln!("x0 = {}", run.x0);
+    if run.fault == Fault::GuestFault {
+        // Every register at the stop, because a fault with no instruction named needs
+        // the state to be read rather than guessed at.
+        for (index, value) in run.state.registers.iter().enumerate() {
+            eprintln!("  x{index} = 0x{value:x}");
+        }
+        eprintln!("  sp = 0x{:x}", run.state.sp);
+        eprintln!("  tp = 0x{:x}", run.state.thread_pointer);
+    }
     if run.syscalls > 0 {
         eprintln!("syscalls answered: {}", run.syscalls);
     }
