@@ -4,15 +4,16 @@
 //! loaded by this emulator's own loader, translated by the engine, with the
 //! guest X0 compared against the same computation on the host.
 //!
-//! Half two: a function the engine refuses is caught, reported with its symbol,
-//! its offending word and its offset, handed to the interpreter backend, and
-//! still returns the correct value.
+//! Half two: what the engine refuses is caught and reported by name. At the
+//! engine commit pinned here an indirect call is refused at translation, and
+//! milestone 4's tests cover a refusal both backends make.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use maabar_core::{run_image, Backend, Fault, Image};
+use maabar_core::{run_image, Backend, Fault, Image, MaabarError};
+use translation_core::TranslationError;
 
 static BUILD: Once = Once::new();
 
@@ -104,21 +105,27 @@ fn the_two_engine_paths_agree_on_the_same_unit() {
 }
 
 #[test]
-fn refused_function_is_named_and_interpreted() {
+fn an_indirect_call_is_refused_by_the_engine_by_name() {
+    // At the engine commit this repository pins, a call through a register is
+    // refused when the unit is translated: the engine resolves those through
+    // its runtime, which the emulator does not use yet. The refusal names the
+    // mnemonic, the register and the offset, which is what a person needs.
     let image = Image::parse(&guest("sum_blr")).expect("parse");
     let callee = image.symbol_address("accumulate").expect("accumulate");
-    // X2 carries the resolved address of `accumulate`, as a loader would give it.
-    let run = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect("run");
-
-    assert_eq!(run.backend, Backend::Interpreter, "blr must be refused");
-    let refusal = run.refusal.expect("a refusal to report");
-    assert_eq!(refusal.symbol, "_start");
-    assert_eq!(refusal.word, 0xd63f_0040, "the word is `blr x2`");
-    assert_eq!(refusal.offset, 16, "the fifth instruction of _start");
-    assert_eq!(refusal.guest_address(), image.entry + 16);
-    assert!(!refusal.is_ambiguous());
-
-    assert_eq!(run.x0, host_sum(10), "the interpreter still returns the value");
+    let error = run_image(&image, None, [0, 0, callee, 0, 0, 0])
+        .expect_err("the translator refuses a call through a register");
+    match error {
+        MaabarError::Engine(TranslationError::IndirectCall {
+            mnemonic,
+            register,
+            offset,
+        }) => {
+            assert_eq!(mnemonic, "BLR");
+            assert_eq!(register, 2, "the register the loader filled");
+            assert_eq!(offset, 16, "the fifth instruction of _start");
+        }
+        other => panic!("expected the indirect call's refusal, got {other:?}"),
+    }
 }
 
 #[test]

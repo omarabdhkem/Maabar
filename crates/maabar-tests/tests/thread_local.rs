@@ -5,10 +5,10 @@
 //! leaves a thread pointer at the block's end, which is the address the AArch64
 //! ABI addresses the block from.
 //!
-//! The last test is a sentinel. A guest cannot read that pointer at the pinned
-//! engine commit, because both backends lower `MRS Xt, TPIDR_EL0` to a constant
-//! zero. The test asserts the zero so that it fails, loudly, the day the engine
-//! starts carrying a real thread pointer.
+//! The last test is the one that used to be a sentinel: at the engine commit
+//! milestone 3 was measured on, `MRS Xt, TPIDR_EL0` read a constant zero, and
+//! the test asserted that zero. The engine now reads the thread pointer from the
+//! guest context, so the same fixture returns the pointer the loader built.
 
 mod common;
 
@@ -165,7 +165,7 @@ fn a_thread_local_header_with_impossible_sizes_is_refused() {
 }
 
 #[test]
-fn the_guest_reads_tpidr_el0_as_zero_while_the_loader_has_a_pointer() {
+fn the_guest_reads_the_thread_pointer_the_loader_built() {
     let image = image("thread_pointer");
     let space = AddressSpace::from_image(&image).expect("space");
     let block = space.layout().tls.expect("the fixture declares .tdata");
@@ -174,9 +174,8 @@ fn the_guest_reads_tpidr_el0_as_zero_while_the_loader_has_a_pointer() {
     let run = run_image(&image, None, [0; 6]).expect("run");
     assert_eq!(run.backend, Backend::Translator);
     assert_eq!(
-        run.x0, 0,
-        "TPIDR_EL0 reads as a constant zero at the pinned engine commit; when this \
-         fails the engine carries a real thread pointer and this test has to change"
+        run.x0, block.thread_pointer,
+        "TPIDR_EL0 reads the pointer the emulator set from the loader's block"
     );
 }
 

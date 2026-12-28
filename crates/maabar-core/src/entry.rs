@@ -7,9 +7,25 @@
 //! because that one allocates guest memory per call and this one runs on the
 //! address space the emulator already owns.
 
-use translation_core::{ExecutableCode, GuestContext, GuestMemory, STEP_BUDGET_FAULT};
+use translation_core::{
+    ExecutableCode, GuestContext, GuestMemory, MAX_EXECUTION_STEPS, STEP_BUDGET_FAULT,
+};
 
 use crate::state::GuestState;
+
+/// Fault codes the engine stores in [`GuestContext::fault`] for the three
+/// exception instructions.
+///
+/// The engine names these constants internally and exports only the memory and
+/// step-budget ones, so the emulator mirrors the numbers here. The tests
+/// `an_exit_status_comes_from_a_supervisor_call`, `a_breakpoint_is_reported`
+/// and `a_halt_is_reported` measure them against a running block, which is what
+/// keeps the mirror honest.
+pub const EXCEPTION_FAULT: u64 = 4;
+/// See [`EXCEPTION_FAULT`].
+pub const BREAKPOINT_FAULT: u64 = 5;
+/// See [`EXCEPTION_FAULT`].
+pub const HALT_FAULT: u64 = 6;
 
 /// How a translated block left early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +36,12 @@ pub enum Fault {
     GuestFault,
     /// The block exhausted the step budget.
     StepBudget,
+    /// The guest executed `SVC #imm` and the engine surfaced it.
+    SupervisorCall,
+    /// The guest executed `BRK #imm`.
+    Breakpoint,
+    /// The guest executed `HLT #imm`.
+    Halt,
     /// The engine stored a fault code this emulator does not know.
     Unknown(u64),
 }
@@ -30,6 +52,9 @@ impl Fault {
             0 => Self::None,
             STEP_BUDGET_FAULT => Self::StepBudget,
             1 => Self::GuestFault,
+            EXCEPTION_FAULT => Self::SupervisorCall,
+            BREAKPOINT_FAULT => Self::Breakpoint,
+            HALT_FAULT => Self::Halt,
             other => Self::Unknown(other),
         }
     }
@@ -44,6 +69,10 @@ pub struct NativeRun {
     pub state: GuestState,
     /// How the block left.
     pub fault: Fault,
+    /// The immediate of the exception instruction that ended the block, when
+    /// [`Fault::SupervisorCall`], [`Fault::Breakpoint`] or [`Fault::Halt`] is
+    /// set.
+    pub exception: u64,
 }
 
 type RawEntry = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, *mut GuestContext) -> u64;
@@ -67,6 +96,9 @@ pub fn call_translated(
         flags: state.flags,
         fault: 0,
         memory: memory as *mut GuestMemory,
+        steps: MAX_EXECUTION_STEPS as u64,
+        thread_pointer: state.thread_pointer,
+        exception: 0,
     };
     let registers = context.registers;
     // SAFETY: every argument is a plain integer or a pointer to `context`,
@@ -84,7 +116,9 @@ pub fn call_translated(
             registers: context.registers,
             sp: context.sp,
             flags: context.flags,
+            thread_pointer: context.thread_pointer,
         },
         fault: Fault::from_code(context.fault),
+        exception: context.exception,
     }
 }

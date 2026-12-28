@@ -18,6 +18,8 @@ pub struct GuestState {
     pub sp: u64,
     /// Condition flags packed as `N=bit 3`, `Z=bit 2`, `C=bit 1`, `V=bit 0`.
     pub flags: u64,
+    /// This thread's `TPIDR_EL0`.
+    pub thread_pointer: u64,
 }
 
 impl GuestState {
@@ -31,7 +33,15 @@ impl GuestState {
             registers,
             sp: stack_pointer,
             flags: 0,
+            thread_pointer: 0,
         }
+    }
+
+    /// The same state with `TPIDR_EL0` set.
+    #[must_use]
+    pub fn with_thread_pointer(mut self, thread_pointer: u64) -> Self {
+        self.thread_pointer = thread_pointer;
+        self
     }
 
     /// Guest `X0`.
@@ -64,6 +74,7 @@ impl GuestState {
             registers: state.registers,
             sp: state.sp,
             flags: pack(state.flags),
+            thread_pointer: 0,
         }
     }
 }

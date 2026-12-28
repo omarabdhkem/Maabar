@@ -157,7 +157,12 @@ pub fn run_image_with_budget(
             let run = call_translated(&executable, &state, space.memory_mut());
             let guest_fault = match run.fault {
                 Fault::GuestFault => localise(image, entry_address, arguments, step_budget),
-                Fault::None | Fault::StepBudget | Fault::Unknown(_) => None,
+                Fault::None
+                | Fault::StepBudget
+                | Fault::SupervisorCall
+                | Fault::Breakpoint
+                | Fault::Halt
+                | Fault::Unknown(_) => None,
             };
             Ok(Run {
                 entry,

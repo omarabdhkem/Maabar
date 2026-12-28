@@ -20,7 +20,9 @@ pub mod space;
 pub mod state;
 
 pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol, ThreadLocalStorage};
-pub use entry::{call_translated, Fault, NativeRun};
+pub use entry::{
+    call_translated, Fault, NativeRun, BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT,
+};
 pub use error::MaabarError;
 pub use exec::{run_image, run_image_with_budget, Backend, GuestFault, Run};
 pub use report::Refusal;
