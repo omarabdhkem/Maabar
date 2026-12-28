@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:24 EET
+# State, 28 December 2026, 11:29 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `94b871d`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `40161b2`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `94b871d`,
-  pinning the engine at `6a042f8`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `40161b2`,
+  pinning the engine at `422e431`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -263,7 +263,22 @@ maabar: __aarch64_cas8_relax refused word 0xc8a07c41 at +12 (guest 0x26d0c4): un
 
 That word is the only member of its class in the image - bits 31..21 = `11001000101`, one word, one
 site. It is a compare-and-swap of eight bytes in a process with one thread, so there is no contention
-to model: either the compare matches and the swap happens, or the register reads back what was there. Census at this head: 4263 bodies, 74230 words, 2681 refused
+to model: either the compare matches and the swap happens, or the register reads back what was there.
+
+`422e431` lowers it, and the run goes one body further and then leaves translated code at an address
+that is not in the image:
+
+```text
+the chain left translated code at 0x40
+guest fault, address not located, after 647 step(s)
+```
+
+The CAS returned to `0x240c58`, the instruction after the call, so the call and the return both
+worked. The body executing then is `0x240c58`: sixteen instructions ending in a `bl` at `0x240c94`,
+with no return and no indirect branch in it, so the `0x40` came from inside its unit. `0x40` is 64 and
+is in no region of this image. The one arithmetic that would have explained it - a `blr` storing a
+body-relative next instruction - does not hold: no body the trace entered has a `blr` at offset
+`0x3c`, and `lang_start_internal`'s two are at offsets `0x398` and `0x4d0`. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -317,9 +332,9 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
 `memset` runs to the end of its loop, `static_init_tls` finishes, `__set_thread_area` writes the
 thread pointer, `__init_tp` gets its `set_tid_address` answered, `__libc_start_init` calls the init
-array through a register, `main` runs, and the run stops in `__aarch64_cas8_relax` at `0x26d0c4` on
-`0xc8a07c41`, the image's first atomic. Fourteen call targets are translated and one supervisor call
-is answered. Nothing has printed anything yet.
+array through a register, `main` runs, `lang_start_internal` calls the image's first atomic and gets
+its answer, and the chain then leaves translated code at `0x40` after 647 executed instructions.
+Nothing has printed anything yet.
 
 ## Not claimed
 

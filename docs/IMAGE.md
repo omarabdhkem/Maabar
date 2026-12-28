@@ -95,6 +95,7 @@ Each is the first word the engine refused on that head, with the address it was 
 | `663fb56` | `0x25e3d8` | `0xd63f0000`, `blr x0` | the body that died is `__libc_start_init`, which calls the init array through a register |
 | `23f84a8` | `0x224b64` | `0x93407c02` | twelve bytes into `main`: musl's startup now runs |
 | `6a042f8` | `0x26d0c4` | `0xc8a07c41` | `__aarch64_cas8_relax`, the image's first atomic |
+| `422e431` | - | chain left at `0x40` | the CAS works; the chain then leaves translated code at an address in no region |
 
 ## What is left, by size
 
