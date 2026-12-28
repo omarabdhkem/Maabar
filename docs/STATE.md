@@ -588,6 +588,41 @@ execution: the interpreter will not compile a unit that contains such a word any
 not the run would reach it. That is why there is no differential check for what the translator does
 after it, and it is the gap that would have caught the rule above in a minute.
 
+### The image runs to its own exit, and what that exit means
+
+At engine `7b98529` the real image runs from `_start` to `exit_group` and prints on the way: nine
+bytes, `hello 27\n`, `out_bytes=9`, 3552 steps, 219 translations, 15 entries, 15 syscalls. It
+answers 215 (`munmap`) by unmapping exactly the page it wrote out of, and then asks to exit with
+status 3.
+
+The status is the program's own: `mov w0, #3` (`0x52800060`) at `0x224b50`, inside `hello::main` at
+`0x224b08`, four instructions before its return. It is a literal in the image, not an error path and
+not a swallowed status. The DWARF line table has no entry for `hello::main`, so the source line is
+not recoverable from the image; the instruction and the address are.
+
+There is no `qemu-aarch64` in this environment, so a kernel implementation is not available as an
+oracle. That is a known absence, and it is the one thing that would make the remaining correctness
+questions cheap.
+
+### `mmap` and `munmap`: modelled, and approximated
+
+Modelled: `MAP_ANONYMOUS` with a zero offset and a nonzero length; the length rounded up to whole
+pages; a hint honoured when it is page-aligned and fits; `MAP_FIXED` replacing the range it lands on;
+a hint that cannot be honoured falling back to another address; `munmap` splitting a region and
+leaving a real hole, refusing a range that is not fully mapped, and refusing an unaligned or empty
+one with `EINVAL`.
+
+Approximated, in the order of what it costs:
+
+- **The protection argument is ignored.** A guest that maps `PROT_NONE` and expects a fault does not
+  get one. Guard pages are the case that bites: a stack overflow that should trap instead scribbles
+  silently, and the damage shows up hours later as a corrupted value rather than as a fault at the
+  right address.
+- `MAP_PRIVATE` and `MAP_SHARED` are not distinguished, because nothing is shared.
+- A file-backed mapping is refused with `EINVAL` rather than answered, because there is no file.
+- `mapping_top` only moves down, so an address freed by `munmap` is not reused by a later unhinted
+  `mmap`.
+
 ## What is next, in order
 
 1. **The pair decode, then whatever the run hits next.** The image stops on the first word the engine

@@ -1417,6 +1417,91 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_unmap_keeps_both_halves_and_leaves_a_hole_between_them() {
+        let (mut memory, mut process) = setup(b"x");
+        let Ok(Answer::Return(address)) = answer(
+            222,
+            &[0, 3 * PAGE_SIZE, 3, 0x22, u64::MAX, 0],
+            &mut memory,
+            &mut process,
+        ) else {
+            panic!("three pages are mapped");
+        };
+        for page in 0..3 {
+            let at = address + page * PAGE_SIZE;
+            assert!(write_guest(&mut memory, at, &[page as u8 + 1]), "mapped");
+        }
+
+        // The middle page only: a kernel splits the mapping and leaves both
+        // halves where they were.
+        let result = answer(
+            215,
+            &[address + PAGE_SIZE, PAGE_SIZE, 0, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        );
+        assert_eq!(result, Ok(Answer::Return(0)), "the middle page is unmapped");
+
+        assert_eq!(
+            guest_bytes(&memory, address, 1),
+            Some([1u8].as_slice()),
+            "the page below the hole still reads"
+        );
+        assert_eq!(
+            guest_bytes(&memory, address + 2 * PAGE_SIZE, 1),
+            Some([3u8].as_slice()),
+            "the page above the hole still reads"
+        );
+        assert_eq!(
+            guest_bytes(&memory, address + PAGE_SIZE, 1),
+            None,
+            "and the hole itself does not: the guest's own next access faults, \
+             which is where a use-after-free has to be caught"
+        );
+    }
+
+    #[test]
+    fn a_range_that_is_not_fully_mapped_is_refused_and_changes_nothing() {
+        let (mut memory, mut process) = setup(b"x");
+        let Ok(Answer::Return(address)) = answer(
+            222,
+            &[0, PAGE_SIZE, 3, 0x22, u64::MAX, 0],
+            &mut memory,
+            &mut process,
+        ) else {
+            panic!("one page is mapped");
+        };
+        assert!(write_guest(&mut memory, address, b"kept"), "mapped");
+
+        // Two pages asked for, one mapped: refused, and the mapped page is
+        // still there afterwards rather than half-unmapped.
+        let result = answer(
+            215,
+            &[address, 2 * PAGE_SIZE, 0, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        );
+        assert_eq!(result, Ok(Answer::Return(negated(EINVAL))));
+        assert_eq!(
+            guest_bytes(&memory, address, 4),
+            Some(b"kept".as_slice()),
+            "a refused unmap leaves the range as it was"
+        );
+    }
+
+    #[test]
+    fn an_unaligned_or_empty_unmap_is_refused() {
+        let (mut memory, mut process) = setup(b"x");
+        for arguments in [
+            [0x1001, PAGE_SIZE, 0, 0, 0, 0],
+            [0x1000, 0, 0, 0, 0, 0],
+        ] {
+            let result = answer(215, &arguments, &mut memory, &mut process);
+            assert_eq!(result, Ok(Answer::Return(negated(EINVAL))), "{arguments:?}");
+        }
+    }
+
+    #[test]
     fn getrandom_fills_the_buffer_and_says_how_much() {
         let (mut memory, mut process) = setup(b"x");
         let result = answer(278, &[0x1010, 8, 0, 0, 0, 0], &mut memory, &mut process);
