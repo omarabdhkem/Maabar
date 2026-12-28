@@ -90,16 +90,15 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
     let error = run_image(&image, None, [0; 6]).expect_err("UDF #0 is never a valid instruction");
     match error {
         MaabarError::Refused {
-            symbol,
-            guest_address,
+            refusal,
             bodies,
             translations,
             engine_entries,
             syscalls,
             error,
         } => {
-            assert_eq!(symbol, "_start");
-            assert_eq!(guest_address, image.entry);
+            assert_eq!(refusal.symbol.as_deref(), Some("_start"));
+            assert_eq!(refusal.guest_address(), Some(image.entry));
             // A run that refuses on its first entry has entered the engine once
             // and answered nothing, and it carries the whole code map with it.
             assert_eq!(engine_entries, 1, "the entry, and nothing after it");
@@ -116,6 +115,38 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
                 ),
                 "the refusal is the word the image carries: {error:?}"
             );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_register_refusal_names_no_body_it_cannot_know() {
+    // `add xzr, x0, x1` puts register 31 in `Rd`. The engine lowers the add and then
+    // refuses the register, and its error carries the offset and the register and no
+    // word. An offset alone matches every body long enough to hold it, so no body can
+    // be identified - on the 5.1 MB image that used to report the first such body as
+    // if it were the one the refusal was in, which sent a reader to the wrong
+    // function. The report says the offset and stops there.
+    let image = Image::parse(&guest("refused_register")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("X31 is refused");
+    let text = error.to_string();
+    assert!(text.contains("X31"), "{text}");
+    assert!(text.contains("offset 8"), "{text}");
+    assert!(!text.contains("_start"), "no body can be named: {text}");
+    assert!(!text.contains("0x"), "and no address either: {text}");
+    match error {
+        MaabarError::Refused { refusal, error, .. } => {
+            assert_eq!(refusal.symbol, None);
+            assert_eq!(refusal.guest_address(), None);
+            assert_eq!(refusal.register, Some(31));
+            assert!(matches!(
+                error,
+                TranslationError::UnsupportedRegister {
+                    register: 31,
+                    offset: 8
+                }
+            ));
         }
         other => panic!("expected a refusal, got {other:?}"),
     }

@@ -143,12 +143,10 @@ pub enum MaabarError {
 
     /// Neither engine backend accepts a body, so the emulator can name the body
     /// but cannot run it.
-    #[error("{symbol} refused by the engine at 0x{guest_address:x}: {error}")]
+    #[error("{refusal}: {error}")]
     Refused {
-        /// Symbol of the body the refusal was attributed to.
-        symbol: String,
-        /// Guest address of the refused instruction.
-        guest_address: u64,
+        /// Where the refusal was attributed, and what it was about.
+        refusal: Box<crate::report::Refusal>,
         /// How many bodies the code map carried when the refusal stopped the run.
         bodies: usize,
         /// How many call targets the runtime had translated by then.

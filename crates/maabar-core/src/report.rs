@@ -71,19 +71,26 @@ impl fmt::Display for Exception {
     }
 }
 
-/// One refused instruction, named by symbol.
+/// One refused instruction.
+///
+/// The engine's error carries a byte offset into the body it was lowering and
+/// nothing else, so the emulator can name a body only when the error also names
+/// the word it refused: an unsupported instruction does, and a register does
+/// not. A register refusal is therefore reported with the offset and the
+/// register and no body, because an offset alone matches every body long enough
+/// to hold it - in this image that is thousands of bodies, and naming the first
+/// of them would be a guess printed as a fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// Symbol of the body that contains the word.
-    pub symbol: String,
-    /// Guest address of the body.
-    pub address: u64,
-    /// The ARM64 word the engine would not lower.
-    pub word: u32,
+    /// Symbol of the body that contains the word, when the engine named the
+    /// word it refused.
+    pub symbol: Option<String>,
+    /// Guest address of that body.
+    pub address: Option<u64>,
+    /// The ARM64 word the engine would not lower, when the error names one.
+    pub word: Option<u32>,
     /// The register the engine would not accept, when the refusal was about a
-    /// register rather than the word. The engine reports the register number
-    /// and the offset; the word above is the emulator's own read of the four
-    /// bytes at that offset.
+    /// register rather than the word.
     pub register: Option<u8>,
     /// Byte offset of the word inside the body.
     pub offset: usize,
@@ -94,10 +101,10 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    /// Guest address of the offending word.
+    /// Guest address of the offending word, when the body it belongs to is known.
     #[must_use]
-    pub fn guest_address(&self) -> u64 {
-        self.address + self.offset as u64
+    pub fn guest_address(&self) -> Option<u64> {
+        self.address.map(|address| address + self.offset as u64)
     }
 
     /// Whether more than one body carries this word at this offset.
@@ -109,17 +116,20 @@ impl Refusal {
 
 impl fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} refused word 0x{:08x} at +{} (guest 0x{:x})",
-            self.symbol,
-            self.word,
-            self.offset,
-            self.guest_address()
-        )?;
-        match self.register {
-            Some(register) => write!(formatter, ": register X{register}"),
-            None => Ok(()),
+        // The engine's own error names the word or the register and the reason, so
+        // this prints only what the error does not: which body, when the emulator
+        // can tell, and otherwise that it cannot.
+        match (&self.symbol, self.word, self.guest_address()) {
+            (Some(symbol), Some(word), Some(address)) => write!(
+                formatter,
+                "{symbol} refused word 0x{word:08x} at +{} (guest 0x{address:x})",
+                self.offset
+            ),
+            _ => write!(
+                formatter,
+                "an instruction at offset {} in a body the engine did not name",
+                self.offset
+            ),
         }
     }
 }

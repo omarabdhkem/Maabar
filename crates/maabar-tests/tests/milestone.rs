@@ -124,14 +124,16 @@ fn an_indirect_call_is_refused_by_the_engine_by_name() {
     let error = run_image(&image, None, [0, 0, callee, 0, 0, 0])
         .expect_err("the translator refuses a call through a register");
     match error {
-        MaabarError::Refused {
-            symbol,
-            guest_address,
-            error,
-            ..
-        } => {
-            assert_eq!(symbol, "_start", "the refusal is attributed to the caller");
-            assert_eq!(guest_address, image.entry + 16);
+        MaabarError::Refused { refusal, error, .. } => {
+            // The engine's indirect-call error names the register and the offset and
+            // no word, so the emulator cannot say which body it was in: an offset
+            // alone matches every body long enough to hold it. Naming one would be a
+            // guess, and this fixture has a single body that would make the guess
+            // look right.
+            assert_eq!(refusal.symbol, None, "the engine named no body");
+            assert_eq!(refusal.guest_address(), None, "and so no address");
+            assert_eq!(refusal.register, Some(2), "the register the loader filled");
+            assert_eq!(refusal.offset, 16, "the fifth instruction of _start");
             match error {
                 TranslationError::IndirectCall {
                     mnemonic,

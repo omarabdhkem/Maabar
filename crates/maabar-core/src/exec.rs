@@ -349,8 +349,7 @@ pub fn run_image_with_slots(
                     | TranslationError::IndirectCall { .. } => {
                         let refusal = attribute(&bodies, &error);
                         MaabarError::Refused {
-                            symbol: refusal.symbol.clone(),
-                            guest_address: refusal.guest_address(),
+                            refusal: Box::new(refusal),
                             bodies: bodies.len(),
                             translations: runtime.translations(),
                             engine_entries,
@@ -610,37 +609,45 @@ fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
         } => (None, *offset, Some(*register)),
         _ => (None, 0, None),
     };
+    // A word identifies its bodies; an offset on its own does not. Without a word
+    // every body long enough to hold four bytes at that offset would match, and the
+    // first of them is not an attribution but the order the bodies happen to be in.
+    let Some(word) = word else {
+        return Refusal {
+            symbol: None,
+            address: None,
+            word: None,
+            register,
+            offset,
+            candidates: Vec::new(),
+        };
+    };
     let matches: Vec<&FunctionBody> = bodies
         .iter()
         .filter(|body| {
             let Some(bytes) = body.bytes.get(offset..offset + 4) else {
                 return false;
             };
-            match word {
-                Some(word) => u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word,
-                None => true,
-            }
+            u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word
         })
         .collect();
-    let (symbol, address, word) = match matches.first() {
-        Some(body) => (
-            body.name.clone(),
-            body.address,
-            u32::from_le_bytes(
-                body.bytes[offset..offset + 4]
-                    .try_into()
-                    .expect("4 bytes matched above"),
-            ),
-        ),
-        None => (format!("<unknown body at +{offset}>"), 0, 0),
-    };
-    Refusal {
-        symbol,
-        address,
-        word,
-        register,
-        offset,
-        candidates: matches.iter().map(|body| body.name.clone()).collect(),
+    match matches.first() {
+        Some(body) => Refusal {
+            symbol: Some(body.name.clone()),
+            address: Some(body.address),
+            word: Some(word),
+            register,
+            offset,
+            candidates: matches.iter().map(|body| body.name.clone()).collect(),
+        },
+        None => Refusal {
+            symbol: None,
+            address: None,
+            word: Some(word),
+            register,
+            offset,
+            candidates: Vec::new(),
+        },
     }
 }
 

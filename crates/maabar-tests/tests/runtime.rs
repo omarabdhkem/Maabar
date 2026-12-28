@@ -45,14 +45,20 @@ fn a_direct_call_is_translated_on_demand_with_whole_bodies() {
 #[test]
 fn a_body_the_chain_never_reaches_is_never_translated() {
     // `sum_blr` never gets to run its callee, because the call through a register
-    // is refused. The refusal must not cost a translation of anything else, and
-    // the body it names is the caller.
+    // is refused. The refusal must not cost a translation of anything else, and it
+    // names the register and the offset - not a body, because the engine's error for
+    // a call through a register carries no word and an offset alone identifies no
+    // body.
     let image = Image::parse(&guest("sum_blr")).expect("parse");
     let callee = image.symbol_address("accumulate").expect("accumulate");
     let error = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect_err("refused");
     let text = error.to_string();
-    assert!(text.contains("_start"), "{text}");
     assert!(text.contains("BLR"), "{text}");
+    assert!(text.contains("code offset 16"), "{text}");
+    assert!(
+        !text.contains("_start"),
+        "the engine named no body, so the report must not either: {text}"
+    );
 }
 
 #[test]
