@@ -208,27 +208,31 @@ pretend to. The engine reports the kind and the immediate of an exception but no
 emulator identifies which supervisor call ran by matching the word and, when several bodies carry it,
 by replaying the chain from the entry state with a marker on each candidate.
 
-**A body cannot be split where the code branches across the split, and that is open.** A resume has to
-enter at the instruction after a supervisor call, and the engine enters only a body start, so bodies
-are split there. A conditional branch whose target lies past such a split then cannot be emitted: with
-bodies starting at every direct branch target the backend refuses it (`branch target address ...
-was not emitted`), and with bodies also ending after every direct branch the fallthrough runs off the
-end of its body and the run stops with a guest fault. A branch to another body's start does work when
-the branch is the last instruction of its own body, so the failing case is narrower than it first
-looked, but it is still ordinary code in a real image. The fix belongs at the engine boundary: an
-entry that accepts an address inside a body for a *resume*, since that address comes from the
-emulator's attribution and not from the guest. Fixture `syscalls_poll` is the reproduction; it builds
-and is not wired into a test until it runs.
+**A body cannot be split where the code branches across the split, and the engine carries the
+target instead.** A resume has to enter at the instruction after a supervisor call, and the engine
+enters only a body start, so bodies are split there. A branch whose target lies past such a split
+cannot be given a body start of its own without changing what branches do: with bodies starting at
+every direct branch target the backend refuses it (`branch target address ... was not emitted`), and
+with bodies also ending after every direct branch the fallthrough runs off the end of its body and
+the run stops with a guest fault. So the loader splits only where the code leaves and comes back, and
+a target that sits inside a body is the engine's to carry.
 
-**Where that stands.** Barzek `4166971` carries the body a conditional branch lands inside, and the
-shape now works: fixtures `branch_into_body_32` and `branch_into_body_64` jump over a supervisor call
-to an address four bytes past the start of the body on the other side, and both exit 5. Fixture
-`syscalls_poll` still refuses at `0x2102ac`, and removing its third check makes it pass, so what is
-left is narrower than "a branch into another body" and is not yet named: the unit is entered after a
-supervisor call returns rather than at the process entry, and the target body branches twice to
-mid-body addresses inside itself. The engine's on-demand path discards the closure's error and
-reports the single-body fallback's instead, which is why the remaining cause is not visible from
-here.
+**Where that stands.** Barzek `4761edf` closes the case. Its reachability worklist starts from the
+body's first instruction and from every instruction a branch in the unit names, the same set the
+leader test consults, so a target that is a leader becomes a block start even when the body holding
+it starts somewhere else. Fixtures `branch_into_body_32` and `branch_into_body_64` jump over a
+supervisor call to an address four bytes past the start of the body on the other side and exit 5.
+Fixture `branch_after_branch` is the shape only the seeding fixes: the body holding the target starts
+at an unconditional branch, so walking forward from that body's first instruction never arrives at
+the target, and the only way in is the branch from the other side of the supervisor call. It was
+refused at `a606974` with `branch target address 0x21019c was not emitted` and exits 5 at `4761edf`.
+`syscalls_poll` runs to the end at `4761edf`: three `ppoll` answers and the exit, status 0.
+
+The image's stop is a decode refusal and nothing else. At `4761edf` the 5.1 MB image still stops at
+`0x264ba4` on `0xad010000`, the same word and the same address as at `1fc66ae`, in the loads and
+stores family. The census at this head is 4263 bodies, 74230 words, 3485 refused (4.69%), 123
+classes, unchanged from `1fc66ae`: the reachability fix moves which block starts are emitted, not
+which words decode.
 
 Bodies are finer than the image's symbol table - one per function, cut again after every call and
 every exception - because the engine enters only an address the code map names as a body. A branch

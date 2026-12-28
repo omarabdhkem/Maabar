@@ -81,6 +81,7 @@ Each is the first word the engine refused on that head, with the address it was 
 | `821e798` | `0x264b30` | `0x4e010c20` | three-same SIMD data processing |
 | `aff6bca` | `0x264b84` | `0x3d800000` | SIMD&FP byte load/store |
 | `1fc66ae` | `0x264ba4` | `0xad010000` | loads and stores, class `10101101000` |
+| `4761edf` | `0x264ba4` | `0xad010000` | the same word at the same address as `1fc66ae` |
 
 ## What is left, by size
 

@@ -533,13 +533,15 @@ fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<Function
 ///   the fallthrough running off the end of its body, which stops the run with a
 ///   guest fault after one answered call;
 /// - splitting nowhere but after calls and supervisor calls leaves a branch whose
-///   target is inside a body unsupported by the backend, which is the open problem:
-///   the unit has to carry the body that holds a mid-body target. That belongs at
-///   the engine boundary, not here, and `syscalls_poll` is the reproduction.
+///   target is inside a body to the engine, and Barzek `4761edf` carries it: the
+///   unit's block starts are the body's first instruction and every instruction a
+///   branch in the unit names, so a mid-body target is emitted as a start of its
+///   own. Fixtures `branch_into_body_32`, `branch_into_body_64` and
+///   `branch_after_branch` cover it, and `syscalls_poll` runs to the end.
 ///
 /// What a body may be split at is therefore only the points where the code leaves
-/// and comes back - a call and a supervisor call - and the open case is a branch
-/// that spans one of those.
+/// and comes back - a call and a supervisor call. A branch that spans one of those
+/// is the engine's to carry, not the loader's.
 fn split_points(bytes: &[u8]) -> Vec<usize> {
     let mut starts = vec![0usize];
     for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {

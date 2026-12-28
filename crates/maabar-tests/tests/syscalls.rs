@@ -109,3 +109,17 @@ fn a_call_the_table_does_not_hold_still_refuses_by_number() {
     let text = error.to_string();
     assert!(text.contains("98"), "{text}");
 }
+
+#[test]
+fn a_poll_reports_the_stream_writable_and_nothing_readable() {
+    // Three `ppoll` calls and the exit. The exit status is the number of the first
+    // check that failed: 1 if standard output does not come back writable, 2 if a
+    // zero timeout reports input the emulator never has, 3 if a descriptor that is
+    // not open does not come back `POLLNVAL`. At Barzek `a606974` this fixture was
+    // refused outright at `0x2102ac` with `branch target address ... was not
+    // emitted`, so it is a test and not a decoration.
+    let image = Image::parse(&guest("syscalls_poll")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.exit, Some(0), "all three checks held");
+    assert_eq!(run.syscalls, 4, "three polls and the exit");
+}
