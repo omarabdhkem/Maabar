@@ -10,7 +10,7 @@ mod common;
 
 use common::guest;
 
-use maabar_core::{run_image, run_image_with_slots, Fault, Image};
+use maabar_core::{Fault, Image, run_image, run_image_with_slots};
 use translation_core::{CodeMap, GuestContext, TranslationRuntime};
 
 /// A runtime over the image's bodies, and a context pointing at a fresh address
@@ -75,7 +75,10 @@ fn the_engine_sets_the_chain_allowance() {
         exception: 0,
     };
     let x0 = runtime.call(image.entry, &mut context);
-    assert_eq!(context.fault, 0, "the chain returned rather than exhausting a budget");
+    assert_eq!(
+        context.fault, 0,
+        "the chain returned rather than exhausting a budget"
+    );
     assert_eq!(x0, 55, "the whole unit ran");
     assert!(
         context.steps > 3,

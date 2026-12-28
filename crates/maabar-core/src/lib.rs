@@ -20,12 +20,12 @@ pub mod state;
 pub mod syscall;
 
 pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol, ThreadLocalStorage};
-pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
 pub use error::MaabarError;
-pub use exec::{run_image, run_image_with_slots, Fault, GuestFault, Run};
+pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
+pub use exec::{Fault, GuestFault, Run, run_image, run_image_with_slots};
 pub use report::{Exception, Refusal};
 pub use space::{
-    AddressSpace, Layout, Region, RegionKind, TlsBlock, ENGINE_REGION_LIMIT, PAGE_SIZE, STACK_SIZE,
+    AddressSpace, ENGINE_REGION_LIMIT, Layout, PAGE_SIZE, Region, RegionKind, STACK_SIZE, TlsBlock,
 };
 pub use state::GuestState;
 pub use syscall::{Answer, Call, FileDescriptors, StandardIo, Stream};

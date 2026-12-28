@@ -38,7 +38,9 @@ pub enum MaabarError {
     NoFunctionBodies,
 
     /// The engine returned a block the emulator cannot call.
-    #[error("the engine produced a {kind} block where the emulator needed the other representation")]
+    #[error(
+        "the engine produced a {kind} block where the emulator needed the other representation"
+    )]
     WrongRepresentation {
         /// Which representation was expected.
         kind: &'static str,

@@ -235,7 +235,11 @@ mod tests {
         let mut io = StandardIo::default();
         let descriptors = FileDescriptors::standard();
         let result = answer(64, &[1, 0x1000, 6, 0, 0, 0], &memory, &descriptors, &mut io);
-        assert_eq!(result, Ok(Answer::Return(6)), "the count, as write returns it");
+        assert_eq!(
+            result,
+            Ok(Answer::Return(6)),
+            "the count, as write returns it"
+        );
         assert_eq!(io.out, b"hello\n");
         assert!(io.err.is_empty());
 
@@ -251,13 +255,23 @@ mod tests {
         let mut io = StandardIo::default();
         let descriptors = FileDescriptors::standard();
         for descriptor in [0, 3, 9, u64::MAX] {
-            let result = answer(64, &[descriptor, 0x1000, 6, 0, 0, 0], &memory, &descriptors, &mut io);
-            assert_eq!(result,
+            let result = answer(
+                64,
+                &[descriptor, 0x1000, 6, 0, 0, 0],
+                &memory,
+                &descriptors,
+                &mut io,
+            );
+            assert_eq!(
+                result,
                 Ok(Answer::Return(negated(EBADF))),
                 "descriptor {descriptor} is not open for writing"
             );
         }
-        assert!(io.out.is_empty() && io.err.is_empty(), "nothing was written");
+        assert!(
+            io.out.is_empty() && io.err.is_empty(),
+            "nothing was written"
+        );
     }
 
     #[test]
@@ -268,11 +282,25 @@ mod tests {
         // Two bytes from the region, four past its end: not served, and not
         // stitched together from the next region either.
         for (buffer, count) in [(0x1004, 4), (0x2000, 1), (0x1000, 0)] {
-            let result = answer(64, &[1, buffer, count, 0, 0, 0], &memory, &descriptors, &mut io);
+            let result = answer(
+                64,
+                &[1, buffer, count, 0, 0, 0],
+                &memory,
+                &descriptors,
+                &mut io,
+            );
             if count == 0 {
-                assert_eq!(result, Ok(Answer::Return(0)), "a zero-length write is not a fault");
+                assert_eq!(
+                    result,
+                    Ok(Answer::Return(0)),
+                    "a zero-length write is not a fault"
+                );
             } else {
-                assert_eq!(result, Ok(Answer::Return(negated(EFAULT))), "0x{buffer:x} +{count}");
+                assert_eq!(
+                    result,
+                    Ok(Answer::Return(negated(EFAULT))),
+                    "0x{buffer:x} +{count}"
+                );
             }
         }
         assert!(io.out.is_empty(), "a refused write writes nothing");
@@ -288,7 +316,13 @@ mod tests {
             Ok(Answer::Exit(42))
         );
         assert_eq!(
-            answer(94, &[0x1_0100, 0, 0, 0, 0, 0], &memory, &descriptors, &mut io),
+            answer(
+                94,
+                &[0x1_0100, 0, 0, 0, 0, 0],
+                &memory,
+                &descriptors,
+                &mut io
+            ),
             Ok(Answer::Exit(0)),
             "exit_group truncates to the status a process can carry"
         );

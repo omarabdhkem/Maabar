@@ -240,9 +240,7 @@ impl Image {
         for index in 0..phnum {
             let base = phoff
                 .checked_add(index * phentsize)
-                .ok_or(ElfError::BadHeader {
-                    field: "e_phoff",
-                })?;
+                .ok_or(ElfError::BadHeader { field: "e_phoff" })?;
             let header = slice(bytes, base, 56)?;
             let kind = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
             if kind == PT_TLS {
@@ -280,9 +278,7 @@ impl Image {
         for index in 0..shnum {
             let base = shoff
                 .checked_add(index * shentsize)
-                .ok_or(ElfError::BadHeader {
-                    field: "e_shoff",
-                })?;
+                .ok_or(ElfError::BadHeader { field: "e_shoff" })?;
             let header = slice(bytes, base, 64)?;
             let kind = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes"));
             if kind != SHT_SYMTAB {
@@ -417,9 +413,7 @@ impl Image {
             let bytes = segment
                 .bytes
                 .get(start..start + length)
-                .ok_or(ElfError::BadHeader {
-                    field: "sh_offset",
-                })?
+                .ok_or(ElfError::BadHeader { field: "sh_offset" })?
                 .to_vec();
             seen.push(symbol.value);
             bodies.extend(split_at_exceptions(&symbol.name, symbol.value, bytes));
@@ -569,15 +563,11 @@ fn strings_section<'a>(
     index: usize,
 ) -> Result<&'a [u8], ElfError> {
     if index >= shnum {
-        return Err(ElfError::BadHeader {
-            field: "sh_link",
-        });
+        return Err(ElfError::BadHeader { field: "sh_link" });
     }
     let base = shoff
         .checked_add(index * shentsize)
-        .ok_or(ElfError::BadHeader {
-            field: "e_shoff",
-        })?;
+        .ok_or(ElfError::BadHeader { field: "e_shoff" })?;
     let header = slice(bytes, base, 64)?;
     let offset = u64::from_le_bytes(header[24..32].try_into().expect("8 bytes")) as usize;
     let size = u64::from_le_bytes(header[32..40].try_into().expect("8 bytes")) as usize;

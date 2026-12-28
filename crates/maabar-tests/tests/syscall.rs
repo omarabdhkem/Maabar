@@ -14,9 +14,9 @@ mod common;
 
 use common::guest;
 
-use maabar_core::{run_image, Fault, Image, MaabarError};
-use translation_core::arm64::ExceptionKind;
+use maabar_core::{Fault, Image, MaabarError, run_image};
 use translation_core::TranslationError;
+use translation_core::arm64::ExceptionKind;
 
 #[test]
 fn an_exit_status_comes_from_a_supervisor_call() {
@@ -48,7 +48,10 @@ fn a_supervisor_call_the_table_does_not_hold_is_refused_by_number() {
     match error {
         MaabarError::UnimplementedSyscall { number, site } => {
             assert_eq!(number, 63, "AArch64 Linux's read");
-            assert!(site.contains("_start"), "the refusal names the body: {site}");
+            assert!(
+                site.contains("_start"),
+                "the refusal names the body: {site}"
+            );
             assert!(site.contains("0x210190"), "and the address: {site}");
         }
         other => panic!("expected an unimplemented call, got {other:?}"),
@@ -75,11 +78,7 @@ fn a_breakpoint_is_reported_with_its_own_kind_and_immediate() {
 fn a_halt_is_reported_with_its_own_kind() {
     let image = Image::parse(&guest("halt")).expect("parse");
     let run = run_image(&image, None, [0; 6]).expect("run");
-    assert_eq!(
-        run.fault,
-        Fault::Halt,
-        "the sixth fault code is a halt"
-    );
+    assert_eq!(run.fault, Fault::Halt, "the sixth fault code is a halt");
     let exception = run.exception.expect("reported");
     assert_eq!(exception.kind, ExceptionKind::Halt);
     assert_eq!(exception.immediate, 0);
@@ -100,7 +99,10 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
             assert!(
                 matches!(
                     error,
-                    TranslationError::UnsupportedInstruction { word: 0x1000_0001, offset: 0 }
+                    TranslationError::UnsupportedInstruction {
+                        word: 0x1000_0001,
+                        offset: 0
+                    }
                 ),
                 "the refusal is the word the image carries: {error:?}"
             );

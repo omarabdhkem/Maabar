@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use maabar_core::{run_image, Fault, Image, MaabarError};
+use maabar_core::{Fault, Image, MaabarError, run_image};
 use translation_core::TranslationError;
 
 static BUILD: Once = Once::new();

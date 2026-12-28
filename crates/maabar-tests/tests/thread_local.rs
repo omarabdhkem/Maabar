@@ -12,9 +12,9 @@
 
 mod common;
 
-use common::{elf, image, Load, PF_R, PF_W, PF_X};
+use common::{Load, PF_R, PF_W, PF_X, elf, image};
 
-use maabar_core::{run_image, AddressSpace, Fault, Image, RegionKind};
+use maabar_core::{AddressSpace, Fault, Image, RegionKind, run_image};
 
 #[test]
 fn the_thread_local_block_carries_the_images_bytes() {
@@ -125,7 +125,11 @@ fn the_block_is_placed_at_the_alignment_the_image_asks_for() {
 
     assert_eq!(block.size, 8);
     assert_eq!(block.base % 8, 0, "the base keeps the image's alignment");
-    assert_eq!(block.thread_pointer % 16, 0, "the pointer is 16-byte aligned");
+    assert_eq!(
+        block.thread_pointer % 16,
+        0,
+        "the pointer is 16-byte aligned"
+    );
     assert_eq!(block.thread_pointer, block.base + 8);
     assert_eq!(
         space.memory().read_u64(block.base).expect("block word"),

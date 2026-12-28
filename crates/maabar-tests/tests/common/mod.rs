@@ -110,11 +110,7 @@ pub struct Sym<'a> {
 /// The sections are the three the loader reads: the code, `.symtab` and the
 /// string table it links to. Section names are left empty because the loader
 /// reads them by type and index, not by name.
-pub fn elf_with_symbols(
-    entry: u64,
-    loads: &[Load<'_>],
-    symbols: &[Sym<'_>],
-) -> Vec<u8> {
+pub fn elf_with_symbols(entry: u64, loads: &[Load<'_>], symbols: &[Sym<'_>]) -> Vec<u8> {
     let mut bytes = elf(entry, loads, None);
     let align = |value: usize, to: usize| value.div_ceil(to) * to;
 
@@ -140,23 +136,32 @@ pub fn elf_with_symbols(
 
     let shoff = align(bytes.len(), 8);
     bytes.resize(shoff, 0);
-    let mut push_section = |kind: u32, flags: u64, address: u64, offset: u64, size: u64, link: u32, entsize: u64| {
-        let mut header = vec![0u8; 64];
-        header[4..8].copy_from_slice(&kind.to_le_bytes());
-        header[8..16].copy_from_slice(&flags.to_le_bytes());
-        header[16..24].copy_from_slice(&address.to_le_bytes());
-        header[24..32].copy_from_slice(&offset.to_le_bytes());
-        header[32..40].copy_from_slice(&size.to_le_bytes());
-        header[40..44].copy_from_slice(&link.to_le_bytes());
-        header[56..64].copy_from_slice(&entsize.to_le_bytes());
-        bytes.extend_from_slice(&header);
-    };
+    let mut push_section =
+        |kind: u32, flags: u64, address: u64, offset: u64, size: u64, link: u32, entsize: u64| {
+            let mut header = vec![0u8; 64];
+            header[4..8].copy_from_slice(&kind.to_le_bytes());
+            header[8..16].copy_from_slice(&flags.to_le_bytes());
+            header[16..24].copy_from_slice(&address.to_le_bytes());
+            header[24..32].copy_from_slice(&offset.to_le_bytes());
+            header[32..40].copy_from_slice(&size.to_le_bytes());
+            header[40..44].copy_from_slice(&link.to_le_bytes());
+            header[56..64].copy_from_slice(&entsize.to_le_bytes());
+            bytes.extend_from_slice(&header);
+        };
     let code = loads
         .iter()
         .find(|load| load.flags & PF_X != 0)
         .expect("a code segment");
     push_section(0, 0, 0, 0, 0, 0, 0); // SHT_NULL
-    push_section(1, 0x6, code.vaddr, code.offset, code.file_bytes.len() as u64, 0, 0); // PROGBITS, AX
+    push_section(
+        1,
+        0x6,
+        code.vaddr,
+        code.offset,
+        code.file_bytes.len() as u64,
+        0,
+        0,
+    ); // PROGBITS, AX
     push_section(2, 0, 0, symtab_offset as u64, symtab.len() as u64, 3, 24); // SYMTAB, link 3
     push_section(3, 0, 0, strtab_offset as u64, strtab.len() as u64, 0, 0); // STRTAB
 

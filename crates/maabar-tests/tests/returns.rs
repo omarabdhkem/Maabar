@@ -10,7 +10,7 @@ mod common;
 
 use common::guest;
 
-use maabar_core::{run_image, Fault, Image};
+use maabar_core::{Fault, Image, run_image};
 
 #[test]
 fn a_write_reaches_the_descriptor_the_guest_named() {
@@ -20,13 +20,21 @@ fn a_write_reaches_the_descriptor_the_guest_named() {
     let run = run_image(&image, None, [0; 6]).expect("run");
     assert_eq!(run.stdout, b"hello\n", "the guest's bytes, in order");
     assert!(run.stderr.is_empty());
-    assert_eq!(run.exit, Some(0), "the call after the write was answered too");
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "the call after the write was answered too"
+    );
     assert_eq!(run.syscalls, 2, "the write and the exit");
     assert_eq!(
         run.translations, 2,
         "one entry for the image and one for the instruction after the write"
     );
-    assert_eq!(run.fault, Fault::SupervisorCall, "the run ended on the exit call");
+    assert_eq!(
+        run.fault,
+        Fault::SupervisorCall,
+        "the run ended on the exit call"
+    );
 }
 
 #[test]
@@ -38,7 +46,10 @@ fn the_value_a_call_returns_is_what_the_guest_sees() {
     let run = run_image(&image, None, [0; 6]).expect("run");
     assert_eq!(run.exit, Some(247), "the low byte of -EBADF");
     assert_eq!(run.x0, u64::MAX - 8, "-9, as the guest's X0 holds it");
-    assert!(run.stdout.is_empty() && run.stderr.is_empty(), "nothing was written");
+    assert!(
+        run.stdout.is_empty() && run.stderr.is_empty(),
+        "nothing was written"
+    );
 }
 
 #[test]
@@ -63,5 +74,9 @@ fn a_call_that_returns_is_not_the_call_the_run_stopped_on() {
     let exception = run.exception.expect("the run stopped on a call");
     assert_eq!(exception.immediate, 0);
     assert_eq!(exception.symbol.as_deref(), Some("_start+0x18"));
-    assert_eq!(exception.address, Some(image.entry + 0x20), "the exit, not the write");
+    assert_eq!(
+        exception.address,
+        Some(image.entry + 0x20),
+        "the exit, not the write"
+    );
 }

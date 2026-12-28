@@ -140,9 +140,7 @@ impl Layout {
     /// The region containing `address`, if any.
     #[must_use]
     pub fn region_at(&self, address: u64) -> Option<&Region> {
-        self.regions
-            .iter()
-            .find(|region| region.contains(address))
+        self.regions.iter().find(|region| region.contains(address))
     }
 
     /// Whether `address` is inside a mapped region.
@@ -310,10 +308,7 @@ fn place_thread_local(
     }
     let size = tls.memory_size;
     let align = tls.align.max(1);
-    let Some(mut base) = guard_base
-        .checked_sub(size)
-        .map(|top| top / align * align)
-    else {
+    let Some(mut base) = guard_base.checked_sub(size).map(|top| top / align * align) else {
         return Err(MaabarError::ThreadLocalUnplaceable { size, align });
     };
     // The thread pointer is `base + size`, and it has to land on a 16-byte

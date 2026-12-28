@@ -2,9 +2,7 @@
 
 use std::process::ExitCode;
 
-use maabar_core::{
-    run_image_with_slots, AddressSpace, Fault, Image, MaabarError, RegionKind,
-};
+use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image_with_slots};
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...

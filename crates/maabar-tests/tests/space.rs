@@ -8,11 +8,10 @@
 
 mod common;
 
-use common::{elf, image, Load, PF_R, PF_W, PF_X};
+use common::{Load, PF_R, PF_W, PF_X, elf, image};
 
 use maabar_core::{
-    run_image, AddressSpace, Fault, Image, RegionKind, ENGINE_REGION_LIMIT, PAGE_SIZE,
-    STACK_SIZE,
+    AddressSpace, ENGINE_REGION_LIMIT, Fault, Image, PAGE_SIZE, RegionKind, STACK_SIZE, run_image,
 };
 
 #[test]
@@ -65,7 +64,10 @@ fn the_stack_is_mapped_where_the_layout_says_and_the_page_below_it_is_not() {
     assert!(layout.is_mapped(layout.stack_top - 1), "last stack byte");
     assert!(!layout.is_mapped(layout.stack_top), "one past the top");
     assert!(layout.is_guard(layout.guard_base), "guard page");
-    assert!(!layout.is_mapped(layout.guard_base), "the guard is not mapped");
+    assert!(
+        !layout.is_mapped(layout.guard_base),
+        "the guard is not mapped"
+    );
     assert!(
         !layout.is_mapped(layout.guard_base - 1),
         "below the guard is not mapped either"
@@ -82,7 +84,11 @@ fn a_data_segment_carries_the_bytes_the_file_supplies() {
         .iter()
         .find(|segment| segment.writable)
         .expect("a writable segment");
-    assert_eq!(segment.file_size, segment.bytes.len() as u64, "no zero fill");
+    assert_eq!(
+        segment.file_size,
+        segment.bytes.len() as u64,
+        "no zero fill"
+    );
     assert_eq!(
         space.memory().read_u64(slot).expect("read SLOT"),
         15,
@@ -123,7 +129,10 @@ fn a_store_into_zero_filled_memory_is_read_back() {
     let slot = image.symbol_address("slot").expect("slot");
     let run = run_image(&image, None, [slot, 0, 0, 0, 0, 0]).expect("run");
     assert_eq!(run.fault, Fault::None);
-    assert_eq!(run.x0, 55, "0 from the zero fill plus the 55 the guest stored");
+    assert_eq!(
+        run.x0, 55,
+        "0 from the zero fill plus the 55 the guest stored"
+    );
 }
 
 #[test]
@@ -197,7 +206,10 @@ fn overlapping_segments_are_merged_and_the_later_bytes_win() {
     let regions: Vec<&maabar_core::Region> = layout.image_regions().collect();
     assert_eq!(regions.len(), 1, "one region carries both segments");
     assert_eq!(regions[0].base, 0x1000);
-    assert_eq!(regions[0].size, 0x10, "the union, not just the first segment");
+    assert_eq!(
+        regions[0].size, 0x10,
+        "the union, not just the first segment"
+    );
     assert_eq!(regions[0].segments, vec![0, 1]);
     assert_eq!(
         space.memory().read_u64(0x1000).expect("first word"),

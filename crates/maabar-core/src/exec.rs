@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use translation_core::arm64::ExceptionKind;
 use translation_core::{
-    CodeMap, GuestContext, InterpreterBackend, ReferenceInterpreter, TranslationError,
-    TranslationRuntime, TranslationUnit, UnitBody, MAX_EXECUTION_STEPS,
+    CodeMap, GuestContext, InterpreterBackend, MAX_EXECUTION_STEPS, ReferenceInterpreter,
+    TranslationError, TranslationRuntime, TranslationUnit, UnitBody,
 };
 
 use crate::elf::{FunctionBody, Image};
@@ -234,12 +234,8 @@ pub fn run_image_with_slots(
                     entry_point,
                     &context,
                 );
-                let site = attribute_exception(
-                    &bodies,
-                    ExceptionKind::SupervisorCall,
-                    immediate,
-                    located,
-                );
+                let site =
+                    attribute_exception(&bodies, ExceptionKind::SupervisorCall, immediate, located);
                 let arguments = arguments_of(&context);
                 // The call's number is `X8` and its arguments are `X0..=X5`,
                 // which is where Linux takes them from. The memory the guest
@@ -503,9 +499,9 @@ fn attribute_exception(
     located: Option<u64>,
 ) -> Exception {
     if let Some(address) = located {
-        let body = bodies
-            .iter()
-            .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64);
+        let body = bodies.iter().find(|body| {
+            address >= body.address && address < body.address + body.bytes.len() as u64
+        });
         return Exception {
             kind,
             immediate,
@@ -543,10 +539,7 @@ fn attribute_exception(
         immediate,
         symbol,
         address,
-        candidates: matches
-            .iter()
-            .map(|(body, _)| body.name.clone())
-            .collect(),
+        candidates: matches.iter().map(|(body, _)| body.name.clone()).collect(),
     }
 }
 

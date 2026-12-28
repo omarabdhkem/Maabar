@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{elf_with_symbols, Load, Sym, PF_R, PF_X};
+use common::{Load, PF_R, PF_X, Sym, elf_with_symbols};
 
 use maabar_core::Image;
 use translation_core::CodeMap;
@@ -72,7 +72,10 @@ fn two_symbols_at_one_address_are_one_body() {
     let image = Image::parse(&bytes).expect("parse");
     let bodies = image.function_bodies().expect("bodies");
     assert_eq!(bodies.len(), 1, "one address is one body");
-    assert_eq!(bodies[0].name, "first", "the first name in the table names it");
+    assert_eq!(
+        bodies[0].name, "first",
+        "the first name in the table names it"
+    );
     assert_eq!(bodies[0].bytes.len(), 0x10);
 }
 
@@ -99,7 +102,11 @@ fn a_declared_size_past_the_next_symbol_is_clamped_to_it() {
     let image = Image::parse(&bytes).expect("parse");
     let bodies = image.function_bodies().expect("bodies");
     assert_eq!(bodies.len(), 2);
-    assert_eq!(bodies[0].bytes.len(), 0x10, "wide stops where narrow starts");
+    assert_eq!(
+        bodies[0].bytes.len(),
+        0x10,
+        "wide stops where narrow starts"
+    );
     assert_eq!(bodies[1].address, 0x2010);
     assert_eq!(bodies[1].bytes.len(), 0x10);
 
@@ -141,7 +148,8 @@ fn an_image_with_aliases_and_wide_sizes_still_fits_the_code_map() {
     assert_eq!(bodies.len(), 2, "the alias is not a second body");
     let mut map = CodeMap::new();
     for body in &bodies {
-        map.insert(body.address, body.bytes.clone()).expect("no overlap");
+        map.insert(body.address, body.bytes.clone())
+            .expect("no overlap");
     }
 }
 
