@@ -325,6 +325,7 @@ pub fn run_image_observed(
 /// # Errors
 ///
 /// As [`run_image`].
+#[allow(clippy::too_many_arguments)]
 pub fn run_image_watching(
     image: &Image,
     entry_symbol: Option<&str>,
