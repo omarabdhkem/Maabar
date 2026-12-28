@@ -1,7 +1,7 @@
-# State, 28 December 2026, 09:12 EET
+# State, 28 December 2026, 09:27 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `164e021`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `3c12fe1`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `164e021`,
-  pinning the engine at `eed05d3`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `3c12fe1`,
+  pinning the engine at `5a87ccc`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -126,13 +126,23 @@ still inside its first entry into the engine:
 maabar: memset refused by the engine at 0x264bc0: unsupported ARM64 instruction 0x7a402820 at code offset 144
 ```
 
-The bytes at file offset `0x54bc0` are `20 28 40 7a`, class bits 31..21 = `01111010010`, which the
-census calls data processing (register): 103 words in the executable segments, 73 distinct. That is
-the wall this branch waits on, and `eed05d3` (Q LDR/STR on top of `718a18c`) does not move it - this
-image's path never needs that form. The mnemonic is not named here: there is no AArch64 disassembler
-in this environment, and a mnemonic written from memory is not evidence. Census at this head: 4263
-bodies, 74230 words, 2875 refused (3.87%), 1643 distinct, 112 classes - against 3485 (4.69%) and 123
-classes at `4761edf`, and 5971 (8.04%) at `faee369`.
+Barzek `5a87ccc` lowers the conditional compare and the run gets 52 bytes further, to `0x264bf4` on
+`0xd50b7423`, still inside the same `memset` body and still inside its first entry:
+
+```text
+maabar: memset refused by the engine at 0x264bf4: unsupported ARM64 instruction 0xd50b7423 at code offset 196
+```
+
+The bytes at file offset `0x54bf4` are `23 74 0b d5`, class bits 31..21 = `11010101000`, which the
+census calls branch, exception or system. That class is not big and the word is rarer still: 1078
+words in the executable segments, 11 distinct, 1000 of them the one that decodes (the run steps over
+one at `0x264bec`), and `0xd50b7423` appears exactly once in the image. The word four past it is a
+backward branch, so this is the loop in `memset` and the body cannot finish until the word decodes.
+`eed05d3` (Q LDR/STR) never moved this wall because the image's path does not need that form. The
+mnemonic is not named here: there is no AArch64 disassembler in this environment, and a mnemonic
+written from memory is not evidence. Census at this head: 4263 bodies, 74230 words, 2681 refused
+(3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
+and 5971 (8.04%) at `faee369`.
 
 ## What is next, in order
 
@@ -147,11 +157,11 @@ classes at `4761edf`, and 5971 (8.04%) at `faee369`.
 
 ## Waiting on the engine
 
-The register data-processing class at `0x264bc0` - see the wall above. It is the one thing between
-this emulator and the first bytes out of a real image: the run gets no further than its first entry
-into the engine until that word decodes, and it meets it inside `memset` before any supervisor call
-is answered. In the executable segments of this image the class is 103 words, 73 distinct, so it is
-one decode to check against 73 instances rather than one word.
+The one word at `0x264bf4` - see the wall above. It is the one thing between this emulator and the
+first bytes out of a real image: the run gets no further than its first entry into the engine until
+that word decodes, and it meets it inside a loop in `memset`, before any supervisor call is answered.
+It is a single form: the class's common word decodes, the census counts 72 refused words in the
+class, and this word occurs once in the image. Everything else in the census can wait behind it.
 
 The `ADR`, extended-register `ADD` and integer load/store batches are closed. The entry-SP setter
 exists, so the entry block can go back inside the stack when someone spends the hour on it: the
@@ -162,13 +172,13 @@ as it is.
 ## The census, and the command that keeps it current
 
 `scripts/probe-real-image.sh [image]` prints the census and then where the run stops, so one command
-answers "how far does it get now" after every engine change. On `eed05d3`:
+answers "how far does it get now" after every engine change. On `5a87ccc`:
 
 ```text
-4263 bodies, 74230 words, 2875 refused (3.87%), 1643 distinct word(s), 112 class(es)
+4263 bodies, 74230 words, 2681 refused (3.61%), 1496 distinct word(s), 110 class(es)
   1133  data processing (immediate)
-   648  data processing (register)
    536  data processing (SIMD and FP)
+   454  data processing (register)
    403  loads and stores
     72  branch, exception or system
     72  data processing (register), register X31
@@ -183,7 +193,7 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 ## How far the real image gets
 
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
-and the run stops in `memset` at `0x264bc0`, on its first entry into the engine. Four call targets
+and the run stops in `memset` at `0x264bf4`, on its first entry into the engine. Four call targets
 are translated before that and no supervisor call is answered. Nothing has printed anything yet.
 
 ## Not claimed

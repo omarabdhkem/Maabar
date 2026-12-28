@@ -84,11 +84,12 @@ Each is the first word the engine refused on that head, with the address it was 
 | `4761edf` | `0x264ba4` | `0xad010000` | the same word at the same address as `1fc66ae` |
 | `718a18c` | `0x264bc0` | `0x7a402820` | data processing (register), class `01111010010` |
 | `eed05d3` | `0x264bc0` | `0x7a402820` | the same word at the same address as `718a18c` |
+| `5a87ccc` | `0x264bf4` | `0xd50b7423` | branch, exception or system, class `11010101000` |
 
 ## What is left, by size
 
-At the census on `eed05d3`: 4263 bodies, 74230 words, 2875 refused (3.87%), 1643 distinct words, 112
-classes. The twelve largest classes account for 1523 of the refused words:
+At the census on `5a87ccc`: 4263 bodies, 74230 words, 2681 refused (3.61%), 1496 distinct words, 110
+classes. The twelve largest classes account for 1439 of the refused words:
 
 ```text
    248  0x53087eda  data processing (immediate)
@@ -96,18 +97,23 @@ classes. The twelve largest classes account for 1523 of the refused words:
    208  0xd37f1914  data processing (immediate)
    147  0x6f00e400  SIMD and FP
    116  0x7200035f  data processing (immediate)
-   103  0x7a421a82  data processing (register)
     97  0x93407c02  data processing (immediate)
-    91  0xfa4a2120  data processing (register)
     75  0x3319199b  data processing (immediate)
     72  0xd50339bf  branch, exception or system
     72  0x39c0050c  loads and stores
     58  0x6f310484  SIMD and FP
+    56  0x2f20a421  SIMD and FP
+    54  0x2f08a484  SIMD and FP
 ```
 
-The pair class the run met first, `10101101000`, is gone from that list: 272 words at `1fc66ae`,
-none refused here. The image still stops on `0x7a402820`, in the `103` line above, before any of
-this is reached a second time.
+Two classes the run met on its way are gone from that list: `10101101000` (the 128-bit pair, 272
+words at `1fc66ae`) and `01111010010` (the register data-processing class, 103 words at `718a18c`).
+
+The word the run stops on now is not the largest class by any measure. Its class, `11010101000`,
+holds 1078 words in the executable segments in 11 distinct values, and 1000 of those are
+`0xd503201f`, which decodes - the run steps over one at `0x264bec`. The census counts 72 refused
+words in the class, so the missing form is one of the ten rare values, and `0xd50b7423` appears
+exactly once in the image.
 
 The print path itself is cheap: `main`, `lang_start_internal`, the stdio impl and `write` hold about
 thirty refused words between them. The heavy functions reachable from `main` are
@@ -117,25 +123,26 @@ initialises, not while it prints.
 
 ## What a run costs at this head
 
-Measured on `eed05d3`, 9 repetitions each, on the machine this was written on; the absolute times
+Measured on `5a87ccc`, 9 repetitions each, on the machine this was written on; the absolute times
 mean nothing on another machine, and the counts do:
 
 | | median | what it is |
 | --- | --- | --- |
-| layout | 5.0 ms | parse the ELF, map the address space, build the code map of 4263 bodies |
-| run | 71.1 ms | layout plus the run, until the engine refuses at `0x264bc0` |
-| census | 20.9 ms | all 4263 bodies translated statically, the whole decode surface |
+| layout | 5.3 ms | parse the ELF, map the address space, build the code map of 4263 bodies |
+| run | 70.6 ms | layout plus the run, until the engine refuses at `0x264bf4` |
+| census | 19.5 ms | all 4263 bodies translated statically, the whole decode surface |
 
 The run's counts at the moment it stopped: `bodies=4263 translations=4 entries=1 syscalls=0`. Four
 call targets were translated and the emulator entered the engine once; the refusal is inside that
 first entry, so nothing the guest asks for was ever answered. The code map is built before anything
 runs, which is why its 4263 bodies are all there while the run has translated four.
 
-Two engine batches have landed since the first baseline and the numbers have not moved: `4761edf`
-measured 5.0 / 69.2 / 20.0 with the same counts, `718a18c` and `eed05d3` measure the same as each
-other. The reason is the `entries` count. The run never leaves its first entry into the engine, so a
-word decoded past the refusal costs nothing measurable here; the cost of a batch shows up only when
-the run gets out of that entry and starts translating bodies it had not reached.
+Four engine batches have landed since the first baseline and the numbers have not moved: `4761edf`
+measured 5.0 / 69.2 / 20.0, `718a18c` 5.0 / 71.1 / 20.9, `eed05d3` the same as `718a18c`, and
+`5a87ccc` 5.3 / 70.6 / 19.5 - all with the same counts. The reason is the `entries` count. The run
+never leaves its first entry into the engine, so a word decoded past the refusal costs nothing
+measurable here; the cost of a batch shows up only when the run gets out of that entry and starts
+translating bodies it had not reached.
 
 `entries` counts the emulator's own entries into the engine - once for the process and once for every
 supervisor call it came back from - and is not a count of translated blocks entered. A unit chains
