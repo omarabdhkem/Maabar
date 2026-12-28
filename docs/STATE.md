@@ -1,7 +1,7 @@
-# State, 28 December 2026, 09:52 EET
+# State, 28 December 2026, 09:56 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `22bc75f`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `fe00b1b`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `22bc75f`,
-  pinning the engine at `26357b3`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `fe00b1b`,
+  pinning the engine at `e4b99da`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -184,7 +184,20 @@ That word occurs once in the image and its class is bits 31..21 = `11010101000`.
 data-processing walls before it, this is a write to a system register - the guest setting its own
 thread pointer - and the engine's context already carries a thread pointer that the emulator fills
 at entry. So the fix is not a decode but a decision about state: accept the write, keep it where the
-context keeps the thread pointer, and return what the guest last wrote when the read form comes. Census at this head: 4263 bodies, 74230 words, 2681 refused
+context keeps the thread pointer, and return what the guest last wrote when the read form comes.
+
+`e4b99da` does that, and the run reaches libc's init and stops on a call the emulator did not know:
+
+```text
+maabar: unimplemented supervisor call 96 at svc #0 in __init_tp+0x1c at 0x25e4c4
+```
+
+96 is `set_tid_address` in the asm-generic table this ABI uses. The table had 218, which is
+`set_tid_address` on x86_64 and `request_key` here, and the fixture carried the same wrong number, so
+the table and the fixture agreed with each other and disagreed with the guest - a test that could not
+fail. It is fixed at `fe00b1b`: 96 answers, 218 refuses by number, and two unit tests pin both. With
+it the run answers its first supervisor call (`entries=2 syscalls=1 translations=9`) and stops on an
+indirect branch, `BR` through X16 at code offset 36, which is the engine's to carry. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -201,11 +214,12 @@ and 5971 (8.04%) at `faee369`.
 
 ## Waiting on the engine
 
-The thread-pointer write at `0x265270` - see the wall above. It is the one thing between this
-emulator and the first bytes out of a real image: the run gets no further than its first entry into
-the engine until that word decodes, and it meets it in `__set_thread_area`, which musl runs before
-anything that touches thread-local storage. It is one instruction, it occurs once in the image, and
-the state it writes already exists in the engine's context.
+The indirect branch - see the wall above. The run now answers a supervisor call and stops on `BR`
+through X16 at code offset 36, which the engine refuses the way it refuses `BLR`. This is the one
+that matters beyond a single form: an indirect branch is how musl and std make tail calls and
+PLT-shaped jumps, so refusing it stops the run wherever the first one appears, whatever else lands.
+There are 8 `br x16` words in the executable segments and translating any single body on its own
+refuses none of them, so the refusal is in the unit path rather than in a body.
 
 The `ADR`, extended-register `ADD` and integer load/store batches are closed. The entry-SP setter
 exists, so the entry block can go back inside the stack when someone spends the hour on it: the
@@ -237,9 +251,10 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 ## How far the real image gets
 
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
-`memset` runs to the end of its loop, `static_init_tls` finishes, and the run stops in
-`__set_thread_area` at `0x265270`, on its first entry into the engine. Four call targets are
-translated before that and no supervisor call is answered. Nothing has printed anything yet.
+`memset` runs to the end of its loop, `static_init_tls` finishes, `__set_thread_area` writes the
+thread pointer, `__init_tp` gets its `set_tid_address` answered - the run's first answered call -
+and the run stops on an indirect branch in a body the engine did not name, at code offset 36. Nine
+call targets are translated and one supervisor call is answered. Nothing has printed anything yet.
 
 ## Not claimed
 
