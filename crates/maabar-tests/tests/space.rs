@@ -367,6 +367,28 @@ fn a_branch_over_a_local_label_reaches_its_target() {
 }
 
 #[test]
+fn a_compare_branch_reaches_an_address_inside_another_body() {
+    // Both widths, because they failed differently before Barzek 4166971: the
+    // 32-bit form was refused with "branch target address ... was not emitted" and
+    // the 64-bit one left through the dispatcher and stopped on a mid-body entry.
+    // The target is four bytes past the start of the body on the other side of a
+    // supervisor call, which is where a conditional branch spanning a syscall lands.
+    for fixture in ["branch_into_body_32", "branch_into_body_64"] {
+        let image = image(fixture);
+        let run = run_image(&image, None, [0; 6]).expect("run");
+        assert_eq!(
+            run.exit,
+            Some(5),
+            "{fixture}: the branch reached its target"
+        );
+        assert_eq!(
+            run.syscalls, 1,
+            "{fixture}: the exit, and nothing before it"
+        );
+    }
+}
+
+#[test]
 fn the_entry_block_hands_the_guest_an_auxiliary_vector_it_can_read() {
     // The values below are what the guest printed after walking the vector
     // itself, not what the loader believes it wrote: the fixture reads `argc`,
