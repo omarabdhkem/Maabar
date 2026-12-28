@@ -85,10 +85,11 @@ Each is the first word the engine refused on that head, with the address it was 
 | `718a18c` | `0x264bc0` | `0x7a402820` | data processing (register), class `01111010010` |
 | `eed05d3` | `0x264bc0` | `0x7a402820` | the same word at the same address as `718a18c` |
 | `5a87ccc` | `0x264bf4` | `0xd50b7423` | branch, exception or system, class `11010101000` |
+| `5dc0be3` | `0x264c1c` | `0xad820060` | loads and stores, class `10101101100` - the only word in it |
 
 ## What is left, by size
 
-At the census on `5a87ccc`: 4263 bodies, 74230 words, 2681 refused (3.61%), 1496 distinct words, 110
+At the census on `5dc0be3`: 4263 bodies, 74230 words, 2680 refused (3.61%), 1495 distinct words, 110
 classes. The twelve largest classes account for 1439 of the refused words:
 
 ```text
@@ -109,11 +110,10 @@ classes. The twelve largest classes account for 1439 of the refused words:
 Two classes the run met on its way are gone from that list: `10101101000` (the 128-bit pair, 272
 words at `1fc66ae`) and `01111010010` (the register data-processing class, 103 words at `718a18c`).
 
-The word the run stops on now is not the largest class by any measure. Its class, `11010101000`,
-holds 1078 words in the executable segments in 11 distinct values, and 1000 of those are
-`0xd503201f`, which decodes - the run steps over one at `0x264bec`. The census counts 72 refused
-words in the class, so the missing form is one of the ten rare values, and `0xd50b7423` appears
-exactly once in the image.
+The word the run stops on now is the smallest wall this image can present: class `10101101100`
+holds exactly one word in the executable segments, `0xad820060`, and it appears once, at `0x264c1c`.
+It is the indexed form of the pair whose offset form decodes two instructions earlier, `0xad010060`
+at `0x264c18`.
 
 The print path itself is cheap: `main`, `lang_start_internal`, the stdio impl and `write` hold about
 thirty refused words between them. The heavy functions reachable from `main` are
