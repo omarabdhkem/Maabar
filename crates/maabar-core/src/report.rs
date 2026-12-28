@@ -7,6 +7,70 @@
 
 use std::fmt;
 
+use translation_core::arm64::ExceptionKind;
+
+/// One exception instruction the guest executed, named by symbol when the
+/// emulator can attribute it.
+///
+/// The engine reports the kind and the immediate and leaves the register file
+/// as it stood. It does not report the address of the instruction, so the
+/// emulator matches the encoding back against its own bodies: exact when the
+/// word appears once in the image, ambiguous when it appears more than once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exception {
+    /// Which exception instruction was executed.
+    pub kind: ExceptionKind,
+    /// The 16-bit immediate the instruction carried.
+    pub immediate: u16,
+    /// Symbol of the body the emulator attributed the instruction to, when it
+    /// could.
+    pub symbol: Option<String>,
+    /// Guest address of the instruction, when the attribution was unique.
+    pub address: Option<u64>,
+    /// Every body that carries the same word, when more than one does.
+    pub candidates: Vec<String>,
+}
+
+impl Exception {
+    /// Whether more than one body carries this exception word.
+    #[must_use]
+    pub fn is_ambiguous(&self) -> bool {
+        self.candidates.len() > 1
+    }
+
+    /// The mnemonic of the instruction, as the architecture spells it.
+    #[must_use]
+    pub fn mnemonic(&self) -> &'static str {
+        match self.kind {
+            ExceptionKind::SupervisorCall => "svc",
+            ExceptionKind::Breakpoint => "brk",
+            ExceptionKind::Halt => "hlt",
+        }
+    }
+
+    /// The word this instruction is encoded as, immediate included.
+    #[must_use]
+    pub fn word(&self) -> u32 {
+        let base = match self.kind {
+            ExceptionKind::SupervisorCall => 0xd400_0001u32,
+            ExceptionKind::Breakpoint => 0xd420_0000,
+            ExceptionKind::Halt => 0xd440_0000,
+        };
+        base | (u32::from(self.immediate) << 5)
+    }
+}
+
+impl fmt::Display for Exception {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} #{}", self.mnemonic(), self.immediate)?;
+        match (&self.symbol, self.address) {
+            (Some(symbol), Some(address)) => write!(formatter, " in {symbol} at 0x{address:x}"),
+            (Some(symbol), None) => write!(formatter, " in {symbol}, address not unique"),
+            _ => write!(formatter, ", not attributed to a body"),
+        }
+    }
+}
+
 /// One refused instruction, named by symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {

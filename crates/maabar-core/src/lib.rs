@@ -25,7 +25,7 @@ pub use entry::{
 };
 pub use error::MaabarError;
 pub use exec::{run_image, run_image_with_budget, Backend, GuestFault, Run};
-pub use report::Refusal;
+pub use report::{Exception, Refusal};
 pub use space::{
     AddressSpace, Layout, Region, RegionKind, TlsBlock, ENGINE_REGION_LIMIT, PAGE_SIZE, STACK_SIZE,
 };
