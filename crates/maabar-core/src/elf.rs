@@ -360,6 +360,8 @@ impl Image {
     /// Returns [`ElfError::BadHeader`] when a symbol range falls outside the
     /// segment that contains it.
     pub fn function_bodies(&self) -> Result<Vec<FunctionBody>, ElfError> {
+        // Every address a symbol starts at, which is where a body must stop if
+        // the symbol before it declares a size that runs past it.
         let mut starts: Vec<u64> = self
             .symbols
             .iter()
@@ -369,12 +371,20 @@ impl Image {
         starts.sort_unstable();
         starts.dedup();
 
+        // One body per address: a folded generic instantiation leaves several
+        // function symbols at the same address with the same size, and they are
+        // one body of code, not several. The first in symbol-table order names
+        // it.
+        let mut seen: Vec<u64> = Vec::new();
         let mut bodies = Vec::new();
         for symbol in self
             .symbols
             .iter()
             .filter(|symbol| symbol.defined && symbol.is_function && symbol.value != 0)
         {
+            if seen.contains(&symbol.value) {
+                continue;
+            }
             let Some(segment) = self
                 .segments
                 .iter()
@@ -383,16 +393,22 @@ impl Image {
                 continue;
             };
             let segment_end = segment.vaddr + segment.bytes.len() as u64;
-            let next_symbol = starts
+            // Where the next body begins. A declared size past that point is a
+            // size that disagrees with the symbol table's own addresses, and the
+            // next address wins: bodies that overlap cannot both go into the
+            // engine's code map, and the address is the fact the linker got
+            // right.
+            let next_start = starts
                 .iter()
                 .copied()
                 .find(|start| *start > symbol.value)
-                .unwrap_or(segment_end);
+                .unwrap_or(segment_end)
+                .min(segment_end);
             let declared_end = symbol
                 .value
                 .checked_add(symbol.size)
                 .filter(|end| *end > symbol.value && *end <= segment_end);
-            let end = declared_end.unwrap_or(next_symbol.min(segment_end));
+            let end = declared_end.map_or(next_start, |end| end.min(next_start));
             if end <= symbol.value {
                 continue;
             }
@@ -405,6 +421,7 @@ impl Image {
                     field: "sh_offset",
                 })?
                 .to_vec();
+            seen.push(symbol.value);
             bodies.push(FunctionBody {
                 name: symbol.name.clone(),
                 address: symbol.value,

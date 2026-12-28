@@ -97,3 +97,72 @@ pub fn elf(entry: u64, loads: &[Load<'_>], tls: Option<&Load<'_>>) -> Vec<u8> {
     }
     bytes
 }
+
+/// A function symbol for [`elf_with_symbols`].
+pub struct Sym<'a> {
+    pub name: &'a str,
+    pub value: u64,
+    pub size: u64,
+}
+
+/// Assemble an ELF64 AArch64 executable with a static symbol table.
+///
+/// The sections are the three the loader reads: the code, `.symtab` and the
+/// string table it links to. Section names are left empty because the loader
+/// reads them by type and index, not by name.
+pub fn elf_with_symbols(
+    entry: u64,
+    loads: &[Load<'_>],
+    symbols: &[Sym<'_>],
+) -> Vec<u8> {
+    let mut bytes = elf(entry, loads, None);
+    let align = |value: usize, to: usize| value.div_ceil(to) * to;
+
+    let symtab_offset = align(bytes.len(), 8);
+    let mut symtab = vec![0u8; 24]; // the null symbol comes first
+    let mut strtab = vec![0u8];
+    for symbol in symbols {
+        let name_offset = strtab.len() as u32;
+        strtab.extend_from_slice(symbol.name.as_bytes());
+        strtab.push(0);
+        let mut record = vec![0u8; 24];
+        record[0..4].copy_from_slice(&name_offset.to_le_bytes());
+        record[4] = 0x12; // STB_GLOBAL | STT_FUNC
+        record[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx: the code
+        record[8..16].copy_from_slice(&symbol.value.to_le_bytes());
+        record[16..24].copy_from_slice(&symbol.size.to_le_bytes());
+        symtab.extend_from_slice(&record);
+    }
+    bytes.resize(symtab_offset, 0);
+    bytes.extend_from_slice(&symtab);
+    let strtab_offset = bytes.len();
+    bytes.extend_from_slice(&strtab);
+
+    let shoff = align(bytes.len(), 8);
+    bytes.resize(shoff, 0);
+    let mut push_section = |kind: u32, flags: u64, address: u64, offset: u64, size: u64, link: u32, entsize: u64| {
+        let mut header = vec![0u8; 64];
+        header[4..8].copy_from_slice(&kind.to_le_bytes());
+        header[8..16].copy_from_slice(&flags.to_le_bytes());
+        header[16..24].copy_from_slice(&address.to_le_bytes());
+        header[24..32].copy_from_slice(&offset.to_le_bytes());
+        header[32..40].copy_from_slice(&size.to_le_bytes());
+        header[40..44].copy_from_slice(&link.to_le_bytes());
+        header[56..64].copy_from_slice(&entsize.to_le_bytes());
+        bytes.extend_from_slice(&header);
+    };
+    let code = loads
+        .iter()
+        .find(|load| load.flags & PF_X != 0)
+        .expect("a code segment");
+    push_section(0, 0, 0, 0, 0, 0, 0); // SHT_NULL
+    push_section(1, 0x6, code.vaddr, code.offset, code.file_bytes.len() as u64, 0, 0); // PROGBITS, AX
+    push_section(2, 0, 0, symtab_offset as u64, symtab.len() as u64, 3, 24); // SYMTAB, link 3
+    push_section(3, 0, 0, strtab_offset as u64, strtab.len() as u64, 0, 0); // STRTAB
+
+    bytes[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+    bytes[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    bytes[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+    bytes[62..64].copy_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+    bytes
+}
