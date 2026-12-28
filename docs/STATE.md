@@ -175,6 +175,15 @@ this refusal: the run prints no `carried range covering it` and no `unit attempt
 The sixteen-body bound is real, and a dozen units at this head carry exactly 16, but a branch into
 a body that was not carried dispatches, so the bound costs dispatches rather than correctness here.
 
+Later pins on this branch, with what each number is evidence for. At `8b7db1e` the run moves twelve
+bytes and stops on `0xb374cf43` at the same body's offset 36 - the bitfield insert form, which the
+engine decodes and refuses on purpose. At `c2a6265` that word lowers, the guest leaves `alloc_slot`
+for `__libc_malloc_impl`, and the run reaches 113 translations, 13 entries and 12 syscalls with
+`out_bytes=0`, then refuses `0x6b140074` (`subs w20, w3, w20`) at `__libc_malloc_impl+0x390`, a
+32-bit ADDS/SUBS the decoder has no arm for. `c2a6265` has a known-wrong path: its BFI half is
+wrong, and the run's word is the BFXIL alias, so 113 is evidence that the insert works on that one
+word and not evidence that the insert is correct.
+
 The debug line that names the entry now reads `refusal during the chain entered at 0x261550`. It
 said `refusal while translating entry 0x261550` before, which read as though that entry were the
 failing unit and sent both this side and the engine owner looking for a carried range in a unit
