@@ -1492,10 +1492,7 @@ mod tests {
     #[test]
     fn an_unaligned_or_empty_unmap_is_refused() {
         let (mut memory, mut process) = setup(b"x");
-        for arguments in [
-            [0x1001, PAGE_SIZE, 0, 0, 0, 0],
-            [0x1000, 0, 0, 0, 0, 0],
-        ] {
+        for arguments in [[0x1001, PAGE_SIZE, 0, 0, 0, 0], [0x1000, 0, 0, 0, 0, 0]] {
             let result = answer(215, &arguments, &mut memory, &mut process);
             assert_eq!(result, Ok(Answer::Return(negated(EINVAL))), "{arguments:?}");
         }
