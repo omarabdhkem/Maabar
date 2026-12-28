@@ -24,5 +24,7 @@ pub use entry::{call_translated, Fault, NativeRun};
 pub use error::MaabarError;
 pub use exec::{run_image, run_image_with_budget, Backend, Run};
 pub use report::Refusal;
-pub use space::{AddressSpace, STACK_SIZE};
+pub use space::{
+    AddressSpace, Layout, Region, RegionKind, ENGINE_REGION_LIMIT, PAGE_SIZE, STACK_SIZE,
+};
 pub use state::GuestState;

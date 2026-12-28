@@ -33,6 +33,54 @@ pub enum MaabarError {
         kind: &'static str,
     },
 
+    /// A loadable segment is larger than one engine region may be.
+    #[error(
+        "loadable segment at 0x{address:x} is {size} byte(s), over the engine's {limit}-byte region limit"
+    )]
+    SegmentTooLarge {
+        /// Segment virtual address.
+        address: u64,
+        /// Segment size in bytes.
+        size: usize,
+        /// The engine's per-region limit.
+        limit: usize,
+    },
+
+    /// A loadable segment reaches the guest stack or the guard page below it.
+    #[error(
+        "loadable segment at 0x{address:x} reaches the guest stack at 0x{stack_base:x} or its guard page"
+    )]
+    SegmentOverlapsStack {
+        /// Segment virtual address.
+        address: u64,
+        /// First address of the guest stack.
+        stack_base: u64,
+    },
+
+    /// The interpreter reported a guest memory access outside every mapped
+    /// region. The interpreter cannot leave a guest state behind when it stops
+    /// this way, so the fault is reported as an error carrying the address and
+    /// the width the engine measured.
+    #[error("guest fault at 0x{address:x}, {width} byte(s)")]
+    GuestMemoryFault {
+        /// Guest address of the access that faulted.
+        address: u64,
+        /// Width of the access in bytes.
+        width: usize,
+    },
+
+    /// Neither engine backend accepts a body, so the emulator can name the body
+    /// but cannot run it.
+    #[error("{symbol} refused by the engine at 0x{guest_address:x}: {error}")]
+    Refused {
+        /// Symbol of the body the refusal was attributed to.
+        symbol: String,
+        /// Guest address of the refused instruction.
+        guest_address: u64,
+        /// The engine's own refusal.
+        error: translation_core::TranslationError,
+    },
+
     /// The host refused to seal the translated code as executable.
     #[error("executable memory: {0}")]
     ExecutableMemory(#[from] std::io::Error),
