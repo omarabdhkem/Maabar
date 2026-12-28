@@ -1,0 +1,11 @@
+# What a kernel implementation does with the same image, recorded so the run has
+# something to be right or wrong about rather than only consistent with itself.
+#
+# Implementation: qemu-aarch64 7.2.0, from multiarch/qemu-user-static release
+# v7.2.0-1, https://github.com/multiarch/qemu-user-static/releases/download/v7.2.0-1/qemu-aarch64-static.tar.gz
+# That is the release the engine's CI pins for its randomized corpus, so a run
+# compared against this file and the corpus are judged by the same implementation.
+# Measured 29 December 2026; stable across repeated runs and unchanged by argv and
+# environment.
+stdout=68656c6c6f2035350a
+exit=3

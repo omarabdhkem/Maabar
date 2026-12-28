@@ -118,6 +118,53 @@ fn compare(name: &str, path: &Path, required: bool) {
     }
 }
 
+/// What a kernel implementation does with the same image: the correctness
+/// check, separate from the consistency check above it.
+///
+/// The two are reported apart on purpose. A run that changes our behaviour and
+/// our record together looks green on consistency while the number stays wrong,
+/// which is exactly what happened before the `extr` fix: the record said 27
+/// because we said 27.
+#[test]
+fn the_real_image_matches_what_a_kernel_does() {
+    let path = image_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        eprintln!(
+            "no image at {}: the kernel comparison was not made",
+            path.display()
+        );
+        return;
+    };
+    let image = Image::parse(&bytes).expect("the image parses");
+    let run = run_image(&image, None, [0; 6]).expect("the image runs to its own exit");
+
+    let truth = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("golden")
+        .join("hello_aarch64.ground-truth.txt");
+    let text = std::fs::read_to_string(&truth)
+        .unwrap_or_else(|error| panic!("read {}: {error}", truth.display()));
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("{} has no {name}= line", truth.display()))
+            .to_owned()
+    };
+    let expected_stdout = field("stdout");
+    let expected_exit = field("exit");
+
+    assert_eq!(
+        hex(&run.stdout),
+        expected_stdout,
+        "the bytes differ from what the kernel writes for the same image"
+    );
+    assert_eq!(
+        run.exit
+            .map_or_else(|| "none".to_owned(), |status| status.to_string()),
+        expected_exit,
+        "the exit status differs from what the kernel gives for the same image"
+    );
+}
+
 /// The image in this repository, compared wherever the suite runs.
 #[test]
 fn the_minimal_image_still_does_what_its_record_says() {

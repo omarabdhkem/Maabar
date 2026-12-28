@@ -1,10 +1,10 @@
 steps=3552
-translations=219
+translations=212
 entries=15
 syscalls=15
 exit=3
 fault=supervisor-call
-stdout=68656c6c6f2032370a
+stdout=68656c6c6f2035350a
 stderr=
 call=96(0x28f998,0x2,0x30,0xe7,0x27d1f0,0x290418)->0x1
 call=73(0x7ffefffffea0,0x3,0x7ffefffffe60,0x0,0x8,0x0)->0x0
