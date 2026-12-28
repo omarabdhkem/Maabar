@@ -201,7 +201,11 @@ pub fn run_image_with_slots(
         thread_pointer,
         exception: 0,
     };
-    let x0 = runtime.call(entry_address, &mut context);
+    runtime.call(entry_address, &mut context);
+    // The guest's X0, not the runtime's return value: a chain that leaves on a
+    // fault returns zero there, while the guest's own register still holds what
+    // it had when the instruction stopped it.
+    let x0 = context.registers[0];
     let state = GuestState {
         registers: context.registers,
         sp: context.sp,
