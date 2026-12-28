@@ -86,6 +86,7 @@ Each is the first word the engine refused on that head, with the address it was 
 | `eed05d3` | `0x264bc0` | `0x7a402820` | the same word at the same address as `718a18c` |
 | `5a87ccc` | `0x264bf4` | `0xd50b7423` | branch, exception or system, class `11010101000` |
 | `5dc0be3` | `0x264c1c` | `0xad820060` | loads and stores, class `10101101100` - the only word in it |
+| `3df0c98` | `0x25e6b0` | `0xcb0103e1` | `static_init_tls`, register X31 where it means the stack pointer |
 
 ## What is left, by size
 

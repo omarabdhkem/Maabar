@@ -1,7 +1,7 @@
-# State, 28 December 2026, 09:39 EET
+# State, 28 December 2026, 09:50 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `b6eff59`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `9777c0a`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `b6eff59`,
-  pinning the engine at `5dc0be3`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `9777c0a`,
+  pinning the engine at `3df0c98`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -156,7 +156,22 @@ That word is the only member of its class, bits 31..21 = `10101101100`, in the w
 one site. It is the indexed form of a pair the engine already carries in its offset form, and the
 image shows both two instructions apart - `0x264c18` is `0xad010060`, the offset form, which decodes,
 and `0x264c24` is the loop's backward branch. The mnemonic is not named from memory anywhere here:
-there is no AArch64 disassembler in this environment. Census at this head: 4263 bodies, 74230 words, 2681 refused
+there is no AArch64 disassembler in this environment.
+
+`3df0c98` lowers the indexed form and the run leaves `memset` altogether: two more call targets are
+translated (4 -> 6) and the run stops in musl's thread-local-storage init instead:
+
+```text
+maabar: an instruction at offset 248 in a body the engine did not name: unsupported ARM64 register X31 at code offset 248
+```
+
+The body is `static_init_tls`, at `0x25e5b8`, and offset 248 puts the word at `0x25e6b0`:
+`0xcb0103e1`, bits 4..0 = 1, bits 9..5 = 31, bits 20..16 = 1, bit 21 = 0, bits 28..24 = `01011` - the
+ADD/SUB shifted-register form, in which `Rn = 31` is the stack pointer. The engine's arm for that
+form checks `rd`, `rn` and `rm` with `check_registers`, which accepts only 0..30, so it refuses the
+stack pointer; `check_gpr_or_sp` sits in the same file and accepts it. Finding it took a search rather
+than a report: 222 bodies are at least 252 bytes long, and exactly one of their words at +248 is
+refused for a register, which is how the site was pinned. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -173,11 +188,11 @@ and 5971 (8.04%) at `faee369`.
 
 ## Waiting on the engine
 
-The one word at `0x264c1c` - see the wall above. It is the one thing between this emulator and the
-first bytes out of a real image: the run gets no further than its first entry into the engine until
-that word decodes, and it meets it inside a loop in `memset`, before any supervisor call is answered.
-It is a single form at a single site - the only word of its class in the image - and the word after
-it is a branch the engine already lowers. Everything else in the census can wait behind it.
+The stack pointer in the ADD/SUB shifted-register form, at `0x25e6b0` - see the wall above. It is
+the one thing between this emulator and the first bytes out of a real image: the run gets no further
+than its first entry into the engine until that word decodes, and it meets it in `static_init_tls`
+before any supervisor call is answered. The register is the stack pointer, the file already has the
+check that accepts it, and the site is one instruction.
 
 The `ADR`, extended-register `ADD` and integer load/store batches are closed. The entry-SP setter
 exists, so the entry block can go back inside the stack when someone spends the hour on it: the
@@ -209,8 +224,9 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 ## How far the real image gets
 
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
-and the run stops in `memset` at `0x264c1c`, on its first entry into the engine. Four call targets
-are translated before that and no supervisor call is answered. Nothing has printed anything yet.
+`memset` runs to the end of its loop, and the run stops in `static_init_tls` at `0x25e6b0`, on its
+first entry into the engine. Six call targets are translated before that and no supervisor call is
+answered. Nothing has printed anything yet.
 
 ## Not claimed
 
