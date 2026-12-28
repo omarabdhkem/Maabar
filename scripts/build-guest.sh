@@ -9,14 +9,15 @@ target=aarch64-unknown-none
 out=${1:-guest/bin}
 mkdir -p "$out"
 
-for name in sum_bl sum_blr store_data store_bss spill_stack fault_store; do
+for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer; do
     extra=""
     case "$name" in
-        # The two fixtures with a writable section keep it by asking lld not to
-        # garbage-collect sections. rustc passes --gc-sections by default, and
-        # nothing in .text references the section, so without this the linker
-        # drops it and the fixture has no data segment to store into.
-        store_data|store_bss) extra="-C link-arg=--no-gc-sections" ;;
+        # The fixtures with a section nothing in .text references keep it by
+        # asking lld not to garbage-collect sections. rustc passes
+        # --gc-sections by default, so without this the linker drops the
+        # section and the fixture has no data segment to store into, or no
+        # thread-local storage to initialise.
+        store_data|store_bss|tls_read|thread_pointer) extra="-C link-arg=--no-gc-sections" ;;
     esac
     rustc \
         --target "$target" \
