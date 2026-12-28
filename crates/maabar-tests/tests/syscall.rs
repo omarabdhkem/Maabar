@@ -86,8 +86,8 @@ fn a_halt_is_reported_with_its_own_kind() {
 
 #[test]
 fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
-    let image = Image::parse(&guest("refused_simd")).expect("parse");
-    let error = run_image(&image, None, [0; 6]).expect_err("a SIMD load is not decoded");
+    let image = Image::parse(&guest("refused_word")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("UDF #0 is never a valid instruction");
     match error {
         MaabarError::Refused {
             symbol,
@@ -100,7 +100,7 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
                 matches!(
                     error,
                     TranslationError::UnsupportedInstruction {
-                        word: 0x3dc0_0000,
+                        word: 0x0000_0000,
                         offset: 0
                     }
                 ),
