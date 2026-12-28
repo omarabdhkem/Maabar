@@ -182,8 +182,11 @@ for `__libc_malloc_impl`, and the run reaches 113 translations, 13 entries and 1
 `out_bytes=0`, then refuses `0x6b140074` (`subs w20, w3, w20`) at `__libc_malloc_impl+0x390`, a
 32-bit ADDS/SUBS the decoder has no arm for. `c2a6265` has a known-wrong path: its BFI half is
 wrong, and the run's word is BFI - immr 52, imms 51, so lsb 12 and width 40 - which is the wrong
-half, so 113 is evidence that the guest moved and nothing crashed, not evidence that its values were
-right.
+half, so 113 at that pin is evidence that the guest moved and nothing crashed, not evidence that its
+values were right. At `e4ce4bb`, the engine's amended insert, merged as main `db86a52`, the run
+reproduces that position byte for byte: 113 translations, 13 entries, 12 syscalls, `out_bytes=0`,
+the same refusal at `__libc_malloc_impl+0x390`. That position is therefore the baseline - it was
+reached through an insert that is right for the word it passed through (BFI, immr 52, imms 51).
 
 The debug line that names the entry now reads `refusal during the chain entered at 0x261550`. It
 said `refusal while translating entry 0x261550` before, which read as though that entry were the
