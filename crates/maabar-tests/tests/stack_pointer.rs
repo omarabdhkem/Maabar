@@ -175,7 +175,6 @@ const CAS_ZERO_REG_STORE: [u32; 8] = [
 ];
 
 #[test]
-#[ignore = "red on engine 0f7b102: a load-exclusive is decoded as a compare-and-swap with Rs = 31, and the lowering writes the frame's SP slot; un-ignore when the engine fix lands"]
 fn a_load_exclusive_word_does_not_move_the_stack_pointer() {
     // Two engine faults meet in this one word: the decode mask takes `ldxr x0, [x2]` for a
     // compare-and-swap, and the lowering then reads and writes `Rs = 31` through
@@ -194,7 +193,6 @@ fn a_load_exclusive_word_does_not_move_the_stack_pointer() {
 }
 
 #[test]
-#[ignore = "red on engine 0f7b102: a load-exclusive is decoded as a compare-and-swap with Rs = 31, and the lowering writes the frame's SP slot; un-ignore when the engine fix lands"]
 fn the_store_that_follows_stores_and_leaves_the_stack_pointer() {
     let (image, entry_sp) = image(&CAS_ZERO_REG_STORE);
     let run = run_image_observed(&image, None, [0; 6], &[], None, &[SLOT]).expect("run");

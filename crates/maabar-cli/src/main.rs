@@ -175,6 +175,30 @@ fn main() -> ExitCode {
                     "bodies={bodies} translations={translations} entries={engine_entries} syscalls={syscalls}"
                 );
             }
+            // The same shape as the summary a finished run prints, so a refused run is
+            // read the same way: what stopped it, where, and how far it got. Steps and
+            // the guest's bytes are unknown here - a refused run never returned - and
+            // the line says so rather than leaving them out.
+            if let MaabarError::Refused {
+                refusal,
+                translations,
+                engine_entries,
+                syscalls,
+                ..
+            } = &error
+            {
+                let word = refusal
+                    .word
+                    .map_or_else(|| "none".to_owned(), |word| format!("0x{word:08x}"));
+                let guest = refusal.address.map_or_else(
+                    || "none".to_owned(),
+                    |address| format!("0x{:x}", address + refusal.offset as u64),
+                );
+                let symbol = refusal.symbol.as_deref().unwrap_or("unknown");
+                eprintln!(
+                    "summary exit=none fault=Refused word={word} guest={guest} symbol={symbol} steps=unknown translations={translations} entries={engine_entries} syscalls={syscalls} out_bytes=unknown err_bytes=unknown"
+                );
+            }
             return fail(&format!("{error}"));
         }
     };

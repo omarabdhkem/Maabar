@@ -14,32 +14,32 @@ It is not in this repository because it is five megabytes of somebody else's lib
 is read out of the file itself - its symbol table, its words and the census - not from memory of what
 libc does.
 
-## Status, 28 December 2026, at commit f450781, engine `0f7b102`
+## Status, 28 December 2026, at commit `626edcc` pinned, engine `626edcc`
 
-The image does not print yet. It does not reach `write`: it stops earlier, in the startup code, with a
-guest fault. Everything here was measured on the head named above and belongs to it.
+The image does not print yet, and it no longer stops on the atomic. Everything here was measured on the
+head named above and belongs to it.
 
-The run answers one supervisor call (`set_tid_address`, 96), executes 647 steps across sixteen
-translated bodies and two entries into the engine, and then faults on a data access at guest address
-`0x40` with the stack pointer at zero. The word that faults is `str x8, [sp, #64]` at `0x240c80`; two
-words earlier, `add x26, sp, #48` at `0x240c70` leaves `x26 = 0x30`, which is what a zero stack pointer
-gives, so the stack pointer was already zero when that body was entered.
+The run answers one supervisor call (`set_tid_address`, 96), and now stops on a refusal rather than a
+fault: `0x9b257cc5` at `0x261700`, in the body the code map names `poll`, is a multiply-add the engine
+does not lower. The stack pointer is no longer zeroed on the way there - the word that did it,
+`0xc85f7c40` at `0x26d0d0`, is `ldxr x0, [x2]` and is executed by this head without touching SP.
 
-The open question is engine-side and has one shape: the stack pointer goes from `0x7ffefffffe70` to
-zero across the return from the atomic helper at `0x26d0b8` and the dispatcher's entry into the code
-after its call, at `0x240c58`. That helper writes no stack pointer word of its own, and a controlled
-test of its compare-and-swap word leaves the stack pointer unchanged, so no guest instruction moves it.
-The engine is being fixed for that; nothing on this side can, and nothing on this side should try.
+One caveat on this stopping point, and it is not cosmetic: the engine's mask for `CompareAndSwap` still
+does not look at bits 23:21, so `0x26d0d0` is still executed as a compare-and-swap rather than as a
+load-exclusive, and `0x26d0dc` still runs as one rather than as `stxr`. The run gets past the atomic, but
+what it executed there is not yet what the guest wrote. So `0x261700` is where this head stops; it is not
+yet established as the guest's own path.
 
-The harness reports each run as one line that can be used to disbelieve it:
+Each run prints one line that can be used to disbelieve it:
 
 ```
-summary exit=none fault=GuestFault fault_address=0x40 steps=647 translations=16 entries=2 syscalls=1 out_bytes=0 err_bytes=0
+summary exit=none fault=Refused word=0x9b257cc5 guest=0x261700 symbol=poll steps=unknown translations=16 entries=2 syscalls=1 out_bytes=unknown err_bytes=unknown
 ```
 
-A run that never reached `exit` is not a success: the command exits 1 and says so. Guest stdout and
-guest stderr are counted separately and go to the host's own streams, so `out_bytes` is standard
-output only and says nothing about standard error.
+A finished run prints the same fields with its own numbers: `exit` or `exit=none` with the fault kind,
+the fault address, steps, translations, entries, syscalls, and the bytes on each stream separately. A run
+that never reached `exit` is not a success - the command exits 1 and says so. Guest stdout and guest
+stderr are counted separately and go to the host's own streams, so `out_bytes` is standard output only.
 
 ## Where the print actually goes
 
