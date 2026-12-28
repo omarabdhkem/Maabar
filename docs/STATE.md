@@ -33,6 +33,12 @@ README.
 from the first page after the image; an anonymous mapping grows down from the page below the thread
 block. Everything else refuses by number.
 
+**The output path is proven end to end.** A guest's `write` and `writev` bytes go to the host's own
+stdout and stderr; the emulator's report goes to stderr, so `maabar image > out` gives exactly what
+the guest wrote. `scripts/prove-output.sh` checks two fixtures byte for byte: `write_hello` prints
+`hello\n`, and `writev_regions` prints `helloworld\n` from a vector whose two buffers sit in the
+code region and the data region, which the loader maps separately.
+
 **The anomaly is closed.** It was the engine's: nothing cleared the previous fault when a run
 started, so a resumed body left at its first memory access because the context still carried the
 fault from the call just answered. Barzek #240, `821e798`, clears `fault`, `exception`,

@@ -30,6 +30,18 @@ fn a_guest_continues_with_the_answer_each_call_returned() {
 }
 
 #[test]
+fn writev_assembles_buffers_that_live_in_two_different_regions() {
+    // The vector names "hello" in the image's code region and "world\n" in its
+    // data region, which the loader maps separately. A writev that assumed one
+    // contiguous image would read the second buffer from the wrong place.
+    let image = Image::parse(&guest("writev_regions")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.stdout, b"helloworld\n", "both buffers, in order");
+    assert_eq!(run.syscalls, 2, "the writev and the exit");
+    assert_eq!(run.exit, Some(11), "the low byte of what writev returned");
+}
+
+#[test]
 fn a_call_the_table_does_not_hold_still_refuses_by_number() {
     // `read` is not in the table, and the refusal names it rather than returning a
     // zero the guest would act on.

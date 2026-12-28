@@ -138,41 +138,44 @@ fn main() -> ExitCode {
         Ok(run) => run,
         Err(error) => return fail(&format!("{error}")),
     };
-    println!(
+    // The guest's bytes go to the host's own streams and nothing else does, so
+    // `maabar image > out` gives exactly what the guest wrote. Everything the
+    // emulator says about the run goes to stderr.
+    use std::io::Write as _;
+    if !run.stdout.is_empty() {
+        let _ = std::io::stdout().write_all(&run.stdout);
+        let _ = std::io::stdout().flush();
+    }
+    if !run.stderr.is_empty() {
+        let _ = std::io::stderr().write_all(&run.stderr);
+        let _ = std::io::stderr().flush();
+    }
+    eprintln!(
         "entry {} at 0x{:x}, code map of {} bodies: {}",
         run.entry,
         run.entry_address,
         run.bodies.len(),
         run.bodies.join(", ")
     );
-    println!(
+    eprintln!(
         "runtime translated {} target(s), fault {:?}",
         run.translations, run.fault
     );
     if let Some(exception) = &run.exception {
-        println!("exception: {exception}");
+        eprintln!("exception: {exception}");
     }
     if let Some(fault) = run.guest_fault {
-        println!("{fault}");
+        eprintln!("{fault}");
     } else if run.fault == Fault::GuestFault {
-        println!("guest fault, address not located");
+        eprintln!("guest fault, address not located");
     }
-    println!("x0 = {}", run.x0);
+    eprintln!("x0 = {}", run.x0);
     if run.syscalls > 0 {
-        println!("syscalls answered: {}", run.syscalls);
-    }
-    for (name, bytes) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
-        if bytes.is_empty() {
-            continue;
-        }
-        match std::str::from_utf8(bytes) {
-            Ok(text) => println!("{name}: {text:?}"),
-            Err(_) => println!("{name}: {} byte(s), not text", bytes.len()),
-        }
+        eprintln!("syscalls answered: {}", run.syscalls);
     }
     match run.exit {
         Some(status) => {
-            println!("exit {status}");
+            eprintln!("exit {status}");
             ExitCode::from(status)
         }
         None => ExitCode::SUCCESS,
