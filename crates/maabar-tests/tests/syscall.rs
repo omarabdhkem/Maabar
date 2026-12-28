@@ -126,33 +126,13 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
 }
 
 #[test]
-fn a_register_refusal_names_no_body_it_cannot_know() {
-    // `add xzr, x0, x1` puts register 31 in `Rd`. The engine lowers the add and then
-    // refuses the register, and its error carries the offset and the register and no
-    // word. An offset alone matches every body long enough to hold it, so no body can
-    // be identified - on the 5.1 MB image that used to report the first such body as
-    // if it were the one the refusal was in, which sent a reader to the wrong
-    // function. The report says the offset and stops there.
+fn a_register_fixture_now_decodes_and_runs() {
+    // This fixture's word was refused as `UnsupportedRegister { register: 31 }`
+    // until the engine took a field of 31 as the zero register on all three
+    // operands. The refusal it used to pin is gone with the gap, so what it pins
+    // now is that the word runs; the refusal shape itself is covered by the
+    // attribution unit tests, where a register error can be made directly.
     let image = Image::parse(&guest("refused_register")).expect("parse");
-    let error = run_image(&image, None, [0; 6]).expect_err("X31 is refused");
-    let text = error.to_string();
-    assert!(text.contains("X31"), "{text}");
-    assert!(text.contains("offset 8"), "{text}");
-    assert!(!text.contains("_start"), "no body can be named: {text}");
-    assert!(!text.contains("0x"), "and no address either: {text}");
-    match error {
-        MaabarError::Refused { refusal, error, .. } => {
-            assert_eq!(refusal.symbol, None);
-            assert_eq!(refusal.guest_address(), None);
-            assert_eq!(refusal.register, Some(31));
-            assert!(matches!(
-                error,
-                TranslationError::UnsupportedRegister {
-                    register: 31,
-                    offset: 8
-                }
-            ));
-        }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    let run = run_image(&image, None, [0; 6]).expect("the word decodes now");
+    assert_eq!(run.syscalls, 1, "the fixture makes one supervisor call");
 }

@@ -1251,6 +1251,28 @@ mod attribution_tests {
         );
         assert_eq!(refusal.candidates, vec!["first", "second"]);
     }
+
+    #[test]
+    fn a_register_refusal_names_no_body() {
+        // A register error carries an offset and no word, so no body can be
+        // named: every body long enough to hold four bytes at that offset would
+        // match, and the first of them is not an attribution.
+        let bodies = [body(0x1000, "first", &[0xd503_201f, 0xd503_201f])];
+        let segments = entry_segments(&bodies);
+        let refusal = attribute(
+            &segments,
+            &bodies,
+            0x1000,
+            &TranslationError::UnsupportedRegister {
+                register: 31,
+                offset: 8,
+            },
+        );
+        assert_eq!(refusal.register, Some(31));
+        assert_eq!(refusal.symbol, None);
+        assert_eq!(refusal.address, None);
+        assert!(refusal.candidates.is_empty());
+    }
 }
 
 /// What an interpreter-only run did.
