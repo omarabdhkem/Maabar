@@ -1,7 +1,7 @@
-# State, 28 December 2026, 09:27 EET
+# State, 28 December 2026, 09:37 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `3c12fe1`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `68d0d3e`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `3c12fe1`,
-  pinning the engine at `5a87ccc`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `68d0d3e`,
+  pinning the engine at `452b1ca`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -138,9 +138,15 @@ census calls branch, exception or system. That class is not big and the word is 
 words in the executable segments, 11 distinct, 1000 of them the one that decodes (the run steps over
 one at `0x264bec`), and `0xd50b7423` appears exactly once in the image. The word four past it is a
 backward branch, so this is the loop in `memset` and the body cannot finish until the word decodes.
-`eed05d3` (Q LDR/STR) never moved this wall because the image's path does not need that form. The
-mnemonic is not named here: there is no AArch64 disassembler in this environment, and a mnemonic
-written from memory is not evidence. Census at this head: 4263 bodies, 74230 words, 2681 refused
+`eed05d3` (Q LDR/STR) never moved this wall because the image's path does not need that form, and
+`452b1ca` does not either: it lowers `DC ZVA` - the name comes from the engine's own decoder comment,
+not from a disassembler - but its pattern is `word & 0xffff_fc1f == 0xd50b_7400`, which clears bits
+9..5 and keeps bits 4..0. `Rt` is bits 4..0, so that pattern accepts only `Rt = 0`, and this image's
+word is the same instruction with `Rt = 3`. The engine's differential test uses `0xd50b7420`,
+`Rt = 0`, which is the one register the mask accepts, so it passes. With the mask on the right field,
+`0xffff_ffe0` against `0xd50b_7420`, both words match: `0xd50b7423 & 0xffffffe0 = 0xd50b7420`.
+The mnemonic is not named from memory anywhere here: there is no AArch64 disassembler in this
+environment. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
