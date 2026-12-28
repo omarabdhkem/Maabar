@@ -32,7 +32,7 @@ README.
 `set_tid_address`, `ioctl`, `prctl`, `mprotect`, `sigaltstack`, `rt_sigaction`, and the descriptor
 and identity calls: `close`, `read`, `dup`, `dup3`, `fcntl`, `fstat`, `newfstatat`, `lseek`, `getcwd`,
 `uname`, `getrlimit`, `prlimit64`, `gettimeofday`, `clock_gettime`, `rt_sigprocmask`,
-`set_robust_list`. The heap grows up from the first page after the image; an anonymous mapping grows
+`set_robust_list`, `ppoll`, `openat` and `readlinkat`. The heap grows up from the first page after the image; an anonymous mapping grows
 down from the page below the thread block. Everything else refuses by number, including `futex`,
 `tgkill`, `munmap` and `mremap`: a futex that returns success in a process with one thread is a lie
 that hides a real concurrency bug, and there is no unmap to promise.
@@ -46,6 +46,19 @@ the ABI and the instruction set, and carries this emulator's own version rather 
 `getrlimit` and `prlimit64` report the stack the loader actually maps, not the host's limit: a guest
 told it has 8 MB and faulting at 64 KB would size a thread's stack wrong. `clock_gettime` and
 `gettimeofday` are the host's clock, and `rt_sigprocmask` keeps the mask and delivers nothing.
+`openat` and `readlinkat` are `ENOENT` for every path, because no path names anything here and handing
+back a descriptor on an invented `/dev/null` would tell the guest it had opened a file it never had.
+`ppoll` reports the readiness this process really has - standard output and standard error writable,
+standard input never readable, a descriptor that is not open `POLLNVAL` - and refuses only the case
+with no answer: nothing ready and an infinite timeout, which cannot be waited out by a process whose
+streams cannot become ready.
+
+**The musl startup path, read off the image.** `__init_libc` calls `ppoll` and `openat`, `__init_tp`
+calls `set_tid_address`, `static_init_tls` calls `mmap`, `abort` calls `rt_sigaction`, `tgkill` and
+`rt_sigprocmask`, `_Exit` calls `exit_group` and `exit`, and `__stdio_write` - the only thing on the
+path that emits the buffered bytes - calls `writev`. No `futex`, `fstat` or `fcntl` is on that path;
+those belong to the Rust runtime's own init. So every call on musl's way from entry to the flush is
+answered here, and `writev` is the call the printing actually goes through.
 
 **A guest's entry stack carries a real auxiliary vector.** `argc`, `argv[0]`, the two terminators,
 then `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, `AT_HWCAP`,
@@ -191,6 +204,18 @@ argument block's `envp` is empty: the emulator does not pass the caller's enviro
 pretend to. The engine reports the kind and the immediate of an exception but not its address, so the
 emulator identifies which supervisor call ran by matching the word and, when several bodies carry it,
 by replaying the chain from the entry state with a marker on each candidate.
+
+**A body cannot be split where the code branches across the split, and that is open.** A resume has to
+enter at the instruction after a supervisor call, and the engine enters only a body start, so bodies
+are split there. A conditional branch whose target lies past such a split then cannot be emitted: with
+bodies starting at every direct branch target the backend refuses it (`branch target address ...
+was not emitted`), and with bodies also ending after every direct branch the fallthrough runs off the
+end of its body and the run stops with a guest fault. A branch to another body's start does work when
+the branch is the last instruction of its own body, so the failing case is narrower than it first
+looked, but it is still ordinary code in a real image. The fix belongs at the engine boundary: an
+entry that accepts an address inside a body for a *resume*, since that address comes from the
+emulator's attribution and not from the guest. Fixture `syscalls_poll` is the reproduction; it builds
+and is not wired into a test until it runs.
 
 Bodies are finer than the image's symbol table - one per function, cut again after every call and
 every exception - because the engine enters only an address the code map names as a body. A branch
