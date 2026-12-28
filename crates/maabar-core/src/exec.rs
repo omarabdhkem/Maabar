@@ -207,10 +207,14 @@ pub struct Run {
     /// one per guest call: a unit carries the callee and the return inside it, so a
     /// chain of three calls can be one entry.
     pub trace: Vec<translation_core::runtime::TraceEntry>,
-    /// The address the engine reported when the chain left translated code: the
-    /// address the guest branched to that no body starts at, or the end of the body
-    /// a block ran past. It is not a memory address and carries no width, which is
-    /// why it is not a [`GuestFault`].
+    /// The address the engine reported with the guest fault.
+    ///
+    /// Two different events arrive here and the engine's fault code does not tell
+    /// them apart: a branch to an address no body starts at (which is why it is not
+    /// a [`GuestFault`]), and a memory access the guest could not make (which is,
+    /// and carries that access's address). An address outside the image's loadable
+    /// range can only be the second: a branch to an address outside every region is
+    /// the call-target fault, which is a different code.
     pub chain_exit: Option<u64>,
     /// The exception instruction the run stopped on, when it stopped on one.
     pub exception: Option<Exception>,

@@ -303,7 +303,10 @@ fn main() -> ExitCode {
         }
     }
     if let Some(address) = run.chain_exit {
-        eprintln!("the chain left translated code at 0x{address:x}");
+        eprintln!(
+            "the run ended with a guest fault carrying an address: 0x{address:x} \
+             (a branch to an address no body starts at, or a memory access the guest could not make)"
+        );
     }
     for (index, (before, after)) in run.sp_by_entry.iter().enumerate() {
         eprintln!("entry {index}: sp 0x{before:x} -> 0x{after:x}");
