@@ -111,6 +111,31 @@ pub struct Sym<'a> {
 /// string table it links to. Section names are left empty because the loader
 /// reads them by type and index, not by name.
 pub fn elf_with_symbols(entry: u64, loads: &[Load<'_>], symbols: &[Sym<'_>]) -> Vec<u8> {
+    let raw: Vec<RawSym<'_>> = symbols
+        .iter()
+        .map(|symbol| RawSym {
+            name: symbol.name,
+            value: symbol.value,
+            size: symbol.size,
+            info: 0x12, // STB_GLOBAL | STT_FUNC
+        })
+        .collect();
+    elf_with_raw_symbols(entry, loads, &raw)
+}
+
+/// One symbol record with its own `st_info`, for the shapes a linker emits that
+/// [`Sym`] cannot: a local label is `STT_NOTYPE` with a zero size, and it must
+/// not cut the function it sits inside.
+pub struct RawSym<'a> {
+    pub name: &'a str,
+    pub value: u64,
+    pub size: u64,
+    pub info: u8,
+}
+
+/// Assemble an ELF64 AArch64 executable with a static symbol table whose records
+/// carry the `st_info` the caller chose.
+pub fn elf_with_raw_symbols(entry: u64, loads: &[Load<'_>], symbols: &[RawSym<'_>]) -> Vec<u8> {
     let mut bytes = elf(entry, loads, None);
     let align = |value: usize, to: usize| value.div_ceil(to) * to;
 
@@ -123,7 +148,7 @@ pub fn elf_with_symbols(entry: u64, loads: &[Load<'_>], symbols: &[Sym<'_>]) -> 
         strtab.push(0);
         let mut record = vec![0u8; 24];
         record[0..4].copy_from_slice(&name_offset.to_le_bytes());
-        record[4] = 0x12; // STB_GLOBAL | STT_FUNC
+        record[4] = symbol.info;
         record[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx: the code
         record[8..16].copy_from_slice(&symbol.value.to_le_bytes());
         record[16..24].copy_from_slice(&symbol.size.to_le_bytes());

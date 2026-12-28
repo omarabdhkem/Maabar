@@ -206,3 +206,69 @@ fn a_body_with_no_exception_instruction_is_not_split() {
     assert_eq!(bodies.len(), 1, "nothing to split at");
     assert_eq!(bodies[0].bytes.len(), 0x20);
 }
+
+#[test]
+fn a_local_label_does_not_cut_the_function_it_sits_inside() {
+    // `lld` emits a `NOTYPE` symbol for every label an assembly body writes. A
+    // label carries no size and no extent, so it is not a body: cutting the
+    // function there leaves the branch that jumps over the label naming an
+    // address no body of its own holds, and the engine refuses the body before
+    // it runs a single instruction.
+    use common::{RawSym, elf_with_raw_symbols};
+    const STT_NOTYPE_LOCAL: u8 = 0x00;
+    let bytes = elf_with_raw_symbols(
+        0x2000,
+        &[code_load()],
+        &[
+            RawSym {
+                name: "f",
+                value: 0x2000,
+                size: 0x10,
+                info: 0x12, // STB_GLOBAL | STT_FUNC
+            },
+            RawSym {
+                name: "label",
+                value: 0x2008,
+                size: 0,
+                info: STT_NOTYPE_LOCAL,
+            },
+        ],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    assert_eq!(bodies.len(), 1, "one function, one body: {bodies:?}");
+    assert_eq!(bodies[0].address, 0x2000);
+    assert_eq!(bodies[0].bytes.len(), 0x10, "the whole function, not half");
+}
+
+#[test]
+fn a_sized_symbol_still_ends_the_body_before_it() {
+    // The counterpart: a symbol that declares an extent does describe code of
+    // its own, so the body before it still stops where that symbol starts.
+    use common::{RawSym, elf_with_raw_symbols};
+    let bytes = elf_with_raw_symbols(
+        0x2000,
+        &[code_load()],
+        &[
+            RawSym {
+                name: "first",
+                value: 0x2000,
+                size: 0x20,
+                info: 0x12,
+            },
+            RawSym {
+                name: "second",
+                value: 0x2008,
+                size: 0x08,
+                info: 0x12,
+            },
+        ],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    let first = bodies
+        .iter()
+        .find(|body| body.name == "first")
+        .expect("the first body");
+    assert_eq!(first.bytes.len(), 0x08, "clamped to where second starts");
+}

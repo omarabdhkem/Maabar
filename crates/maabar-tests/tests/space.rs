@@ -346,3 +346,19 @@ fn a_segment_over_the_engine_limit_is_refused_by_the_loader() {
         "{error:?}"
     );
 }
+
+#[test]
+fn a_branch_over_a_local_label_reaches_its_target() {
+    // The fixture's `_start` jumps over a label twice: once taken, once not. Its
+    // exit status is 9 only when both went the right way, and the run cannot even
+    // start if a local label cut the function into two bodies, because the branch
+    // would name an address no body of its own holds.
+    let image = image("branch_over_label");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(
+        run.exit,
+        Some(9),
+        "the taken branch skipped, the other did not"
+    );
+    assert_eq!(run.syscalls, 1, "the exit, and nothing before it");
+}

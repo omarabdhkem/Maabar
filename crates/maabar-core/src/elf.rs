@@ -356,12 +356,17 @@ impl Image {
     /// Returns [`ElfError::BadHeader`] when a symbol range falls outside the
     /// segment that contains it.
     pub fn function_bodies(&self) -> Result<Vec<FunctionBody>, ElfError> {
-        // Every address a symbol starts at, which is where a body must stop if
-        // the symbol before it declares a size that runs past it.
+        // Every address a body must stop before, which is where the next symbol
+        // that describes code of its own starts. A local label is not one of
+        // those: `lld` emits a NOTYPE symbol for every label an assembly body
+        // writes, and cutting a function at a label inside it would leave the
+        // branch that jumps over the label naming an address no body holds.
+        // A symbol with a size does describe an extent, so it still counts.
         let mut starts: Vec<u64> = self
             .symbols
             .iter()
             .filter(|symbol| symbol.defined && symbol.value != 0)
+            .filter(|symbol| symbol.is_function || symbol.size > 0)
             .map(|symbol| symbol.value)
             .collect();
         starts.sort_unstable();
