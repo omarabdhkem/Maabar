@@ -170,9 +170,9 @@ pub enum MaabarError {
         /// before it stopped are what tells two runs apart when their counts
         /// differ: fewer translations with a different set of calls is a different
         /// path, not a shorter one.
-        syscall_numbers: Vec<u64>,
+        syscall_numbers: Box<[u64]>,
         /// The bodies the run entered, oldest first, when a trace was asked for.
-        trace: Vec<u64>,
+        trace: Box<[u64]>,
         /// The engine's own refusal.
         error: translation_core::TranslationError,
     },

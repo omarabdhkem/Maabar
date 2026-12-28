@@ -96,8 +96,11 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
             engine_entries,
             syscalls,
             out_bytes,
+            syscall_numbers,
+            trace,
             error,
         } => {
+            let _ = (&syscall_numbers, &trace);
             assert_eq!(out_bytes, 0, "nothing was written before the refusal");
             assert_eq!(refusal.symbol.as_deref(), Some("_start"));
             assert_eq!(refusal.guest_address(), Some(image.entry));
