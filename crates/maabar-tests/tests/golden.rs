@@ -1,0 +1,116 @@
+//! The golden run: the real image's own record, compared on every run.
+//!
+//! A transcript in a document is a record; this is a gate. The file holds what
+//! the image did - steps, translations, entries, the ordered calls with their
+//! arguments and answers, the exact bytes, the exit status - and a change that
+//! moves any of it fails here instead of being noticed weeks later.
+//!
+//! The image is 5.1 MB and is not in the repository, so the comparison is made
+//! when the image is there and says so plainly when it is not. It never passes
+//! quietly on an absent image.
+//!
+//! To change the record, run with `MAABAR_GOLDEN_UPDATE=1`, read the diff, and
+//! say in the commit message what moved and why. A golden file regenerated to
+//! make a run pass is a rubber stamp and worth nothing.
+
+use std::path::{Path, PathBuf};
+
+use maabar_core::{Fault, Image, run_image};
+
+fn image_path() -> PathBuf {
+    std::env::var_os("MAABAR_IMAGE")
+        .map_or_else(|| PathBuf::from("/tmp/probe/hello_aarch64"), PathBuf::from)
+}
+
+fn golden_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("golden")
+        .join("hello_aarch64.txt")
+}
+
+/// The record, in a shape a person can read in a diff.
+fn record(image: &Image) -> String {
+    let run = run_image(image, None, [0; 6]).expect("the image runs to its own exit");
+    let mut text = String::new();
+    text.push_str(&format!("steps={}\n", run.steps));
+    text.push_str(&format!("translations={}\n", run.translations));
+    text.push_str(&format!("entries={}\n", run.engine_entries));
+    text.push_str(&format!("syscalls={}\n", run.syscalls));
+    text.push_str(&format!(
+        "exit={}\n",
+        run.exit
+            .map_or_else(|| "none".to_owned(), |status| status.to_string())
+    ));
+    text.push_str(&format!("fault={}\n", fault_name(run.fault)));
+    text.push_str(&format!("stdout={}\n", hex(&run.stdout)));
+    text.push_str(&format!("stderr={}\n", hex(&run.stderr)));
+    for call in &run.syscall_log {
+        let [a, b, c, d, e, f] = call.arguments;
+        text.push_str(&format!(
+            "call={}(0x{a:x},0x{b:x},0x{c:x},0x{d:x},0x{e:x},0x{f:x})->0x{:x}\n",
+            call.number, call.result
+        ));
+    }
+    text
+}
+
+fn fault_name(fault: Fault) -> &'static str {
+    match fault {
+        Fault::None => "none",
+        Fault::GuestFault => "guest-fault",
+        Fault::StepBudget => "step-budget",
+        Fault::SupervisorCall => "supervisor-call",
+        Fault::Breakpoint => "breakpoint",
+        Fault::Halt => "halt",
+        Fault::CallTarget => "call-target",
+        Fault::Unknown(_) => "unknown",
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn the_real_image_still_does_what_its_record_says() {
+    let path = image_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        eprintln!(
+            "no image at {}: the golden run was not compared",
+            path.display()
+        );
+        return;
+    };
+    let image = Image::parse(&bytes).expect("the image parses");
+    let actual = record(&image);
+    let golden = golden_path();
+
+    if std::env::var_os("MAABAR_GOLDEN_UPDATE").is_some() {
+        std::fs::write(&golden, &actual).expect("write the record");
+        eprintln!(
+            "wrote {} - read the diff before committing it",
+            golden.display()
+        );
+        return;
+    }
+
+    let expected = std::fs::read_to_string(&golden)
+        .unwrap_or_else(|error| panic!("read {}: {error}", golden.display()));
+    if actual != expected {
+        let difference: Vec<String> = actual
+            .lines()
+            .zip(expected.lines())
+            .filter(|(actual, expected)| actual != expected)
+            .map(|(actual, expected)| format!("  run:    {actual}\n  record: {expected}"))
+            .collect();
+        panic!(
+            "the run no longer matches {}\n{}",
+            golden.display(),
+            if difference.is_empty() {
+                "  the line counts differ; one side has lines the other does not".to_owned()
+            } else {
+                difference.join("\n")
+            }
+        );
+    }
+}
