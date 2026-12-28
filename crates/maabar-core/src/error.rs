@@ -90,6 +90,9 @@ pub enum MaabarError {
     UnimplementedSyscall {
         /// The call number the guest put in `X8`.
         number: u64,
+        /// What the call asked for, when the number alone is not enough: a refused
+        /// `openat` names its path.
+        detail: Option<String>,
         /// Where the call was, as a person reads it: a symbol and an address
         /// when the emulator attributed it, and a plain statement when it could
         /// not.

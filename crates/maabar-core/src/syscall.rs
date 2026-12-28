@@ -93,6 +93,10 @@ pub enum Stream {
     Output,
     /// Standard error.
     Error,
+    /// A descriptor on nothing: reads are end of file, writes are discarded.
+    ///
+    /// This is what `/dev/null` is, and it is the only file this emulator opens.
+    Null,
 }
 
 /// The process's file descriptors.
@@ -202,7 +206,8 @@ impl StandardIo {
         match stream {
             Stream::Output => self.out.extend_from_slice(bytes),
             Stream::Error => self.err.extend_from_slice(bytes),
-            Stream::Input => {}
+            // Nothing reads a null descriptor and nothing is kept from one.
+            Stream::Input | Stream::Null => {}
         }
     }
 }
@@ -217,10 +222,13 @@ pub enum Answer {
 }
 
 /// A call the emulator does not answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unanswered {
     /// The number the guest asked for.
     pub number: u64,
+    /// What the call asked for, when the number alone would send the next reader
+    /// back for another run: an `openat` refused for its path says which path.
+    pub detail: Option<String>,
 }
 
 /// The process a run belongs to: its descriptors, what it wrote, and the memory
@@ -300,7 +308,10 @@ pub fn answer(
     memory: &mut GuestMemory,
     process: &mut Process,
 ) -> Result<Answer, Unanswered> {
-    let unanswered = Err(Unanswered { number });
+    let unanswered = Err(Unanswered {
+        number,
+        detail: None,
+    });
     match number {
         93 | 94 => Ok(Answer::Exit((arguments[0] & 0xff) as u8)),
         64 => Ok(Answer::Return(write(arguments, memory, process))),
@@ -316,7 +327,7 @@ pub fn answer(
         80 => Ok(Answer::Return(fstat(arguments, memory, process))),
         113 => Ok(Answer::Return(clock_gettime(arguments, memory))),
         135 => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
-        56 => Ok(Answer::Return(negated(ENOENT))),
+        56 => openat(arguments, memory, process).map(Answer::Return),
         62 => Ok(Answer::Return(lseek(arguments, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
@@ -346,6 +357,56 @@ fn stream_for(descriptor: u64, process: &Process) -> Result<Stream, u64> {
         Some(Stream::Input) | None => Err(negated(EBADF)),
         Some(stream) => Ok(stream),
     }
+}
+
+/// `openat(dirfd, path, flags, mode)`: a new descriptor, or a refusal.
+///
+/// Only `/dev/null` is served, and only relative to `AT_FDCWD`. Everything else is
+/// refused rather than answered with `ENOENT`: the file may well exist, and telling
+/// the guest it does not is a fabricated answer of the same kind as a plausible
+/// zero. A refusal names the path so the next reader does not need another run to
+/// find out what the guest wanted.
+fn openat(
+    arguments: &[u64; 6],
+    memory: &GuestMemory,
+    process: &mut Process,
+) -> Result<u64, Unanswered> {
+    /// `AT_FDCWD`, the working directory as a descriptor.
+    const AT_FDCWD: u64 = (-100i64) as u64;
+    /// The longest path this emulator will read, so a guest pointer that runs off
+    /// the end of a mapping stops here rather than walking memory.
+    const PATH_LIMIT: usize = 4096;
+    let (dirfd, path) = (arguments[0], arguments[1]);
+    let mut bytes = Vec::new();
+    for offset in 0..PATH_LIMIT {
+        let Some(byte) = guest_bytes(memory, path + offset as u64, 1) else {
+            return Err(Unanswered {
+                number: 56,
+                detail: Some("openat: the path is not in guest memory".to_owned()),
+            });
+        };
+        if byte[0] == 0 {
+            break;
+        }
+        bytes.push(byte[0]);
+    }
+    let shown = String::from_utf8_lossy(&bytes).into_owned();
+    if dirfd == AT_FDCWD && bytes == b"/dev/null" {
+        // A descriptor on nothing: reads are end of file and writes are discarded.
+        // The number is the lowest free slot, so a close frees it for the next open
+        // and two opens never share one.
+        let Some(descriptor) = process.descriptors.insert(Stream::Null, 3) else {
+            return Err(Unanswered {
+                number: 56,
+                detail: Some("openat: no descriptor slot".to_owned()),
+            });
+        };
+        return Ok(descriptor);
+    }
+    Err(Unanswered {
+        number: 56,
+        detail: Some(format!("openat refused for the path `{shown}`")),
+    })
 }
 
 /// `write(fd, buffer, count)`: the count, or a negative errno.
@@ -443,7 +504,7 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
             Some(Stream::Output | Stream::Error) => asked & POLLOUT,
             // Nothing is ever readable: the emulator gives the guest no input, so
             // a read is end of file and a poll for POLLIN waits for nothing.
-            Some(Stream::Input) => {
+            Some(Stream::Input | Stream::Null) => {
                 let _ = (asked, POLLIN);
                 0
             }
@@ -740,7 +801,8 @@ fn close(arguments: &[u64; 6], process: &mut Process) -> u64 {
 fn read(arguments: &[u64; 6], memory: &GuestMemory, process: &Process) -> u64 {
     let (descriptor, buffer, count) = (arguments[0], arguments[1], arguments[2]);
     match process.descriptors.stream(descriptor) {
-        Some(Stream::Input) => {
+        // Nothing is ever readable, so a read is end of file on both.
+        Some(Stream::Input | Stream::Null) => {
             if count > 0 && guest_bytes(memory, buffer, count).is_none() {
                 return negated(EFAULT);
             }
@@ -793,6 +855,7 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> u64 {
     const F_SETFD: u64 = 2;
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
+    const O_RDONLY: u64 = 0;
     const O_WRONLY: u64 = 1;
     let (descriptor, command, argument) = (arguments[0], arguments[1], arguments[2]);
     let Some(stream) = process.descriptors.stream(descriptor) else {
@@ -801,8 +864,8 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> u64 {
     match command {
         F_GETFD | F_SETFD | F_SETFL => 0,
         F_GETFL => match stream {
-            Stream::Input => 0,
-            Stream::Output | Stream::Error => O_WRONLY,
+            Stream::Input => O_RDONLY,
+            Stream::Output | Stream::Error | Stream::Null => O_WRONLY,
         },
         F_DUPFD => process
             .descriptors
@@ -823,7 +886,7 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
         return negated(EBADF);
     };
     let size = match stream {
-        Stream::Input => 0,
+        Stream::Input | Stream::Null => 0,
         Stream::Output => process.io.out.len() as u64,
         Stream::Error => process.io.err.len() as u64,
     };
@@ -1370,7 +1433,10 @@ mod tests {
         let (mut memory, mut process) = setup(b"");
         assert_eq!(
             answer(98, &[0; 6], &mut memory, &mut process),
-            Err(Unanswered { number: 98 }),
+            Err(Unanswered {
+                number: 98,
+                detail: None
+            }),
             "futex has no honest answer in a process with one thread"
         );
     }
@@ -1587,17 +1653,78 @@ mod tests {
     }
 
     #[test]
-    fn a_path_names_nothing_because_there_is_no_filesystem() {
-        let (mut memory, mut process) = setup(b"");
+    fn openat_serves_dev_null_and_refuses_every_other_path() {
+        let (mut memory, mut process) = setup(b"/dev/null\0");
+        let at_fdcwd = 0xffff_ffff_ffff_ff9c;
         assert_eq!(
             answer(
                 56,
-                &[0xffff_ff9c, 0x1000, 0, 0, 0, 0],
+                &[at_fdcwd, 0x1000, 2, 0, 0, 0],
                 &mut memory,
                 &mut process
             ),
-            Ok(Answer::Return(negated(ENOENT))),
-            "openat of any path"
+            Ok(Answer::Return(3)),
+            "the lowest free slot above the three standard descriptors"
+        );
+        assert_eq!(
+            answer(
+                56,
+                &[at_fdcwd, 0x1000, 2, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(4)),
+            "a second open gets its own descriptor, not the same number again"
+        );
+        assert_eq!(
+            answer(57, &[3, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "closing it succeeds"
+        );
+        assert_eq!(
+            answer(
+                56,
+                &[at_fdcwd, 0x1000, 2, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(3)),
+            "and the number is free again for the next open"
+        );
+
+        // Nothing is kept from a null descriptor and nothing is read from one.
+        let written = answer(64, &[3, 0x1000, 5, 0, 0, 0], &mut memory, &mut process);
+        assert_eq!(
+            written,
+            Ok(Answer::Return(5)),
+            "the count, as write returns it"
+        );
+        assert!(
+            process.io.out.is_empty() && process.io.err.is_empty(),
+            "a write to /dev/null lands nowhere"
+        );
+        assert_eq!(
+            answer(63, &[3, 0x1000, 5, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "a read from /dev/null is end of file"
+        );
+    }
+
+    #[test]
+    fn openat_refuses_a_path_it_cannot_serve_and_says_which() {
+        let (mut memory, mut process) = setup(b"/proc/self/auxv\0");
+        let refused = answer(
+            56,
+            &[0xffff_ff9c, 0x1000, 0, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        )
+        .expect_err("no filesystem is served beyond /dev/null");
+        assert_eq!(refused.number, 56);
+        assert_eq!(
+            refused.detail.as_deref(),
+            Some("openat refused for the path `/proc/self/auxv`"),
+            "the refusal names the path, so the next reader does not need a run"
         );
         assert_eq!(
             answer(

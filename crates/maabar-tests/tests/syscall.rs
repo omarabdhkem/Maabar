@@ -46,7 +46,7 @@ fn a_supervisor_call_the_table_does_not_hold_is_refused_by_number() {
     let image = Image::parse(&guest("syscall_unknown")).expect("parse");
     let error = run_image(&image, None, [0; 6]).expect_err("futex is not implemented");
     match error {
-        MaabarError::UnimplementedSyscall { number, site } => {
+        MaabarError::UnimplementedSyscall { number, site, .. } => {
             assert_eq!(number, 98, "AArch64 Linux's futex");
             assert!(
                 site.contains("_start"),

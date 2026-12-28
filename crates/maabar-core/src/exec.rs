@@ -379,9 +379,10 @@ pub fn run_image_observed(
                         entry_point = resume;
                         continue;
                     }
-                    Err(Unanswered { number }) => {
+                    Err(Unanswered { number, detail }) => {
                         return Err(MaabarError::UnimplementedSyscall {
                             number,
+                            detail,
                             site: site.to_string(),
                         });
                     }
