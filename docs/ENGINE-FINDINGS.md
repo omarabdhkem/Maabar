@@ -1,13 +1,13 @@
 # What building against the engine turned up
 
-**Findings 1 to 8 were measured at Barzek `b150ae1`; 9 and 10 at `c1521ef`. Findings 1 to 3
-were written on 26 December 2026 while building milestone 1; 4 to 7 on 28 December 2026 while
-building milestone 2; 8 on 28 December 2026 while building milestone 3; 9 and 10 on 28 December
-2026 while building milestone 4.**
+**Findings 1 to 8 were measured at Barzek `b150ae1`; 9 to 11 at `c1521ef`. Findings 1 to 3 were
+written on 26 December 2026 while building milestone 1; 4 to 7 on 28 December 2026 while building
+milestone 2; 8 on 28 December 2026 while building milestone 3; 9 and 10 while building milestone 4;
+9 revised and 11 written on 28 December 2026 while building milestone 6.**
 
-Ten findings, in the order they cost time. Each is a fact about the engine as it is today,
+Eleven findings, in the order they cost time. Each is a fact about the engine as it is today,
 not a complaint: two are worth fixing because a consumer hits them on the first real program,
-and one is a request that would make the emulator's reports exact.
+and one is a request that would make the emulator's syscall path cheap instead of merely exact.
 
 ## 1. An indirect call's return address is not a unit return address
 
@@ -163,27 +163,33 @@ pointer is now read from `GuestContext`, the emulator sets it from the loader's 
 fixture that used to return zero returns `0x7ffefffef000`. Finding 8 stays here because the
 numbers in milestones 1 to 3 were measured before that commit.
 
-## 9. An exception carries no address, so a returning syscall cannot be answered
+## 9. An exception carries no address, and a returning syscall has to find one
 
 A block that executes `SVC` leaves with fault code 4 and the immediate, and the register file as
 it stood. What it does not leave is the address of the instruction, and the interpreter's
-`GuestException { kind, immediate }` does not carry one either. Without it, an emulator that
-answers a call cannot resume the guest: it would have to guess where the instruction was.
+`GuestException { kind, immediate }` does not carry one either.
 
-The emulator locates the instruction by matching its encoding in its own bodies, which is enough
-for a report and not enough for resumption, because the match is only unique while the image
-contains one such instruction. So `exit` and `exit_group` are answered, since they end the run,
-and everything else is refused by number:
+At milestone 4 that made a returning call impossible to answer, and the emulator refused every
+call but the two that end the run. Milestone 6 measured two ways around it, and both hold:
 
-```text
-$ maabar guest/bin/syscall_write.elf
-maabar: unimplemented supervisor call 64 at _start (0x210190)
-```
+- **A word only one body carries is its own answer.** The emulator matches the encoding against
+  its own bodies, which is exact while the image has one `svc`.
+- **When several bodies carry it, the chain is replayed to find out which one ran.** Every
+  candidate is replaced in a copy of the code map by a `brk` whose immediate is its index, and
+  the chain is entered again from the address the run is at, with the state the call left. The
+  guest cannot tell the difference before the instruction that stopped it, so the replay's first
+  exception names the candidate. Measured on `write_twice`, where the second call is located from
+  the address the first one returned to; the test
+  `a_second_call_is_located_from_where_the_run_resumed` fails if the replay starts at the image's
+  entry instead.
 
-What would close it: the guest address of the exception instruction in `GuestContext` beside
-`exception`, and a way to enter a block at an address that is not a body start, so the emulator
-can continue at the instruction after the `svc`. With those two, the syscall table becomes a
-table rather than a boundary.
+So a returning call is answerable without an address from the engine. What it costs is the
+replay: one extra execution of everything since the last call, per call whose word is not unique,
+which is every `svc #0` in a real image. The engine could make that free by putting the guest
+address of the exception instruction in `GuestContext` beside `exception`. The other half of the
+milestone-4 request is no longer needed: entering a block at an address that is not a body start
+was not required, because the loader splits a body after every exception instruction, so the
+instruction after a call is always a body start.
 
 ## 10. The runtime: what it needs from the loader, measured
 
@@ -204,3 +210,20 @@ fixtures rather than read off the engine:
   (`context.steps = MAX_EXECUTION_STEPS`), so a caller-supplied budget cannot be honoured through
   it. Maabar's `run_image_with_budget` was removed rather than left as a parameter that does
   nothing; the test `the_engine_sets_the_chain_allowance` records what the engine does instead.
+
+## 11. A replay is exact, and it is the only cost of an ambiguous call
+
+The replay in finding 9 runs the chain a second time, and the second run writes guest memory as
+it goes. That is safe because it writes the same values: the replay is the same guest from the
+same state with the same memory, stopped at the instruction that stopped the original, and a
+`svc` writes nothing. Measured, `write_twice` produces `ab` on one stream and `cd` on the other
+with no duplication, which is what a replay that had leaked a write would not do.
+
+Two limits follow, and both are the emulator's rather than the engine's:
+
+- The replay costs the guest's steps since the last call, so a guest that runs a long way between
+  calls pays for it on every ambiguous call.
+- A replay can only be taken when the engine can execute the same path again, which is true of
+  this emulator because nothing outside the guest changed between the two runs. A guest that read
+  a value the emulator changed between the runs would break it; there is no such value yet,
+  because nothing but a supervisor call can change one.

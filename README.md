@@ -76,12 +76,21 @@ Milestone 5: the engine's runtime.
   that stops where the next symbol starts. Without that the static musl image never reached the
   engine.
 
-A program that needs a syscall other than `exit` still does not run, and a call through a bare
+Milestone 6: a call that returns.
+
+- `write` to a descriptor is answered, with the value it produced in `X0`, and the guest runs on
+  from the instruction after the `svc`. `exit` and `exit_group` end the run.
+- The descriptors are a table: three slots open on the standard streams at entry, and a slot that
+  is not open is `EBADF`. What the guest writes comes back with the run.
+- A call is located by its encoding when the image has one such word, and otherwise by replaying
+  the chain with every candidate replaced by a `brk` that carries its index.
+
+A program that needs a call the table does not hold still does not run, and a call through a bare
 register is still refused: the engine resolves an indirect call only from a slot it can see.
 `docs/ENGINE-FINDINGS.md` records what stops a real image, with the words and addresses
 measured.
 
-`docs/MILESTONE-1.md` to `docs/MILESTONE-5.md` have the milestones with their numbers,
+`docs/MILESTONE-1.md` to `docs/MILESTONE-6.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
 
@@ -100,11 +109,12 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the fourteen AArch64 test images
+./scripts/build-guest.sh          # the seventeen AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call
 ./target/debug/maabar guest/bin/plt_call.elf --slot slot=accumulate   # a call through a slot
+./target/debug/maabar guest/bin/write_hello.elf          # a call that returns, then an exit
 ```
 
 ```text
