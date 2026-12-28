@@ -370,8 +370,9 @@ handed to the guest carries. Do not re-open this.
 - **`AT_RANDOM` is fixed.** It was read from `/dev/urandom` on every run, and two runs of the same image at
   the same head differed by five steps and one supervisor call. It is now the constant `maabar-guest-see`,
   and three consecutive runs give the same summary line: `fault_address=0x7fff00001006 steps=3824
-  translations=19 entries=5 syscalls=4`. `getrandom` (278) still reads `/dev/urandom` and needs the same
-  treatment before a run that uses it can be called repeatable.
+  translations=19 entries=5 syscalls=4`. `getrandom` (278) now draws from a fixed
+  seed too - a xorshift stream from `GETRANDOM_SEED` - so no run of this emulator reads the host's
+  randomness, and two runs give the same summary line.
 
 The path list I reported at `422e431` - seven refused words in five classes between `main` and `write` -
 has been superseded by the delivery agent's decoding: `0x88dffd08` is `ldar w8, [x8]` and `0x089ffd28` is

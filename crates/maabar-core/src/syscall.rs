@@ -1107,15 +1107,21 @@ fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
     address
 }
 
-/// `getrandom(buffer, length, flags)`: bytes from the host's random source.
+/// The seed `getrandom` starts its stream from.
 ///
-/// Eight bytes come from `/dev/urandom` and the rest are a counter-based mix of
-/// them, because a guest that asks for a few bytes at a time should not pay for a
-/// file read on every call. It is not a cryptographic source and does not claim to
-/// be; what it has to be is unpredictable to the guest and different on each run.
-fn getrandom(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
-    use std::io::Read;
+/// Fixed rather than read from the host: a run that does not reproduce cannot be
+/// compared with the next one, and this emulator's value is in being able to say
+/// exactly what a guest saw. A guest that needs unpredictable bytes is asking for
+/// something this emulator does not have and never did - `/dev/urandom` here was
+/// the host's randomness, not the guest's.
+const GETRANDOM_SEED: u64 = 0x6d61_6162_6172_5f67; // "maabar_g" in the stream's byte order
 
+/// `getrandom(buffer, length, flags)`: a fixed stream of bytes.
+///
+/// The stream is a xorshift mix of [`GETRANDOM_SEED`], so it is different for every
+/// call and identical between runs of the same image. It is not a cryptographic
+/// source and does not claim to be.
+fn getrandom(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
     let (buffer, length) = (arguments[0], arguments[1]);
     if length == 0 {
         return 0;
@@ -1123,14 +1129,7 @@ fn getrandom(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
     if length > 0x10_0000 {
         return negated(EINVAL);
     }
-    let mut seed = [0u8; 8];
-    let seeded = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut seed))
-        .is_ok();
-    if !seeded {
-        return negated(EINVAL);
-    }
-    let mut state = u64::from_le_bytes(seed) | 1;
+    let mut state = GETRANDOM_SEED | 1;
     let mut bytes = vec![0u8; length as usize];
     for byte in &mut bytes {
         state ^= state << 13;
