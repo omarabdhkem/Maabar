@@ -154,6 +154,31 @@ README.
   without it. It is unmerged because the engine now reports the fault address itself, which is the
   better source, and the decision on whether to keep the replay at all is open.
 - `renovate/configure` is the repository's own automation.
+- `map-interior-entries` (pushed, unmerged): splits the code map at every direct branch target and
+  pins the engine at `07378aa01098db53d94d21a75bfaadf5107cb1eb`. 103 tests, fmt and clippy clean by
+  exit status. It is not merged because the real image still does not print; see the measurement
+  below it.
+
+### Where `map-interior-entries` stops, measured at `07378aa`
+
+107 translations, 13 entries, 12 syscalls with two `mmap` answers behind them, `out_bytes=0`. The
+guest is inside musl's allocator and has not reached `main`. It enters `0x25fcf8`, which is
+`alloc_slot+0x458`, and that body's own 76 bytes do not decode: `0x9ad80841` at offset 24, which is
+`udiv x1, x2, x24`.
+
+Which unit carries what was measured, not inferred. With the engine printing one line per unit it
+builds, the unit for entry `0x261550` carries seven bodies - `0x25e7f0`, `0x25eb40`, `0x25eb58`,
+`0x25eb64`, `0x25eb68`, `0x261550`, `0x26156c` - and the failing body `0x25fcf8` is not one of
+them. `0x25fcf8` is entered by the guest as its own entry and translated as its own unit of one
+body, so neither a carried range without a label nor a fallback carrying the wrong range produces
+this refusal: the run prints no `carried range covering it` and no `unit attempt refused first`.
+The sixteen-body bound is real, and a dozen units at this head carry exactly 16, but a branch into
+a body that was not carried dispatches, so the bound costs dispatches rather than correctness here.
+
+The debug line that names the entry now reads `refusal during the chain entered at 0x261550`. It
+said `refusal while translating entry 0x261550` before, which read as though that entry were the
+failing unit and sent both this side and the engine owner looking for a carried range in a unit
+that never held the word.
 
 ## The syscall table, as of this branch
 
