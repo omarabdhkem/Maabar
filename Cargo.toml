@@ -12,5 +12,5 @@ rust-version = "1.90"
 # The engine. Pinned by commit, never by branch: the block entry convention and
 # the cross-function call path are both moving, and every number in this
 # repository was measured at the commit named here.
-translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "8b7db1ec99f90ed144ead818e1326ec2d06e8956" }
+translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "c2a62650f6fd15b335108ec332f5e5ad9c704ae3" }
 thiserror = "2"
