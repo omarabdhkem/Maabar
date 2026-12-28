@@ -22,10 +22,10 @@ fn image_path() -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp/probe/hello_aarch64"), PathBuf::from)
 }
 
-fn golden_path() -> PathBuf {
+fn golden_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("golden")
-        .join("hello_aarch64.txt")
+        .join(format!("{name}.txt"))
 }
 
 /// The record, in a shape a person can read in a diff.
@@ -71,19 +71,22 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[test]
-fn the_real_image_still_does_what_its_record_says() {
-    let path = image_path();
-    let Ok(bytes) = std::fs::read(&path) else {
+fn compare(name: &str, path: &Path, required: bool) {
+    let Ok(bytes) = std::fs::read(path) else {
+        assert!(
+            !required,
+            "the image at {} is part of this repository, so it has to be there",
+            path.display()
+        );
         eprintln!(
-            "no image at {}: the golden run was not compared",
+            "no image at {}: {name}'s golden run was not compared",
             path.display()
         );
         return;
     };
     let image = Image::parse(&bytes).expect("the image parses");
     let actual = record(&image);
-    let golden = golden_path();
+    let golden = golden_path(name);
 
     if std::env::var_os("MAABAR_GOLDEN_UPDATE").is_some() {
         std::fs::write(&golden, &actual).expect("write the record");
@@ -113,4 +116,25 @@ fn the_real_image_still_does_what_its_record_says() {
             }
         );
     }
+}
+
+/// The image in this repository, compared wherever the suite runs.
+#[test]
+fn the_minimal_image_still_does_what_its_record_says() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("guest")
+        .join("bin")
+        .join("golden_min.elf");
+    compare("golden_min", &path, true);
+}
+
+/// The real image, compared where it is present and said to be absent where it
+/// is not. It is 5.1 MB and not in the repository, so this test is a gate only
+/// on a machine that has it.
+#[test]
+fn the_real_image_still_does_what_its_record_says() {
+    let path = image_path();
+    compare("hello_aarch64", &path, false);
 }
