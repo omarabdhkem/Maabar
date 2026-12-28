@@ -15,6 +15,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use translation_core::arm64::ExceptionKind;
 use translation_core::{
     ExecutableCode, InterpreterBackend, ReferenceInterpreter, TranslationError, TranslationUnit,
     TranslatorBackend, UnitBody, MAX_EXECUTION_STEPS,
@@ -23,7 +24,7 @@ use translation_core::{
 use crate::elf::{FunctionBody, Image};
 use crate::entry::{call_translated, Fault};
 use crate::error::MaabarError;
-use crate::report::Refusal;
+use crate::report::{Exception, Refusal};
 use crate::space::AddressSpace;
 use crate::state::GuestState;
 
@@ -81,6 +82,10 @@ pub struct Run {
     /// it. `None` when the run did not fault, or when the fault could not be
     /// located.
     pub guest_fault: Option<GuestFault>,
+    /// The exception instruction the run stopped on, when it stopped on one.
+    pub exception: Option<Exception>,
+    /// The status a guest asked for with `exit` or `exit_group`.
+    pub exit: Option<u8>,
 }
 
 impl Run {
@@ -153,7 +158,8 @@ pub fn run_image_with_budget(
                 });
             };
             let executable = ExecutableCode::from_code(code)?;
-            let state = GuestState::at_entry(space.stack_pointer(), arguments);
+            let state = GuestState::at_entry(space.stack_pointer(), arguments)
+                .with_thread_pointer(thread_pointer(&space));
             let run = call_translated(&executable, &state, space.memory_mut());
             let guest_fault = match run.fault {
                 Fault::GuestFault => localise(image, entry_address, arguments, step_budget),
@@ -163,6 +169,14 @@ pub fn run_image_with_budget(
                 | Fault::Breakpoint
                 | Fault::Halt
                 | Fault::Unknown(_) => None,
+            };
+            let (exception, exit) = match exception_kind(run.fault) {
+                Some(kind) => {
+                    let exception = attribute_exception(&bodies, kind, run.exception as u16);
+                    let exit = dispatch(&exception, &run.state)?;
+                    (Some(exception), exit)
+                }
+                None => (None, None),
             };
             Ok(Run {
                 entry,
@@ -175,6 +189,8 @@ pub fn run_image_with_budget(
                 refusal: None,
                 block_bytes: code.len(),
                 guest_fault,
+                exception,
+                exit,
             })
         }
         Err(error @ (TranslationError::UnsupportedInstruction { .. }
@@ -200,6 +216,25 @@ pub fn run_image_with_budget(
                 Err(TranslationError::MemoryOutOfBounds { address, width }) => {
                     return Err(MaabarError::GuestMemoryFault { address, width });
                 }
+                Err(TranslationError::GuestException { kind, immediate }) => {
+                    let exception = attribute_exception(&bodies, kind, immediate);
+                    let exit = dispatch(&exception, &GuestState::at_entry(0, arguments))?;
+                    return Ok(Run {
+                        entry,
+                        entry_address,
+                        bodies: body_names,
+                        backend: Backend::Interpreter,
+                        x0: 0,
+                        state: GuestState::at_entry(space.stack_pointer(), arguments)
+                            .with_thread_pointer(thread_pointer(&space)),
+                        fault: Fault::None,
+                        refusal: Some(refusal),
+                        block_bytes: 0,
+                        guest_fault: None,
+                        exception: Some(exception),
+                        exit,
+                    });
+                }
                 Err(error) => return Err(MaabarError::Engine(error)),
             };
             Ok(Run {
@@ -213,9 +248,108 @@ pub fn run_image_with_budget(
                 refusal: Some(refusal),
                 block_bytes: 0,
                 guest_fault: None,
+                exception: None,
+                exit: None,
             })
         }
         Err(error) => Err(MaabarError::Engine(error)),
+    }
+}
+
+/// The initial thread's `TPIDR_EL0`, which is the thread-local block's end.
+fn thread_pointer(space: &AddressSpace) -> u64 {
+    space.layout().tls.map_or(0, |tls| tls.thread_pointer)
+}
+
+/// The exception kind a fault code names, if it names one.
+fn exception_kind(fault: Fault) -> Option<ExceptionKind> {
+    match fault {
+        Fault::SupervisorCall => Some(ExceptionKind::SupervisorCall),
+        Fault::Breakpoint => Some(ExceptionKind::Breakpoint),
+        Fault::Halt => Some(ExceptionKind::Halt),
+        _ => None,
+    }
+}
+
+/// Answer a supervisor call, or refuse it by number.
+///
+/// The engine answers nothing: it surfaces the request and leaves the guest
+/// register file as it stood, so the emulator decides what a call means. Two
+/// calls are implemented, and they are the two that do not need the guest to
+/// continue afterwards: `exit` (93) and `exit_group` (94), both of which end the
+/// run with the status in `X0`.
+///
+/// Every other call needs the address of the instruction after the `svc`, and
+/// the engine does not report it, so the emulator refuses the call by number
+/// instead of guessing where to resume. `docs/ENGINE-FINDINGS.md` records the
+/// gap.
+fn dispatch(exception: &Exception, state: &GuestState) -> Result<Option<u8>, MaabarError> {
+    if exception.kind != ExceptionKind::SupervisorCall {
+        return Ok(None);
+    }
+    let number = state.registers[8];
+    match number {
+        // exit and exit_group: the status is the low byte of X0, as the kernel
+        // takes it, and the run ends here.
+        93 | 94 => Ok(Some((state.registers[0] & 0xff) as u8)),
+        _ => Err(MaabarError::UnimplementedSyscall {
+            number,
+            site: match (&exception.symbol, exception.address) {
+                (Some(symbol), Some(address)) => format!("{symbol} (0x{address:x})"),
+                (Some(symbol), None) => format!("{symbol}, address not unique"),
+                _ => "a body the emulator could not attribute".to_owned(),
+            },
+        }),
+    }
+}
+
+/// Attribute an exception instruction to a body by matching its encoding.
+///
+/// The engine reports the kind and the immediate but not the address, so the
+/// emulator builds the word the instruction must be and looks for it in its own
+/// bodies. One match is the answer; several are reported as candidates, because
+/// picking the first would be a guess.
+fn attribute_exception(
+    bodies: &[FunctionBody],
+    kind: ExceptionKind,
+    immediate: u16,
+) -> Exception {
+    let word = Exception {
+        kind,
+        immediate,
+        symbol: None,
+        address: None,
+        candidates: Vec::new(),
+    }
+    .word();
+    let matches: Vec<(&FunctionBody, usize)> = bodies
+        .iter()
+        .flat_map(|body| {
+            body.bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, chunk)| u32::from_le_bytes(**chunk) == word)
+                .map(move |(index, _)| (body, index * 4))
+        })
+        .collect();
+    let (symbol, address) = match matches.as_slice() {
+        [(body, offset)] => (Some(body.name.clone()), Some(body.address + *offset as u64)),
+        _ => (
+            matches.first().map(|(body, _)| body.name.clone()),
+            None,
+        ),
+    };
+    Exception {
+        kind,
+        immediate,
+        symbol,
+        address,
+        candidates: matches
+            .iter()
+            .map(|(body, _)| body.name.clone())
+            .collect(),
     }
 }
 

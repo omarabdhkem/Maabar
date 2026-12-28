@@ -69,6 +69,21 @@ pub enum MaabarError {
         width: usize,
     },
 
+    /// The guest asked for a supervisor call the emulator does not answer.
+    ///
+    /// Answering one means resuming the guest after it, and the engine reports
+    /// an exception without the address of the instruction, so the emulator
+    /// refuses by number rather than guess where to continue.
+    #[error("unimplemented supervisor call {number} at {site}")]
+    UnimplementedSyscall {
+        /// The call number the guest put in `X8`.
+        number: u64,
+        /// Where the call was, as a person reads it: a symbol and an address
+        /// when the emulator attributed it, and a plain statement when it could
+        /// not.
+        site: String,
+    },
+
     /// The thread-local block the image asks for does not fit below the stack.
     #[error("thread-local storage of {size} byte(s) at alignment 0x{align:x} cannot be placed")]
     ThreadLocalUnplaceable {
