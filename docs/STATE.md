@@ -33,7 +33,20 @@ README.
 from the first page after the image; an anonymous mapping grows down from the page below the thread
 block. Everything else refuses by number.
 
-**An open anomaly, with a repro.** A fixture that makes six calls in a row and exits with the sum of
+**The anomaly is closed.** It was the engine's: nothing cleared the previous fault when a run
+started, so a resumed body left at its first memory access because the context still carried the
+fault from the call just answered. Barzek #240, `821e798`, clears `fault`, `exception`,
+`fault_address` and `fault_address_valid` at entry. Pinned at that head, the 13-instruction repro
+passes (two calls answered, exit 0) and the 5.1 MB image now reaches `memset`:
+
+```text
+maabar: memset refused by the engine at 0x264b30: unsupported ARM64 instruction 0x4e010c20 at code offset 0
+```
+
+with the bytes at file offset `0x54b30` being `20 0c 01 4e`, `Q`=1, size=0, `Rd`=v0, `Rn`=v1: the
+three-same SIMD data-processing group, the largest family left in the census.
+
+**What the anomaly was, for the record.** A fixture that makes six calls in a row and exits with the sum of
 their answers works. A fixture that calls `mmap` and then stores and loads through the mapping
 (`/tmp/cand/mmapmin.elf`, 13 instructions, two `svc #0`) does not: the run reports the *second* call
 as `mmap` again with `X8` still holding 222, as if the instructions between the two `svc`s were
@@ -44,10 +57,7 @@ somewhere it should not. That is the first thing the next run should settle.
 
 ## What is next, in order
 
-1. **Settle the anomaly above.** It is the highest-value thing in this repository: if the resume path
-   drops instructions after a call, every libc function that does work after a syscall is affected,
-   and printing is a lot of work after a syscall. The repro is `anomaly-mmapmin.rs` (13 instructions,
-   two `svc #0`), with the transcript beside it in the same place.
+1. **The syscall handlers, with a fixture each** - see item 3 below, which is now unblocked.
 2. **The structures those calls fill are already written down** in `crates/maabar-core/src/layout.rs`:
    `struct stat` (128 bytes, the kernel's `asm-generic` offsets, with the URL of the header it was
    taken from), `struct utsname` (6 x 65), `struct timespec` and `struct iovec`. Each is a list of
