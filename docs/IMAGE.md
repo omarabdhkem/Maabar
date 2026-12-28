@@ -14,6 +14,33 @@ It is not in this repository because it is five megabytes of somebody else's lib
 is read out of the file itself - its symbol table, its words and the census - not from memory of what
 libc does.
 
+## Status, 28 December 2026, at commit f450781, engine `0f7b102`
+
+The image does not print yet. It does not reach `write`: it stops earlier, in the startup code, with a
+guest fault. Everything here was measured on the head named above and belongs to it.
+
+The run answers one supervisor call (`set_tid_address`, 96), executes 647 steps across sixteen
+translated bodies and two entries into the engine, and then faults on a data access at guest address
+`0x40` with the stack pointer at zero. The word that faults is `str x8, [sp, #64]` at `0x240c80`; two
+words earlier, `add x26, sp, #48` at `0x240c70` leaves `x26 = 0x30`, which is what a zero stack pointer
+gives, so the stack pointer was already zero when that body was entered.
+
+The open question is engine-side and has one shape: the stack pointer goes from `0x7ffefffffe70` to
+zero across the return from the atomic helper at `0x26d0b8` and the dispatcher's entry into the code
+after its call, at `0x240c58`. That helper writes no stack pointer word of its own, and a controlled
+test of its compare-and-swap word leaves the stack pointer unchanged, so no guest instruction moves it.
+The engine is being fixed for that; nothing on this side can, and nothing on this side should try.
+
+The harness reports each run as one line that can be used to disbelieve it:
+
+```
+summary exit=none fault=GuestFault fault_address=0x40 steps=647 translations=16 entries=2 syscalls=1 out_bytes=0 err_bytes=0
+```
+
+A run that never reached `exit` is not a success: the command exits 1 and says so. Guest stdout and
+guest stderr are counted separately and go to the host's own streams, so `out_bytes` is standard
+output only and says nothing about standard error.
+
 ## Where the print actually goes
 
 Two facts about the syscalls, both read from the symbol table and the words:

@@ -260,6 +260,27 @@ fn main() -> ExitCode {
     if run.syscalls > 0 {
         eprintln!("syscalls answered: {}", run.syscalls);
     }
+    // One line that a reader can use to disbelieve the run: how it ended, where,
+    // and how many bytes each stream carried. A run that prints nothing and a run
+    // that never got to print look the same without it.
+    let ended = match run.exit {
+        Some(status) => format!("exit={status}"),
+        None => format!("exit=none fault={:?}", run.fault),
+    };
+    let fault_address = match (&run.guest_fault, run.chain_exit) {
+        (Some(fault), _) => format!("0x{:x}", fault.address),
+        (None, Some(address)) => format!("0x{address:x}"),
+        (None, None) => "none".to_owned(),
+    };
+    eprintln!(
+        "summary {ended} fault_address={fault_address} steps={} translations={} entries={} syscalls={} out_bytes={} err_bytes={}",
+        run.steps,
+        run.translations,
+        run.engine_entries,
+        run.syscalls,
+        run.stdout.len(),
+        run.stderr.len(),
+    );
     match run.exit {
         Some(status) => {
             eprintln!("exit {status}");
