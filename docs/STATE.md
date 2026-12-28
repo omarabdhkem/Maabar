@@ -42,6 +42,20 @@ returns the mapped address. So the shape is "a resumed body with several instruc
 and it is not yet established whether the engine is skipping them or the emulator is resuming
 somewhere it should not. That is the first thing the next run should settle.
 
+## What is next, in order
+
+1. **Settle the anomaly above.** It is the highest-value thing in this repository: if the resume path
+   drops instructions after a call, every libc function that does work after a syscall is affected,
+   and printing is a lot of work after a syscall. The repro is `anomaly-mmapmin.rs` (13 instructions,
+   two `svc #0`), with the transcript beside it in the same place.
+2. **`openat`, `read`, `close`, `lseek`, `fcntl`, `uname`, `fstat`.** None of them is in the table
+   yet, and each needs the same two things the calls in milestone 10 got: an answer that is true, and
+   a guest fixture that proves the guest continued with it in `X0`. A descriptor that holds a real
+   file is the cheap part — `FileDescriptors` has a slot a `std::fs::File` can sit in — and `fstat`
+   is the one to be careful with: a `struct stat` filled in wrongly is a lie that reads as data.
+3. **Then the pin.** `engine-main-faee369` moves the pin; it is unmerged until the image gets
+   somewhere, so that main never claims more than it does.
+
 ## Waiting on the engine
 
 The integer load/store batch (unscaled, register-offset, pre/post-index) — see the wall below. The
