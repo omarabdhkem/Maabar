@@ -230,6 +230,23 @@ pub fn run_image_with_slots(
     let mut exception = None;
     let mut guest_fault = None;
     let fault = loop {
+        // The state the call is entered with, kept because the replay that
+        // identifies which of several identical exception words ran has to start
+        // here and not from the state the fault left: a body that has already
+        // moved the stack pointer would read its arguments from the wrong place
+        // on the second run and never reach the instruction that faulted.
+        let entry_state = GuestContext {
+            registers: context.registers,
+            sp: context.sp,
+            flags: context.flags,
+            fault: 0,
+            memory: context.memory,
+            steps: context.steps,
+            thread_pointer: context.thread_pointer,
+            exception: 0,
+            fault_address: 0,
+            fault_address_valid: 0,
+        };
         runtime.call(entry_point, &mut context);
         let fault = Fault::from_code(context.fault);
         match fault {
@@ -242,7 +259,7 @@ pub fn run_image_with_slots(
                     immediate,
                     slots,
                     entry_point,
-                    &context,
+                    &entry_state,
                 );
                 let site =
                     attribute_exception(&bodies, ExceptionKind::SupervisorCall, immediate, located);
