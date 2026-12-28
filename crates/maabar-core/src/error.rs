@@ -149,6 +149,14 @@ pub enum MaabarError {
         symbol: String,
         /// Guest address of the refused instruction.
         guest_address: u64,
+        /// How many bodies the code map carried when the refusal stopped the run.
+        bodies: usize,
+        /// How many call targets the runtime had translated by then.
+        translations: usize,
+        /// How many times the emulator entered the engine by then.
+        engine_entries: usize,
+        /// How many supervisor calls the run had answered by then.
+        syscalls: usize,
         /// The engine's own refusal.
         error: translation_core::TranslationError,
     },

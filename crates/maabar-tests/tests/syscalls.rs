@@ -98,6 +98,9 @@ fn the_descriptor_table_closes_duplicates_and_reports_its_streams() {
     assert_eq!(run.exit, Some(0), "every check held");
     assert_eq!(run.stdout, b"y\n", "the bytes written through the copy");
     assert_eq!(run.syscalls, 8, "seven checks and the exit");
+    // One entry for the process, then one for each call the emulator came back
+    // from: the last call is the exit, which it does not come back from.
+    assert_eq!(run.engine_entries, 8, "an entry per call that returned");
 }
 
 #[test]

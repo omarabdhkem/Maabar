@@ -128,6 +128,7 @@ fn an_indirect_call_is_refused_by_the_engine_by_name() {
             symbol,
             guest_address,
             error,
+            ..
         } => {
             assert_eq!(symbol, "_start", "the refusal is attributed to the caller");
             assert_eq!(guest_address, image.entry + 16);

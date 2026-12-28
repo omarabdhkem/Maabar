@@ -6,7 +6,7 @@ use maabar_core::{AddressSpace, Fault, Image, MaabarError, RegionKind, run_image
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
-              [--slot SLOT=SYMBOL]... [--layout]
+              [--slot SLOT=SYMBOL]... [--layout] [--stats]
 
 Runs the image's function bodies as one translation unit through the engine.
 With no --entry, the image's own entry point is used. --arg, --arg-symbol and
@@ -16,7 +16,9 @@ thread pointer, the way a loader hands a guest an address.
 --slot fills a slot in the code map: the address of the object named on the left
 holds the address of the symbol on the right, which is what makes a PLT-shaped
 call resolve. --layout prints the address space the image produces and does not
-run it.";
+run it. --stats prints one line of counts for the run - bodies in the code map,
+targets translated, times the emulator entered the engine, supervisor calls
+answered - and leaves the rest of the report as it is.";
 
 enum Argument {
     Value(u64),
@@ -29,6 +31,7 @@ fn main() -> ExitCode {
     let mut image_path = None;
     let mut entry = None;
     let mut layout = false;
+    let mut stats = false;
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
     while let Some(argument) = arguments.next() {
@@ -74,6 +77,7 @@ fn main() -> ExitCode {
                 None => return fail("--slot needs SLOT=SYMBOL"),
             },
             "--layout" => layout = true,
+            "--stats" => stats = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -136,7 +140,24 @@ fn main() -> ExitCode {
     }
     let run = match run_image_with_slots(&image, entry.as_deref(), registers, &slots) {
         Ok(run) => run,
-        Err(error) => return fail(&format!("{error}")),
+        Err(error) => {
+            // A refused run still has a cost, and it is the one worth recording:
+            // the counts are what the run got through before the engine stopped it.
+            if stats
+                && let MaabarError::Refused {
+                    bodies,
+                    translations,
+                    engine_entries,
+                    syscalls,
+                    ..
+                } = &error
+            {
+                eprintln!(
+                    "bodies={bodies} translations={translations} entries={engine_entries} syscalls={syscalls}"
+                );
+            }
+            return fail(&format!("{error}"));
+        }
     };
     // The guest's bytes go to the host's own streams and nothing else does, so
     // `maabar image > out` gives exactly what the guest wrote. Everything the
@@ -149,6 +170,20 @@ fn main() -> ExitCode {
     if !run.stderr.is_empty() {
         let _ = std::io::stderr().write_all(&run.stderr);
         let _ = std::io::stderr().flush();
+    }
+    if stats {
+        // One line, key=value, for scripts: everything here is counted, not
+        // estimated. `entries` is the emulator's own side of the traffic - one
+        // per call target it entered and one per supervisor call it came back
+        // from - and not a count of translated blocks, which the engine does not
+        // report.
+        eprintln!(
+            "bodies={} translations={} entries={} syscalls={}",
+            run.bodies.len(),
+            run.translations,
+            run.engine_entries,
+            run.syscalls
+        );
     }
     eprintln!(
         "entry {} at 0x{:x}, code map of {} bodies: {}",

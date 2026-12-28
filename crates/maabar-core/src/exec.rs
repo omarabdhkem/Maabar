@@ -140,6 +140,12 @@ pub struct Run {
     /// How many call targets the runtime translated, which is a cache miss
     /// count: a second run of the same image translates nothing new.
     pub translations: usize,
+    /// How many times the emulator entered the engine: once for the entry, and
+    /// once for every supervisor call it answered and came back from. It is not
+    /// the number of translated blocks entered - a unit chains its own blocks
+    /// without returning to the emulator, and the engine reports no count for
+    /// that - so it is the emulator's side of the traffic and nothing more.
+    pub engine_entries: usize,
 }
 
 /// Run an image, entered at `entry_symbol` or at the image's own entry point.
@@ -226,6 +232,7 @@ pub fn run_image_with_slots(
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
     let mut syscalls = 0usize;
+    let mut engine_entries = 0usize;
     let mut exit = None;
     let mut exception = None;
     let mut guest_fault = None;
@@ -253,6 +260,7 @@ pub fn run_image_with_slots(
         // root, which for a continuation throws away the return address the
         // guest needs: a body that writes and then returns would return to zero
         // and the chain would end as if the process had finished.
+        engine_entries += 1;
         if syscalls == 0 {
             runtime.call(entry_point, &mut context);
         } else {
@@ -343,6 +351,10 @@ pub fn run_image_with_slots(
                         MaabarError::Refused {
                             symbol: refusal.symbol.clone(),
                             guest_address: refusal.guest_address(),
+                            bodies: bodies.len(),
+                            translations: runtime.translations(),
+                            engine_entries,
+                            syscalls,
                             error,
                         }
                     }
@@ -379,6 +391,7 @@ pub fn run_image_with_slots(
         stderr: process.io.err,
         syscalls,
         translations,
+        engine_entries,
     })
 }
 

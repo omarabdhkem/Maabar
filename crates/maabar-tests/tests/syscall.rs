@@ -92,10 +92,20 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
         MaabarError::Refused {
             symbol,
             guest_address,
+            bodies,
+            translations,
+            engine_entries,
+            syscalls,
             error,
         } => {
             assert_eq!(symbol, "_start");
             assert_eq!(guest_address, image.entry);
+            // A run that refuses on its first entry has entered the engine once
+            // and answered nothing, and it carries the whole code map with it.
+            assert_eq!(engine_entries, 1, "the entry, and nothing after it");
+            assert_eq!(syscalls, 0, "no call was answered");
+            assert_eq!(bodies, 1, "the one body the fixture has");
+            assert_eq!(translations, 0, "nothing was called");
             assert!(
                 matches!(
                     error,
