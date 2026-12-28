@@ -60,10 +60,10 @@ fn writev_assembles_buffers_that_live_in_two_different_regions() {
 
 #[test]
 fn a_call_the_table_does_not_hold_still_refuses_by_number() {
-    // `read` is not in the table, and the refusal names it rather than returning a
+    // `futex` is not in the table, and the refusal names it rather than returning a
     // zero the guest would act on.
     let image = Image::parse(&guest("syscall_unknown")).expect("parse");
-    let error = run_image(&image, None, [0; 6]).expect_err("read is not answered");
+    let error = run_image(&image, None, [0; 6]).expect_err("futex is not answered");
     let text = error.to_string();
-    assert!(text.contains("63"), "{text}");
+    assert!(text.contains("98"), "{text}");
 }

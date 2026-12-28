@@ -17,6 +17,7 @@ use translation_core::GuestMemory;
 use crate::space::PAGE_SIZE;
 
 /// Linux's `EBADF`: the descriptor is not open for this.
+pub const ENOENT: u64 = 2;
 pub const EBADF: u64 = 9;
 /// Linux's `EFAULT`: the buffer is not in the process's address space.
 pub const EFAULT: u64 = 14;
@@ -40,6 +41,16 @@ pub struct Call {
 #[must_use]
 pub fn call(number: u64) -> Option<Call> {
     let name = match number {
+        17 => "getcwd",
+        23 => "dup",
+        24 => "dup3",
+        25 => "fcntl",
+        57 => "close",
+        63 => "read",
+        79 => "newfstatat",
+        80 => "fstat",
+        113 => "clock_gettime",
+        135 => "rt_sigprocmask",
         64 => "write",
         66 => "writev",
         93 => "exit",
@@ -99,6 +110,40 @@ impl FileDescriptors {
         usize::try_from(descriptor)
             .ok()
             .and_then(|index| self.slots.get(index).copied().flatten())
+    }
+
+    /// Close a descriptor. `true` when a slot was open there.
+    pub fn close(&mut self, descriptor: u64) -> bool {
+        let Some(slot) = usize::try_from(descriptor)
+            .ok()
+            .and_then(|index| self.slots.get_mut(index))
+        else {
+            return false;
+        };
+        slot.take().is_some()
+    }
+
+    /// Put `stream` in the lowest free slot at or above `minimum`.
+    pub fn insert(&mut self, stream: Stream, minimum: u64) -> Option<u64> {
+        let start = usize::try_from(minimum).ok()?;
+        while self.slots.len() < start + 1 {
+            self.slots.push(None);
+        }
+        let index = self.slots.iter().skip(start).position(Option::is_none)? + start;
+        self.slots[index] = Some(stream);
+        Some(index as u64)
+    }
+
+    /// Put `stream` in exactly this slot, closing whatever was there.
+    pub fn install(&mut self, descriptor: u64, stream: Stream) -> bool {
+        let Ok(index) = usize::try_from(descriptor) else {
+            return false;
+        };
+        while self.slots.len() <= index {
+            self.slots.push(None);
+        }
+        self.slots[index] = Some(stream);
+        true
     }
 
     /// How many descriptor slots the table has.
@@ -172,6 +217,9 @@ pub struct Process {
     heap_end: u64,
     /// The next address an anonymous mapping may take, growing down.
     mapping_top: u64,
+    /// The blocked-signal mask, as the guest set it. Nothing is ever delivered,
+    /// so this is bookkeeping and says so.
+    sigprocmask: u64,
 }
 
 impl Process {
@@ -185,6 +233,7 @@ impl Process {
             heap_start,
             heap_end: heap_start,
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
+            sigprocmask: 0,
         }
     }
 
@@ -232,6 +281,16 @@ pub fn answer(
         64 => Ok(Answer::Return(write(arguments, memory, process))),
         66 => Ok(Answer::Return(writev(arguments, memory, process))),
         29 => Ok(Answer::Return(ioctl(arguments, process))),
+        17 => Ok(Answer::Return(getcwd(arguments, memory))),
+        23 => Ok(Answer::Return(dup(arguments, process, 0))),
+        24 => Ok(Answer::Return(dup3(arguments, process))),
+        25 => Ok(Answer::Return(fcntl(arguments, process))),
+        57 => Ok(Answer::Return(close(arguments, process))),
+        63 => Ok(Answer::Return(read(arguments, memory, process))),
+        79 => Ok(Answer::Return(newfstatat(arguments, process))),
+        80 => Ok(Answer::Return(fstat(arguments, memory, process))),
+        113 => Ok(Answer::Return(clock_gettime(arguments, memory))),
+        135 => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         218 => Ok(Answer::Return(1)),
@@ -314,6 +373,241 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
 /// asks about the device behind it is answered with `ENOTTY`, which is what Linux
 /// answers for a pipe, and that is a fact about this process rather than a
 /// placeholder.
+/// `close(fd)`: zero, or `EBADF` when nothing is open there.
+fn close(arguments: &[u64; 6], process: &mut Process) -> u64 {
+    if process.descriptors.close(arguments[0]) {
+        0
+    } else {
+        negated(EBADF)
+    }
+}
+
+/// `read(fd, buffer, count)`: the count read, or a negative errno.
+///
+/// The emulator gives the guest no input, so a read of standard input is end of
+/// file and says so with zero. A descriptor open on an output stream is not
+/// readable, and one that was never opened or was closed is `EBADF`: those are
+/// three different answers and the guest can tell them apart.
+fn read(arguments: &[u64; 6], memory: &GuestMemory, process: &Process) -> u64 {
+    let (descriptor, buffer, count) = (arguments[0], arguments[1], arguments[2]);
+    match process.descriptors.stream(descriptor) {
+        Some(Stream::Input) => {
+            if count > 0 && guest_bytes(memory, buffer, count).is_none() {
+                return negated(EFAULT);
+            }
+            0
+        }
+        Some(Stream::Output | Stream::Error) | None => negated(EBADF),
+    }
+}
+
+/// `dup(fd)` and `F_DUPFD`: a new descriptor on the same stream.
+fn dup(arguments: &[u64; 6], process: &mut Process, minimum: u64) -> u64 {
+    let Some(stream) = process.descriptors.stream(arguments[0]) else {
+        return negated(EBADF);
+    };
+    let minimum = if arguments.len() > 1 && arguments[1] > minimum {
+        arguments[1]
+    } else {
+        minimum
+    };
+    process
+        .descriptors
+        .insert(stream, minimum)
+        .unwrap_or(negated(EBADF))
+}
+
+/// `dup3(old, new, flags)`: put the stream of `old` in the slot `new`.
+fn dup3(arguments: &[u64; 6], process: &mut Process) -> u64 {
+    const O_CLOEXEC: u64 = 0o2000000;
+    let (old, new, flags) = (arguments[0], arguments[1], arguments[2]);
+    if old == new || flags & !O_CLOEXEC != 0 {
+        return negated(EINVAL);
+    }
+    let Some(stream) = process.descriptors.stream(old) else {
+        return negated(EBADF);
+    };
+    if process.descriptors.install(new, stream) {
+        new
+    } else {
+        negated(EBADF)
+    }
+}
+
+/// `fcntl(fd, command, argument)`: the descriptor commands this process keeps.
+///
+/// The flags a descriptor can carry here are the ones the emulator has a state
+/// for, which is none of them: there is no `FD_CLOEXEC` because there is no exec,
+/// and no file-status flags because the streams have no state to change. A
+/// command that would have to invent an answer is `EINVAL`.
+fn fcntl(arguments: &[u64; 6], process: &mut Process) -> u64 {
+    const F_DUPFD: u64 = 0;
+    const F_GETFD: u64 = 1;
+    const F_SETFD: u64 = 2;
+    const F_GETFL: u64 = 3;
+    const F_SETFL: u64 = 4;
+    const O_WRONLY: u64 = 1;
+    let (descriptor, command, argument) = (arguments[0], arguments[1], arguments[2]);
+    let Some(stream) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    match command {
+        F_GETFD | F_SETFD | F_SETFL => 0,
+        F_GETFL => match stream {
+            Stream::Input => 0,
+            Stream::Output | Stream::Error => O_WRONLY,
+        },
+        F_DUPFD => process
+            .descriptors
+            .insert(stream, argument)
+            .unwrap_or(negated(EBADF)),
+        _ => negated(EINVAL),
+    }
+}
+
+/// `fstat(fd, statbuf)`: what this process can truthfully say about a stream.
+///
+/// The mode says character device, because that is what a stream is here: it has
+/// no file behind it and no seek. The size is the bytes the guest has written to
+/// that stream, which is a real number this process holds. The user and group are
+/// `-1`: this process has no identity, and zero would be a claim to be root.
+fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u64 {
+    let Some(stream) = process.descriptors.stream(arguments[0]) else {
+        return negated(EBADF);
+    };
+    let size = match stream {
+        Stream::Input => 0,
+        Stream::Output => process.io.out.len() as u64,
+        Stream::Error => process.io.err.len() as u64,
+    };
+    match fill_stat(memory, arguments[1], size) {
+        Ok(()) => 0,
+        Err(errno) => errno,
+    }
+}
+
+/// `newfstatat(dirfd, path, statbuf, flags)`: there is no filesystem here.
+fn newfstatat(_arguments: &[u64; 6], _process: &Process) -> u64 {
+    negated(ENOENT)
+}
+
+/// Write a `struct stat` into guest memory from the offsets in [`crate::layout`].
+fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64) -> Result<(), u64> {
+    use crate::layout::{STAT, STAT_SIZE, field};
+    const S_IFCHR: u64 = 0o020000;
+    const PERMISSIONS: u64 = 0o666;
+    for byte in 0..STAT_SIZE as u64 {
+        memory
+            .write_width(address + byte, 1, 0)
+            .map_err(|_| negated(EFAULT))?;
+    }
+    let fields = [
+        ("st_mode", S_IFCHR | PERMISSIONS, 4),
+        ("st_nlink", 1, 4),
+        ("st_uid", u64::from(u32::MAX), 4),
+        ("st_gid", u64::from(u32::MAX), 4),
+        ("st_size", size, 8),
+        ("st_blksize", PAGE_SIZE, 4),
+        ("st_blocks", size.div_ceil(512), 8),
+    ];
+    for (name, value, width) in fields {
+        let at = field(STAT, name).ok_or(negated(EINVAL))?.offset as u64;
+        memory
+            .write_width(address + at, width, value)
+            .map_err(|_| negated(EFAULT))?;
+    }
+    Ok(())
+}
+
+/// `clock_gettime(clock, timespec)`: the host's own clock.
+///
+/// The realtime clock is the host's, and the monotonic one counts from the first
+/// time the guest asked, which is the only epoch a process without one can offer
+/// and is still monotonic across calls.
+fn clock_gettime(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    use crate::layout::{TIMESPEC, field};
+    use std::sync::OnceLock;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    const CLOCK_REALTIME: u64 = 0;
+    const CLOCK_MONOTONIC: u64 = 1;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let (seconds, nanoseconds) = match arguments[0] {
+        CLOCK_REALTIME => match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => (elapsed.as_secs(), u64::from(elapsed.subsec_nanos())),
+            Err(_) => (0, 0),
+        },
+        CLOCK_MONOTONIC => {
+            let elapsed = EPOCH.get_or_init(Instant::now).elapsed();
+            (elapsed.as_secs(), u64::from(elapsed.subsec_nanos()))
+        }
+        _ => return negated(EINVAL),
+    };
+    let Some(sec_at) = field(TIMESPEC, "tv_sec") else {
+        return negated(EINVAL);
+    };
+    let Some(nsec_at) = field(TIMESPEC, "tv_nsec") else {
+        return negated(EINVAL);
+    };
+    let written = memory
+        .write_width(arguments[1] + sec_at.offset as u64, 8, seconds)
+        .and_then(|()| memory.write_width(arguments[1] + nsec_at.offset as u64, 8, nanoseconds));
+    match written {
+        Ok(()) => 0,
+        Err(_) => negated(EFAULT),
+    }
+}
+
+/// `getcwd(buffer, size)`: the emulator's process stands at the root.
+///
+/// It has no directory to report and no way to change one, so `/` is the whole
+/// truth about it: a path built from this names the root, which is where a process
+/// with no working directory is.
+fn getcwd(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+    let (buffer, size) = (arguments[0], arguments[1]);
+    if size < 2 {
+        return negated(EINVAL);
+    }
+    match memory
+        .write_width(buffer, 1, u64::from(b'/'))
+        .and_then(|()| memory.write_width(buffer + 1, 1, 0))
+    {
+        Ok(()) => buffer,
+        Err(_) => negated(EFAULT),
+    }
+}
+
+/// `rt_sigprocmask(how, set, oldset, sigsetsize)`: the mask, kept and not acted on.
+///
+/// No signal is ever delivered to this process, so a mask can only be bookkeeping.
+/// It is still kept, because a guest that blocks and unblocks and reads the old
+/// mask back is asking a question this emulator can answer truthfully.
+fn rt_sigprocmask(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    const SIG_BLOCK: u64 = 0;
+    const SIG_UNBLOCK: u64 = 1;
+    const SIG_SETMASK: u64 = 2;
+    let (how, set, oldset, size) = (arguments[0], arguments[1], arguments[2], arguments[3]);
+    if size != 8 {
+        return negated(EINVAL);
+    }
+    let previous = process.sigprocmask;
+    if oldset != 0 && memory.write_width(oldset, 8, previous).is_err() {
+        return negated(EFAULT);
+    }
+    if set != 0 {
+        let requested = match guest_bytes(memory, set, 8) {
+            Some(bytes) => u64::from_le_bytes(bytes.try_into().expect("8 bytes")),
+            None => return negated(EFAULT),
+        };
+        process.sigprocmask = match how {
+            SIG_BLOCK => previous | requested,
+            SIG_UNBLOCK => previous & !requested,
+            SIG_SETMASK => requested,
+            _ => return negated(EINVAL),
+        };
+    }
+    if oldset != 0 { oldset } else { 0 }
+}
+
 fn ioctl(arguments: &[u64; 6], process: &mut Process) -> u64 {
     match stream_for(arguments[0], process) {
         Ok(_) => negated(ENOTTY),
@@ -507,7 +801,9 @@ mod tests {
         assert_eq!(call(94).map(|call| call.name), Some("exit_group"));
         assert_eq!(call(222).map(|call| call.name), Some("mmap"));
         assert_eq!(call(214).map(|call| call.name), Some("brk"));
-        assert_eq!(call(63), None, "read is not answered yet");
+        assert_eq!(call(63).map(|call| call.name), Some("read"));
+        assert_eq!(call(57).map(|call| call.name), Some("close"));
+        assert_eq!(call(98), None, "futex is not answered");
     }
 
     #[test]
@@ -721,8 +1017,117 @@ mod tests {
     fn a_call_the_table_does_not_hold_is_unanswered_by_number() {
         let (mut memory, mut process) = setup(b"");
         assert_eq!(
-            answer(63, &[0; 6], &mut memory, &mut process),
-            Err(Unanswered { number: 63 })
+            answer(98, &[0; 6], &mut memory, &mut process),
+            Err(Unanswered { number: 98 }),
+            "futex has no honest answer in a process with one thread"
+        );
+    }
+    #[test]
+    fn a_descriptor_can_be_closed_and_the_slot_reused() {
+        let mut descriptors = FileDescriptors::standard();
+        assert_eq!(descriptors.stream(2), Some(Stream::Error));
+        assert!(descriptors.close(2), "the slot was open");
+        assert_eq!(descriptors.stream(2), None, "and now it is not");
+        assert!(!descriptors.close(2), "closing it again is EBADF");
+        assert_eq!(
+            descriptors.insert(Stream::Output, 0),
+            Some(2),
+            "the lowest free slot, which is the one just closed"
+        );
+        assert_eq!(descriptors.stream(2), Some(Stream::Output));
+    }
+
+    #[test]
+    fn dup_takes_the_lowest_free_descriptor_and_shares_the_stream() {
+        let mut process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        process.descriptors.close(1);
+        assert_eq!(
+            dup(&[2, 0, 0, 0, 0, 0], &mut process, 0),
+            1,
+            "slot 1 is free and is the lowest"
+        );
+        assert_eq!(process.descriptors.stream(1), Some(Stream::Error));
+        assert_eq!(
+            dup(&[7, 0, 0, 0, 0, 0], &mut process, 0),
+            negated(EBADF),
+            "a descriptor that was never opened"
+        );
+    }
+
+    #[test]
+    fn fcntl_answers_only_the_commands_it_has_state_for() {
+        let mut process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        assert_eq!(fcntl(&[1, 1, 0, 0, 0, 0], &mut process), 0, "F_GETFD");
+        assert_eq!(
+            fcntl(&[1, 3, 0, 0, 0, 0], &mut process),
+            1,
+            "F_GETFL says write-only for standard output"
+        );
+        assert_eq!(
+            fcntl(&[1, 99, 0, 0, 0, 0], &mut process),
+            negated(EINVAL),
+            "a command with no answer here"
+        );
+        assert_eq!(
+            fcntl(&[9, 1, 0, 0, 0, 0], &mut process),
+            negated(EBADF),
+            "a descriptor that is not open"
+        );
+    }
+
+    #[test]
+    fn fstat_fills_a_stat_with_the_offsets_the_layout_names() {
+        use crate::layout::{STAT, field};
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x30_0000, vec![0u8; 0x1000])
+            .expect("map");
+        let mut process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        process.io.push(Stream::Output, b"abc");
+        assert_eq!(fstat(&[1, 0x30_0000, 0, 0, 0, 0], &mut memory, &process), 0);
+        let mode_at = field(STAT, "st_mode").expect("st_mode").offset as u64;
+        let size_at = field(STAT, "st_size").expect("st_size").offset as u64;
+        let mode = memory.read_width(0x30_0000 + mode_at, 4).expect("mode");
+        assert_eq!(mode & 0o170000, 0o020000, "a character device");
+        let size = memory.read_width(0x30_0000 + size_at, 8).expect("size");
+        assert_eq!(size, 3, "the bytes written to that stream");
+    }
+
+    #[test]
+    fn read_is_end_of_file_on_input_and_ebadf_on_a_closed_descriptor() {
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x30_0000, vec![0u8; 0x1000])
+            .expect("map");
+        let mut process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        assert_eq!(
+            read(&[0, 0x30_0000, 4, 0, 0, 0], &memory, &process),
+            0,
+            "the emulator gives the guest no input"
+        );
+        process.descriptors.close(0);
+        assert_eq!(
+            read(&[0, 0x30_0000, 4, 0, 0, 0], &memory, &process),
+            negated(EBADF)
+        );
+    }
+
+    #[test]
+    fn getcwd_says_the_root_and_refuses_a_buffer_that_cannot_hold_it() {
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x30_0000, vec![0u8; 0x1000])
+            .expect("map");
+        assert_eq!(getcwd(&[0x30_0000, 64, 0, 0, 0, 0], &mut memory), 0x30_0000);
+        assert_eq!(
+            memory.read_width(0x30_0000, 1).expect("byte"),
+            u64::from(b'/')
+        );
+        assert_eq!(memory.read_width(0x30_0001, 1).expect("byte"), 0);
+        assert_eq!(
+            getcwd(&[0x30_0000, 1, 0, 0, 0, 0], &mut memory),
+            negated(EINVAL),
+            "a buffer that cannot hold the slash and its terminator"
         );
     }
 }

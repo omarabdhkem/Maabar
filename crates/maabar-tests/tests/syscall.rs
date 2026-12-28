@@ -44,10 +44,10 @@ fn an_exit_status_comes_from_a_supervisor_call() {
 #[test]
 fn a_supervisor_call_the_table_does_not_hold_is_refused_by_number() {
     let image = Image::parse(&guest("syscall_unknown")).expect("parse");
-    let error = run_image(&image, None, [0; 6]).expect_err("read is not implemented");
+    let error = run_image(&image, None, [0; 6]).expect_err("futex is not implemented");
     match error {
         MaabarError::UnimplementedSyscall { number, site } => {
-            assert_eq!(number, 63, "AArch64 Linux's read");
+            assert_eq!(number, 98, "AArch64 Linux's futex");
             assert!(
                 site.contains("_start"),
                 "the refusal names the body: {site}"
