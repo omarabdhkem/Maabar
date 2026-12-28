@@ -82,17 +82,17 @@ Each is the first word the engine refused on that head, with the address it was 
 | `aff6bca` | `0x264b84` | `0x3d800000` | SIMD&FP byte load/store |
 | `1fc66ae` | `0x264ba4` | `0xad010000` | loads and stores, class `10101101000` |
 | `4761edf` | `0x264ba4` | `0xad010000` | the same word at the same address as `1fc66ae` |
+| `718a18c` | `0x264bc0` | `0x7a402820` | data processing (register), class `01111010010` |
+| `eed05d3` | `0x264bc0` | `0x7a402820` | the same word at the same address as `718a18c` |
 
 ## What is left, by size
 
-At the census on `1fc66ae`: 4263 bodies, 74230 words, 3485 refused (4.69%), 123 classes. Twelve
-classes account for 2956 of the refused words:
+At the census on `eed05d3`: 4263 bodies, 74230 words, 2875 refused (3.87%), 1643 distinct words, 112
+classes. The twelve largest classes account for 1523 of the refused words:
 
 ```text
-   272  0xad018500  loads and stores
    248  0x53087eda  data processing (immediate)
    236  0xd3483f0b  data processing (immediate)
-   219  0xad4807e0  loads and stores
    208  0xd37f1914  data processing (immediate)
    147  0x6f00e400  SIMD and FP
    116  0x7200035f  data processing (immediate)
@@ -101,7 +101,13 @@ classes account for 2956 of the refused words:
     91  0xfa4a2120  data processing (register)
     75  0x3319199b  data processing (immediate)
     72  0xd50339bf  branch, exception or system
+    72  0x39c0050c  loads and stores
+    58  0x6f310484  SIMD and FP
 ```
+
+The pair class the run met first, `10101101000`, is gone from that list: 272 words at `1fc66ae`,
+none refused here. The image still stops on `0x7a402820`, in the `103` line above, before any of
+this is reached a second time.
 
 The print path itself is cheap: `main`, `lang_start_internal`, the stdio impl and `write` hold about
 thirty refused words between them. The heavy functions reachable from `main` are
@@ -111,26 +117,30 @@ initialises, not while it prints.
 
 ## What a run costs at this head
 
-Measured on `4761edf`, 9 repetitions each, on the machine this was written on; the
-absolute times mean nothing on another machine, and the counts do:
+Measured on `eed05d3`, 9 repetitions each, on the machine this was written on; the absolute times
+mean nothing on another machine, and the counts do:
 
 | | median | what it is |
 | --- | --- | --- |
 | layout | 5.0 ms | parse the ELF, map the address space, build the code map of 4263 bodies |
-| run | 69.2 ms | layout plus the run, until the engine refuses at `0x264ba4` |
-| census | 20.0 ms | all 4263 bodies translated statically, the whole decode surface |
+| run | 71.1 ms | layout plus the run, until the engine refuses at `0x264bc0` |
+| census | 20.9 ms | all 4263 bodies translated statically, the whole decode surface |
 
-The run's counts at the moment it stopped: `bodies=4263 translations=4 entries=1
-syscalls=0`. Four call targets were translated and the emulator entered the engine
-once; the refusal is inside that first entry, so nothing the guest asks for was ever
-answered. The code map is built before anything runs, which is why its 4263 bodies
-are all there while the run has translated four.
+The run's counts at the moment it stopped: `bodies=4263 translations=4 entries=1 syscalls=0`. Four
+call targets were translated and the emulator entered the engine once; the refusal is inside that
+first entry, so nothing the guest asks for was ever answered. The code map is built before anything
+runs, which is why its 4263 bodies are all there while the run has translated four.
 
-`entries` counts the emulator's own entries into the engine - once for the process
-and once for every supervisor call it came back from - and is not a count of
-translated blocks entered. A unit chains its blocks without returning to the
-emulator and the engine reports no count for that, so the only block-level number
-available from outside is the number of bodies in the code map.
+Two engine batches have landed since the first baseline and the numbers have not moved: `4761edf`
+measured 5.0 / 69.2 / 20.0 with the same counts, `718a18c` and `eed05d3` measure the same as each
+other. The reason is the `entries` count. The run never leaves its first entry into the engine, so a
+word decoded past the refusal costs nothing measurable here; the cost of a batch shows up only when
+the run gets out of that entry and starts translating bodies it had not reached.
+
+`entries` counts the emulator's own entries into the engine - once for the process and once for every
+supervisor call it came back from - and is not a count of translated blocks entered. A unit chains
+its blocks without returning to the emulator and the engine reports no count for that, so the only
+block-level number available from outside is the number of bodies in the code map.
 
 ```sh
 scripts/measure-image.sh /path/to/hello_aarch64
