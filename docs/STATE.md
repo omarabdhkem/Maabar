@@ -1,4 +1,4 @@
-# State, 28 December 2026, 13:41 EET
+# State, 28 December 2026, 13:43 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table`; every number here was measured on the head named
@@ -82,6 +82,28 @@ first `svc` with the same immediate, and this image has many `svc #0` sites. It 
 The fix is to resume at the address the engine executed, and where the engine cannot supply it, to refuse
 the call rather than guess a resume point - a guessed resume runs plausible code, which is the most
 expensive kind of wrong.
+
+### The one open item, and it is an engine request
+
+The engine reports the exception's immediate but not the `pc` it executed, so this emulator has to find the
+call site itself: `locate` builds the word, finds every body that holds it, and where there are several it
+replays the chain with `brk` markers to see which one ran. The replay picked the wrong `svc #0` in a run
+whose ppoll went through the trampoline, which is the cause of everything this document has been chasing.
+
+The fix belongs in the engine and is one field: the guest `pc` of the exception instruction, stored beside
+`exception` in the lowering of `Arm64Instruction::Exception` in `crates/translation-core/src/translator.rs`,
+where the instruction's address is already known. With it, `locate` becomes a lookup and the replay
+disappears.
+
+A narrowing that needs no engine change was tried and reverted: keeping only the candidates inside the body
+the chain entered last. It is sound in principle and wrong in this image - the first call of the run is
+`set_tid_address` at `svc #0` in `sysconf+0x108`, and the last body the trace names is a different one, so
+the filter emptied the candidate list and the run refused. It is recorded here so it is not tried again
+without a reason to think the last-body rule holds.
+
+The harness refuses rather than guesses in the meantime. The test for the fix is a caller with two `svc`
+sites that share an immediate, calling through the one that is not first, asserting the resume lands after
+the site that actually executed - written against the engine field, not against the replay.
 
 ### Reproducing the run
 
