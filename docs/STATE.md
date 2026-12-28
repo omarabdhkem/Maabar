@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:37 EET
+# State, 28 December 2026, 11:42 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `4949ed3`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `732e101`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,7 +17,7 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `4949ed3`,
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `732e101`,
   pinning the engine at `a73cc8a`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
@@ -305,7 +305,15 @@ alone does not zero it. Recording `SP` in the engine's body-entry trace, or a wa
 and read the context, would turn the four-point question into one run.
 
 `--peek ADDRESS` reads eight bytes of guest memory when a run ends, and it settles the CAS: the slot
-at `0x28fa88` went from zero to one, so the compare matched and the store landed. Census at this head: 4263 bodies, 74230 words, 2681 refused
+at `0x28fa88` went from zero to one, so the compare matched and the store landed. `tests/stack_pointer.rs`
+now proves the same thing without the image: a balanced `sub sp` / `add sp` returns the stack pointer
+unchanged, and `0xc8a07c41` leaves it unchanged on both the matching and the missing compare, storing
+only on the match. So the CAS is not the mechanism, and the candidates that remain are the frame
+arithmetic at `0x26d0e8` onwards - one `sub sp, sp, #0x40` and four `add sp, sp, #0x40` - and anything
+else in the chain that the sixteen-entry SP sample will name.
+
+The stack is not zero at the entry stack pointer - a peek there reads 1 - so a test that reads the
+stack is not a controlled read. Both CAS fixtures target a mapped data slot that the loader zero-fills. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
