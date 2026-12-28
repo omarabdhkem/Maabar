@@ -9,7 +9,7 @@ target=aarch64-unknown-none
 out=${1:-guest/bin}
 mkdir -p "$out"
 
-for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_word plt_call write_hello write_bad_fd write_twice read_sp syscall_noops writev_regions auxv_walk branch_over_label resume_after_syscall syscalls_fd write_at_exit syscalls_meta syscalls_poll branch_into_body_32 branch_into_body_64 branch_after_branch refused_register; do
+for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_word plt_call write_hello write_bad_fd write_twice read_sp syscall_noops writev_regions auxv_walk branch_over_label resume_after_syscall syscalls_fd write_at_exit syscalls_meta syscalls_poll branch_into_body_32 branch_into_body_64 branch_after_branch refused_register write_then_unknown; do
     extra=""
     case "$name" in
         # The fixtures with a section nothing in .text references keep it by
@@ -27,7 +27,7 @@ for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read
         write_hello|write_bad_fd|write_twice|syscall_noops) extra="-C link-arg=--no-relax" ;;
         # The vector fixture keeps its .data section and its adrp/add pair.
         auxv_walk|branch_over_label) extra="-C link-arg=--no-relax" ;;
-        write_at_exit|syscalls_fd|syscalls_meta|syscalls_poll) extra="-C link-arg=--no-gc-sections -C link-arg=--no-relax" ;;
+        write_at_exit|syscalls_fd|syscalls_meta|syscalls_poll|write_then_unknown) extra="-C link-arg=--no-gc-sections -C link-arg=--no-relax" ;;
         resume_after_syscall) extra="-C link-arg=--no-relax" ;;
         writev_regions) extra="-C link-arg=--no-gc-sections -C link-arg=--no-relax" ;;
     esac

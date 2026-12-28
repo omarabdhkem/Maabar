@@ -510,26 +510,6 @@ pub fn run_image_watching(
                         continue;
                     }
                     Err(Unanswered { number, detail }) => {
-                        // A stop must not hide what the guest wrote: the run
-                        // ends on an unanswered call rather than on a report, so
-                        // the collected output goes to the sink here, with its
-                        // length on stderr, instead of being dropped with the
-                        // buffer.
-                        {
-                            use std::io::Write as _;
-                            if !process.io.out.is_empty() {
-                                eprintln!(
-                                    "the guest wrote {} byte(s) to stdout before the stop",
-                                    process.io.out.len()
-                                );
-                                let _ = std::io::stdout().write_all(&process.io.out);
-                                let _ = std::io::stdout().flush();
-                            }
-                            if !process.io.err.is_empty() {
-                                let _ = std::io::stderr().write_all(&process.io.err);
-                                let _ = std::io::stderr().flush();
-                            }
-                        }
                         // A run that stops here has already answered calls, and
                         // the last few of them are what says where the guest was
                         // and what it had just asked for. Reported by default: a
@@ -561,6 +541,8 @@ pub fn run_image_watching(
                             number,
                             detail,
                             site: site.to_string(),
+                            stdout: process.io.out.clone(),
+                            stderr: process.io.err.clone(),
                         });
                     }
                 }

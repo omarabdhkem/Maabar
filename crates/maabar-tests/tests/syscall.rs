@@ -136,3 +136,22 @@ fn a_register_fixture_now_decodes_and_runs() {
     let run = run_image(&image, None, [0; 6]).expect("the word decodes now");
     assert_eq!(run.syscalls, 1, "the fixture makes one supervisor call");
 }
+
+#[test]
+fn a_stop_still_carries_what_the_guest_wrote() {
+    let image = Image::parse(&guest("write_then_unknown")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("futex is not implemented");
+    match error {
+        MaabarError::UnimplementedSyscall {
+            number, stdout, ..
+        } => {
+            assert_eq!(number, 98, "AArch64 Linux's futex");
+            assert_eq!(
+                stdout, b"hello\n",
+                "the bytes the guest wrote before the stop ride on the error, \
+                 so a run that ends without a report still says what it printed"
+            );
+        }
+        other => panic!("expected an unimplemented call, got {other:?}"),
+    }
+}

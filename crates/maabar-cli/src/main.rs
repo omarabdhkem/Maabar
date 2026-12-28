@@ -204,6 +204,28 @@ fn main() -> ExitCode {
     ) {
         Ok(run) => run,
         Err(error) => {
+            // A stop must not hide what the guest wrote. The bytes ride on the
+            // error because a run that ends here never produces a report, and a
+            // stop that drops them reports a program that printed as one that
+            // did not.
+            if let MaabarError::UnimplementedSyscall {
+                stdout, stderr, ..
+            } = &error
+            {
+                use std::io::Write as _;
+                if !stdout.is_empty() {
+                    eprintln!(
+                        "the guest wrote {} byte(s) to stdout before the stop",
+                        stdout.len()
+                    );
+                    let _ = std::io::stdout().write_all(stdout);
+                    let _ = std::io::stdout().flush();
+                }
+                if !stderr.is_empty() {
+                    let _ = std::io::stderr().write_all(stderr);
+                    let _ = std::io::stderr().flush();
+                }
+            }
             // A refused run still has a cost, and it is the one worth recording:
             // the counts are what the run got through before the engine stopped it.
             if stats

@@ -97,6 +97,14 @@ pub enum MaabarError {
         /// when the emulator attributed it, and a plain statement when it could
         /// not.
         site: String,
+        /// What the guest had written to standard output when the run stopped.
+        ///
+        /// A run that ends here ends without a report, so the bytes ride on the
+        /// error: a stop that drops them reports a program that printed as one
+        /// that did not.
+        stdout: Vec<u8>,
+        /// The same for standard error.
+        stderr: Vec<u8>,
     },
 
     /// The emulator could not find the instruction a supervisor call came from,
