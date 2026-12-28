@@ -2,10 +2,17 @@
 //!
 //! One run is: take the image's function bodies, hand them to the engine as one
 //! translation unit entered at the requested symbol, translate the unit, and
-//! call it. When the engine refuses a word, the emulator names the symbol and
-//! the offset, then asks the interpreter backend for the same unit and runs
-//! that instead. Both paths are compared on the guest `X0` they leave.
+//! call it. When the engine refuses a word or a register, the emulator names the
+//! symbol and the offset, then asks the interpreter backend for the same unit
+//! and runs that instead. Both paths are compared on the guest `X0` they leave.
+//!
+//! A translated block that faults leaves a fault code and no address, so a guest
+//! fault is located by running the same unit again through the interpreter on a
+//! fresh address space and taking the address from its error. The emulator
+//! reports a located fault with its address and a fault it could not reproduce
+//! without one; it never guesses.
 
+use std::fmt;
 use std::sync::Arc;
 
 use translation_core::{
@@ -27,6 +34,25 @@ pub enum Backend {
     Translator,
     /// The engine's bounded reference interpreter executed the unit.
     Interpreter,
+}
+
+/// A guest memory fault the emulator could put an address on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestFault {
+    /// Guest address of the access that faulted.
+    pub address: u64,
+    /// Width of the access in bytes.
+    pub width: usize,
+}
+
+impl fmt::Display for GuestFault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "guest fault at 0x{:x}, {} byte(s)",
+            self.address, self.width
+        )
+    }
 }
 
 /// The result of one run.
@@ -51,6 +77,10 @@ pub struct Run {
     pub refusal: Option<Refusal>,
     /// Size of the translated x86_64 block, when one was produced.
     pub block_bytes: usize,
+    /// Where a translated guest fault happened, when the interpreter reproduced
+    /// it. `None` when the run did not fault, or when the fault could not be
+    /// located.
+    pub guest_fault: Option<GuestFault>,
 }
 
 impl Run {
@@ -66,8 +96,7 @@ impl Run {
 /// # Errors
 ///
 /// Returns [`MaabarError`] when the image cannot be mapped, the entry symbol is
-/// missing, the engine refuses for a reason other than an unsupported word, or
-/// execution fails.
+/// missing, both engine backends refuse the same body, or execution fails.
 pub fn run_image(
     image: &Image,
     entry_symbol: Option<&str>,
@@ -126,6 +155,10 @@ pub fn run_image_with_budget(
             let executable = ExecutableCode::from_code(code)?;
             let state = GuestState::at_entry(space.stack_pointer(), arguments);
             let run = call_translated(&executable, &state, space.memory_mut());
+            let guest_fault = match run.fault {
+                Fault::GuestFault => localise(image, entry_address, arguments, step_budget),
+                Fault::None | Fault::StepBudget | Fault::Unknown(_) => None,
+            };
             Ok(Run {
                 entry,
                 entry_address,
@@ -136,16 +169,34 @@ pub fn run_image_with_budget(
                 fault: run.fault,
                 refusal: None,
                 block_bytes: code.len(),
+                guest_fault,
             })
         }
-        Err(TranslationError::UnsupportedInstruction { word, offset }) => {
-            let refusal = attribute(&bodies, word, offset);
-            let interpreted = InterpreterBackend::new().translate_unit(&unit)?;
+        Err(error @ (TranslationError::UnsupportedInstruction { .. }
+        | TranslationError::UnsupportedRegister { .. })) => {
+            let refusal = attribute(&bodies, &error);
+            let interpreted = InterpreterBackend::new().translate_unit(&unit);
+            let interpreted = match interpreted {
+                Ok(interpreted) => interpreted,
+                Err(second) => {
+                    return Err(MaabarError::Refused {
+                        symbol: refusal.symbol.clone(),
+                        guest_address: refusal.guest_address(),
+                        error: second,
+                    });
+                }
+            };
             let Some(plan) = interpreted.execution_plan() else {
                 return Err(MaabarError::WrongRepresentation { kind: "native" });
             };
             let plan: Arc<ReferenceInterpreter> = Arc::clone(plan);
-            let state = plan.execute_with_state(arguments, space.memory_mut(), step_budget)?;
+            let state = match plan.execute_with_state(arguments, space.memory_mut(), step_budget) {
+                Ok(state) => state,
+                Err(TranslationError::MemoryOutOfBounds { address, width }) => {
+                    return Err(MaabarError::GuestMemoryFault { address, width });
+                }
+                Err(error) => return Err(MaabarError::Engine(error)),
+            };
             Ok(Run {
                 entry,
                 entry_address,
@@ -156,35 +207,88 @@ pub fn run_image_with_budget(
                 fault: Fault::None,
                 refusal: Some(refusal),
                 block_bytes: 0,
+                guest_fault: None,
             })
         }
         Err(error) => Err(MaabarError::Engine(error)),
     }
 }
 
-/// Name the body a refused word belongs to.
+/// Find the guest address of a fault the translated block reported without one.
+///
+/// The engine's guest-fault code carries no address, so the emulator runs the
+/// same unit through the reference interpreter on a fresh address space and
+/// takes the address from the interpreter's own error. `None` means the
+/// interpreter did not reproduce a memory fault, and the emulator reports the
+/// fault without an address rather than inventing one.
+fn localise(
+    image: &Image,
+    entry_address: u64,
+    arguments: [u64; 6],
+    step_budget: usize,
+) -> Option<GuestFault> {
+    let bodies = image.function_bodies().ok()?;
+    let unit_bodies: Vec<UnitBody<'_>> = bodies
+        .iter()
+        .map(|body| UnitBody {
+            address: body.address,
+            code: body.bytes.as_slice(),
+        })
+        .collect();
+    let unit = TranslationUnit::new(&unit_bodies, entry_address);
+    let interpreted = InterpreterBackend::new().translate_unit(&unit).ok()?;
+    let plan: Arc<ReferenceInterpreter> = Arc::clone(interpreted.execution_plan()?);
+    let mut space = AddressSpace::from_image(image).ok()?;
+    match plan.execute_with_state(arguments, space.memory_mut(), step_budget) {
+        Err(TranslationError::MemoryOutOfBounds { address, width }) => {
+            Some(GuestFault { address, width })
+        }
+        _ => None,
+    }
+}
+
+/// Name the body a refused word or register belongs to.
 ///
 /// The engine's refusal carries a body-relative offset and no body identity, so
-/// the emulator matches the word back against its own bodies. One match is the
-/// answer; several matches are reported as candidates rather than resolved by
-/// picking the first.
-fn attribute(bodies: &[FunctionBody], word: u32, offset: usize) -> Refusal {
+/// the emulator matches it back against its own bodies: by word and offset for
+/// an unsupported instruction, by offset alone for an unsupported register. One
+/// match is the answer; several matches are reported as candidates rather than
+/// resolved by picking the first.
+fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
+    let (word, offset, register) = match error {
+        TranslationError::UnsupportedInstruction { word, offset } => (Some(*word), *offset, None),
+        TranslationError::UnsupportedRegister { register, offset } => (None, *offset, Some(*register)),
+        _ => (None, 0, None),
+    };
     let matches: Vec<&FunctionBody> = bodies
         .iter()
         .filter(|body| {
-            body.bytes
-                .get(offset..offset + 4)
-                .is_some_and(|bytes| u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word)
+            let Some(bytes) = body.bytes.get(offset..offset + 4) else {
+                return false;
+            };
+            match word {
+                Some(word) => u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word,
+                None => true,
+            }
         })
         .collect();
-    let (symbol, address) = match matches.first() {
-        Some(body) => (body.name.clone(), body.address),
-        None => (format!("<unknown body at +{offset}>"), 0),
+    let (symbol, address, word) = match matches.first() {
+        Some(body) => (
+            body.name.clone(),
+            body.address,
+            u32::from_le_bytes(
+                body.bytes[offset..offset + 4]
+                    .try_into()
+                    .expect("4 bytes matched above"),
+            ),
+        ),
+        None => (format!("<unknown body at +{offset}>"), 0, 0),
     };
     Refusal {
         symbol,
         address,
         word,
+        register,
         offset,
         candidates: matches.iter().map(|body| body.name.clone()).collect(),
     }
