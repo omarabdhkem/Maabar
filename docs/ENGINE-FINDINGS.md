@@ -1,10 +1,11 @@
 # What building against the engine turned up
 
-**Measured at Barzek `b150ae1`. Findings 1 to 3 were written on 26 December 2026 while
-building milestone 1; 4 to 7 on 28 December 2026 while building milestone 2; 8 on 28 December
-2026 while building milestone 3.**
+**Findings 1 to 8 were measured at Barzek `b150ae1`; 9 and 10 at `c1521ef`. Findings 1 to 3
+were written on 26 December 2026 while building milestone 1; 4 to 7 on 28 December 2026 while
+building milestone 2; 8 on 28 December 2026 while building milestone 3; 9 and 10 on 28 December
+2026 while building milestone 4.**
 
-Eight findings, in the order they cost time. Each is a fact about the engine as it is today,
+Ten findings, in the order they cost time. Each is a fact about the engine as it is today,
 not a complaint: two are worth fixing because a consumer hits them on the first real program,
 and one is a request that would make the emulator's reports exact.
 
@@ -156,3 +157,51 @@ What would close it: `tpidr_el0` (and `tpidr2_el0`) in `GuestContext`, read by t
 `MRS` and written back on return, so a loader or a thread library can set them. The emulator
 already carries the rest of the guest state at every boundary; these two are the part it cannot
 reach.
+
+**Fixed in the engine at `d2081d9` (#218)**, which is in the branch milestone 4 pins. The thread
+pointer is now read from `GuestContext`, the emulator sets it from the loader's block, and the
+fixture that used to return zero returns `0x7ffefffef000`. Finding 8 stays here because the
+numbers in milestones 1 to 3 were measured before that commit.
+
+## 9. An exception carries no address, so a returning syscall cannot be answered
+
+A block that executes `SVC` leaves with fault code 4 and the immediate, and the register file as
+it stood. What it does not leave is the address of the instruction, and the interpreter's
+`GuestException { kind, immediate }` does not carry one either. Without it, an emulator that
+answers a call cannot resume the guest: it would have to guess where the instruction was.
+
+The emulator locates the instruction by matching its encoding in its own bodies, which is enough
+for a report and not enough for resumption, because the match is only unique while the image
+contains one such instruction. So `exit` and `exit_group` are answered, since they end the run,
+and everything else is refused by number:
+
+```text
+$ maabar guest/bin/syscall_write.elf
+maabar: unimplemented supervisor call 64 at _start (0x210190)
+```
+
+What would close it: the guest address of the exception instruction in `GuestContext` beside
+`exception`, and a way to enter a block at an address that is not a body start, so the emulator
+can continue at the instruction after the `svc`. With those two, the syscall table becomes a
+table rather than a boundary.
+
+## 10. The runtime's unit split is the loader's job, and it fixes the step allowance
+
+`TranslationRuntime` translates a call target when it first executes and keeps the chain in one
+host frame. Two of its properties land on the caller rather than on the engine:
+
+- **The map has to name every address a chain may re-enter at.** A caller returns to the
+  instruction after its call, and the dispatcher enters only an address the map names as a body.
+  The engine's own tests build that split by hand and say so: "That split is the loader's job, and
+  it is the same split the per-block analysis makes at every call site." The emulator's body list
+  comes from the image's symbol table, which does not split a function at its call sites, so
+  adopting the runtime means splitting bodies there — and finding call sites means looking at
+  instruction encodings, which the seam currently does only to attribute a refusal.
+- **`TranslationRuntime::call` sets the chain's allowance itself** (`context.steps =
+  MAX_EXECUTION_STEPS`), so a caller-supplied step budget cannot be honoured through it. The
+  emulator's `run_image_with_budget` would have to go, or the dispatcher loop would have to be
+  written on the caller's side with `runtime.entry`, which is `#[doc(hidden)]` test support.
+
+Neither is a complaint: both are visible in the engine's own tests and comments. They are the
+reason milestone 4 keeps the unit path and the reason the runtime is the next milestone rather
+than a swap of one call for another.

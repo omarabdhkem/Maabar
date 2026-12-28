@@ -58,22 +58,29 @@ Milestone 3: thread-local storage.
   it. A guest cannot read `TPIDR_EL0` yet: the engine lowers every system register to a
   constant, so the pointer has to be handed over in a register.
 
-There are still no syscalls, no threads and no signals, and the engine at the pinned commit
-decodes no exception instruction, so a guest cannot make a system call at all. A program that
-needs one does not run. `docs/ENGINE-FINDINGS.md` records what stops a real image, with the
-words and addresses measured.
+Milestone 4: the syscall boundary.
 
-`docs/MILESTONE-1.md`, `docs/MILESTONE-2.md` and `docs/MILESTONE-3.md` have the milestones with
-their numbers,
+- The engine surfaces `SVC`, `BRK` and `HLT` with their own fault codes and immediates and leaves
+  the guest register file as it stood; the emulator decides what a call means.
+- `exit` and `exit_group` end a run with the guest's status, which the CLI returns as its own.
+- Every other supervisor call is refused by number, because answering one means resuming the
+  guest after it and the engine does not report where the instruction was.
+
+A program that needs a syscall other than `exit` still does not run, and an indirect call is
+refused at translation until the emulator adopts the engine's runtime.
+`docs/ENGINE-FINDINGS.md` records what stops a real image, with the words and addresses
+measured.
+
+`docs/MILESTONE-1.md` to `docs/MILESTONE-4.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
 
 ## The engine commit this is built against
 
-Barzek at `b150ae1bd498872addfcf23082e54d020714deaa`, as a git dependency on the
-`translation-core` crate. Every number in these documents was measured at that commit, and
-the pin moves only by an explicit edit. Cross-function calls are being rebuilt on the engine
-side, so the commit matters more than the version number.
+Barzek at `c1521ef`, as a git dependency on the `translation-core` crate. That commit is the head
+of the engine's `m3-218-libc-load` branch and is still under review, so it can move: the
+milestone 4 work is written to rebase, and each document says which commit its numbers were
+measured at. Milestones 1 to 3 were measured at `b150ae1`.
 
 ## Quick start
 
@@ -83,9 +90,10 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the eight AArch64 test images
+./scripts/build-guest.sh          # the thirteen AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
+./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call
 ```
 
 ```text

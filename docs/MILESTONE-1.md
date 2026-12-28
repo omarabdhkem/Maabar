@@ -2,6 +2,10 @@
 
 **Built and measured 26 December 2026, engine commit `b150ae1`, Rust 1.101.0, x86_64 Linux.**
 
+Every number below belongs to `b150ae1`. At the commit milestone 4 pins, `c1521ef`, an indirect
+call is refused at translation instead of falling through to the interpreter, so the second half
+of this milestone reads differently there; `docs/MILESTONE-4.md` says what changed and why.
+
 The milestone is not "it runs a program". It is that the two projects meet correctly, in both
 of the directions that matter: the engine carries a real call from one guest function to
 another, and when the engine refuses a function the emulator catches it, names it, and still
