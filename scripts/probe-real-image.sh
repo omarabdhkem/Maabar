@@ -19,10 +19,14 @@ root=$(dirname "$0")/..
 cd "$root"
 cargo build --quiet
 echo "== census"
-./target/debug/maabar-census "$image" | sed -n '1,11p'
+./target/debug/maabar-census "$image" | tee /tmp/census.txt | sed -n '1,11p'
 echo
 echo "== run"
+# The run stops with a non-zero status whenever the engine refuses a word, which is
+# the normal outcome here, so the status is captured rather than left to set -e.
+set +e
 ./target/debug/maabar "$image" > /tmp/probe-run.txt 2>&1
 status=$?
+set -e
 tail -4 /tmp/probe-run.txt
 echo "   [exit $status]"
