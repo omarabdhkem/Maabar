@@ -146,8 +146,10 @@ fn a_compare_and_swap_that_misses_does_not_move_the_stack_pointer() {
     );
 }
 
-/// The same word with `Rs` = 31, which is the zero register, as the image's
-/// `0xc85f7c40` at `0x26d0d0` has it.
+/// The image's `0xc85f7c40` at `0x26d0d0`, which is `ldxr x0, [x2]` - the load half of a
+/// load-exclusive/store-exclusive pair, not a compare-and-swap. The engine's decode mask
+/// for `CompareAndSwap` does not look at bits 23:21, so it swallows the load-exclusive
+/// group and decodes this word as a compare-and-swap with `Rs = 31`.
 const CAS_ZERO_REG: [u32; 8] = [
     0xd286_0002, // mov x2, #0x3000 (the slot starts at zero)
     0xc85f_7c40, // cas xzr, x0, [x2]: compare the slot with zero, store x0
@@ -159,7 +161,8 @@ const CAS_ZERO_REG: [u32; 8] = [
     0xd503_201f, // nop
 ];
 
-/// The zero-register form with a value to store, so the match is visible.
+/// The same misdecoded shape with a value to store, so a store that lands is visible. This
+/// word is built for the test rather than taken from the image.
 const CAS_ZERO_REG_STORE: [u32; 8] = [
     0xd286_0002, // mov x2, #0x3000
     0xd280_0021, // mov x1, #1
@@ -172,12 +175,15 @@ const CAS_ZERO_REG_STORE: [u32; 8] = [
 ];
 
 #[test]
-#[ignore = "red on engine 0f7b102: the CAS lowering writes the frame's SP slot for Rs = 31; un-ignore when the engine fix lands"]
-fn the_zero_register_compare_form_does_not_move_the_stack_pointer() {
-    // `Rs = 31` in a compare-and-swap is the zero register, not the stack pointer.
-    // The frame slot the translator keeps the guest SP in is at `31 * 8`, which is
-    // the same offset `register_offset(31)` computes, so a lowering that does not
-    // special-case 31 writes the stack pointer instead of discarding.
+#[ignore = "red on engine 0f7b102: a load-exclusive is decoded as a compare-and-swap with Rs = 31, and the lowering writes the frame's SP slot; un-ignore when the engine fix lands"]
+fn a_load_exclusive_word_does_not_move_the_stack_pointer() {
+    // Two engine faults meet in this one word: the decode mask takes `ldxr x0, [x2]` for a
+    // compare-and-swap, and the lowering then reads and writes `Rs = 31` through
+    // `register_offset(31)`, which is `31 * 8` - the same offset the frame keeps the guest
+    // stack pointer at. So a load turns into a write to the stack pointer.
+    //
+    // Whatever the word is finally decoded as, the assertion holds: it names its address in
+    // a register, so it is not a stack operation.
     let (image, entry_sp) = image(&CAS_ZERO_REG);
     let run = run_image_observed(&image, None, [0; 6], &[], None, &[SLOT]).expect("run");
     assert_eq!(run.exit, Some(0));
@@ -188,8 +194,8 @@ fn the_zero_register_compare_form_does_not_move_the_stack_pointer() {
 }
 
 #[test]
-#[ignore = "red on engine 0f7b102: the CAS lowering writes the frame's SP slot for Rs = 31; un-ignore when the engine fix lands"]
-fn the_zero_register_compare_form_stores_on_a_match_and_leaves_the_stack_pointer() {
+#[ignore = "red on engine 0f7b102: a load-exclusive is decoded as a compare-and-swap with Rs = 31, and the lowering writes the frame's SP slot; un-ignore when the engine fix lands"]
+fn the_store_that_follows_stores_and_leaves_the_stack_pointer() {
     let (image, entry_sp) = image(&CAS_ZERO_REG_STORE);
     let run = run_image_observed(&image, None, [0; 6], &[], None, &[SLOT]).expect("run");
     assert_eq!(run.exit, Some(0));

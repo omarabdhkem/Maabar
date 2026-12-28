@@ -330,19 +330,22 @@ that writes the stack pointer, and the controlled test of its compare-and-swap l
 alone, so the loss is not in a guest instruction: it is between the helper's `ret` and the dispatcher's
 next entry. ### The cause of the zero stack pointer, found on `0f7b102`
 
-The engine's frame keeps the guest stack pointer at `SP_OFFSET = GUEST_REGISTERS * 8 = 31 * 8 = 248`, and
-`register_offset(index)` is `index * 8`, so `register_offset(31)` *is* `SP_OFFSET`. `lower_compare_and_swap`
-special-cases `rn == 31` for the base address and then uses `register_offset(rs)` and `register_offset(rt)`
-raw. The image's second compare-and-swap, `0xc85f7c40` at `0x26d0d0`, has `Rs = 31`, which is the zero
-register. The lowering therefore compares the slot against the stack pointer instead of zero, mismatches,
-and the mismatch path's `store_frame(register_offset(rs), RAX)` writes the loaded word into the stack
-pointer slot. That is the zero, and the register file agrees with it: `x0 = x16 = 0` makes the compare at
+Two engine faults meet in one word. The first is the decode: `0xc85f7c40` at `0x26d0d0` is `ldxr x0, [x2]`,
+the load half of a load-exclusive/store-exclusive pair, and the engine's mask for `CompareAndSwap` does not
+look at bits 23:21, so it swallows the load-exclusive group and decodes the word as a compare-and-swap with
+`Rs = 31`. The second is the lowering: the engine's frame keeps the guest stack pointer at
+`SP_OFFSET = GUEST_REGISTERS * 8 = 31 * 8 = 248`, `register_offset(index)` is `index * 8`, so
+`register_offset(31)` *is* `SP_OFFSET`, and `lower_compare_and_swap` special-cases `rn == 31` for the base
+address but uses `register_offset(rs)` raw. The lowering therefore compares the slot against the stack pointer, mismatches, and the mismatch path's
+`store_frame(register_offset(rs), RAX)` writes the loaded word into the stack pointer slot. That is the zero, and the register file agrees with it: `x0 = x16 = 0` makes the compare at
 `0x26d0d4` equal, `0xc8117c41` then stores `x1 = 1` (the `peek 0x28fa88 = 0x1`), `cbnz w17` leaves the
 loop with `x17 = 0`, and the dispatcher enters `0x240c58` with `SP = 0`.
 
 `tests/stack_pointer.rs` carries the reproduction as two tests over `0xc85f7c40` and `0xc89f7c41`. They are
 red on `0f7b102` and are marked `#[ignore]` with that reason so the suite stays green; the ignore comes off
-when the engine fix lands. The three tests that passed before them used the image's *other* CAS word,
+when the engine fix lands. What the image needs next is `ldxr`/`stxr`: `0x26d0d0` is the first half of a
+compare-exchange loop, so the run will not stop at the atomic once they decode - the wall moves on to
+whatever that loop's body does. The three tests that passed before them used the image's *other* CAS word,
 `0xc8a07c41`, whose `Rs` is 0 - two words away from the one that breaks.
 
 The path list I reported at `422e431` - seven refused words in five classes between `main` and `write` -
