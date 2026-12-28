@@ -185,10 +185,10 @@ fn main() -> ExitCode {
 fn print_layout(image: &Image) -> Result<(), MaabarError> {
     let space = AddressSpace::from_image(image)?;
     let layout = space.layout();
-    println!("entry 0x{:x}", layout.entry);
+    eprintln!("entry 0x{:x}", layout.entry);
     for region in &layout.regions {
         match region.kind {
-            RegionKind::Image => println!(
+            RegionKind::Image => eprintln!(
                 "  image 0x{:08x}..0x{:08x} {} {:>6} byte(s), segment(s) {}",
                 region.base,
                 region.end(),
@@ -201,7 +201,7 @@ fn print_layout(image: &Image) -> Result<(), MaabarError> {
                     .collect::<Vec<_>>()
                     .join(",")
             ),
-            RegionKind::ThreadLocal => println!(
+            RegionKind::ThreadLocal => eprintln!(
                 "  tls   0x{:08x}..0x{:08x} {} {:>6} byte(s), thread pointer 0x{:x}",
                 region.base,
                 region.end(),
@@ -209,14 +209,14 @@ fn print_layout(image: &Image) -> Result<(), MaabarError> {
                 region.size,
                 layout.tls.map_or(0, |tls| tls.thread_pointer)
             ),
-            RegionKind::Arguments => println!(
+            RegionKind::Arguments => eprintln!(
                 "  args  0x{:08x}..0x{:08x} {} {:>6} byte(s), the entry stack pointer",
                 region.base,
                 region.end(),
                 region.permissions(),
                 region.size
             ),
-            RegionKind::Stack => println!(
+            RegionKind::Stack => eprintln!(
                 "  stack 0x{:08x}..0x{:08x} {} {:>6} byte(s), sp 0x{:x}",
                 region.base,
                 region.end(),
@@ -229,18 +229,26 @@ fn print_layout(image: &Image) -> Result<(), MaabarError> {
         }
     }
     if let Some(block) = layout.entry_block {
-        println!(
-            "  entry 0x{:08x}..0x{:08x} argc {}, argv[0] {:?} at 0x{:x}, envp empty, AT_NULL",
-            block.address, block.end, block.argc, block.name, block.argv0
+        eprintln!(
+            "  entry 0x{:08x}..0x{:08x} argc {}, argv[0] {:?} at 0x{:x}, envp empty, auxv at 0x{:x} (pagesz {}, phdr 0x{:x}, entry 0x{:x})",
+            block.address,
+            block.end,
+            block.argc,
+            block.name,
+            block.argv0,
+            block.auxv,
+            block.pagesz,
+            block.phdr,
+            layout.entry
         );
     }
-    println!(
+    eprintln!(
         "  guard 0x{:08x}..0x{:08x} unmapped",
         layout.guard_base,
         layout.guard_base + layout.guard_size
     );
     if layout.merged > 0 {
-        println!(
+        eprintln!(
             "  {} segment(s) overlapped an earlier segment and were merged into it",
             layout.merged
         );
