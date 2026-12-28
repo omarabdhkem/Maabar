@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use maabar_core::{Fault, Image, MaabarError, run_image};
-use translation_core::TranslationError;
+use maabar_core::{Fault, Image, run_image};
 
 static BUILD: Once = Once::new();
 
@@ -114,41 +113,19 @@ fn the_two_engine_paths_agree_on_the_same_unit() {
 }
 
 #[test]
-fn an_indirect_call_is_refused_by_the_engine_by_name() {
-    // At the engine commit this repository pins, a call through a register is
-    // refused when the unit is translated: the engine resolves those through
-    // its runtime, which the emulator does not use yet. The refusal names the
-    // mnemonic, the register and the offset, which is what a person needs.
+fn a_call_through_a_register_reaches_its_callee() {
+    // This used to assert a refusal: the engine could not resolve a call through a
+    // register, so `sum_blr` never ran its callee. Barzek `23f84a8` makes that call a
+    // dispatch - the next instruction goes in `X30`, the register goes to the
+    // dispatcher, and the entry rule decides where control may go - so the fixture now
+    // adds its numbers and returns their sum. The assertions moved with the behaviour
+    // rather than being deleted.
     let image = Image::parse(&guest("sum_blr")).expect("parse");
     let callee = image.symbol_address("accumulate").expect("accumulate");
-    let error = run_image(&image, None, [0, 0, callee, 0, 0, 0])
-        .expect_err("the translator refuses a call through a register");
-    match error {
-        MaabarError::Refused { refusal, error, .. } => {
-            // The engine's indirect-call error names the register and the offset and
-            // no word, so the emulator cannot say which body it was in: an offset
-            // alone matches every body long enough to hold it. Naming one would be a
-            // guess, and this fixture has a single body that would make the guess
-            // look right.
-            assert_eq!(refusal.symbol, None, "the engine named no body");
-            assert_eq!(refusal.guest_address(), None, "and so no address");
-            assert_eq!(refusal.register, Some(2), "the register the loader filled");
-            assert_eq!(refusal.offset, 16, "the fifth instruction of _start");
-            match error {
-                TranslationError::IndirectCall {
-                    mnemonic,
-                    register,
-                    offset,
-                } => {
-                    assert_eq!(mnemonic, "BLR");
-                    assert_eq!(register, 2, "the register the loader filled");
-                    assert_eq!(offset, 16, "the fifth instruction of _start");
-                }
-                other => panic!("expected an indirect call, got {other:?}"),
-            }
-        }
-        other => panic!("expected the indirect call's refusal, got {other:?}"),
-    }
+    let run = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect("run");
+    assert_eq!(run.x0, 55, "the callee ran and its result came back");
+    assert_eq!(run.fault, Fault::None);
+    assert_eq!(run.translations, 2, "the caller and the callee it called");
 }
 
 #[test]

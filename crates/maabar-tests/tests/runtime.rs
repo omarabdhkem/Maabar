@@ -44,21 +44,25 @@ fn a_direct_call_is_translated_on_demand_with_whole_bodies() {
 
 #[test]
 fn a_body_the_chain_never_reaches_is_never_translated() {
-    // `sum_blr` never gets to run its callee, because the call through a register
-    // is refused. The refusal must not cost a translation of anything else, and it
-    // names the register and the offset - not a body, because the engine's error for
-    // a call through a register carries no word and an offset alone identifies no
-    // body.
-    let image = Image::parse(&guest("sum_blr")).expect("parse");
-    let callee = image.symbol_address("accumulate").expect("accumulate");
-    let error = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect_err("refused");
-    let text = error.to_string();
-    assert!(text.contains("BLR"), "{text}");
-    assert!(text.contains("code offset 16"), "{text}");
+    // The fixture's panic handler is a body in the code map and nothing calls it, so
+    // the run translates the four targets it reaches and not that one. This used to be
+    // shown with `sum_blr`, whose callee was never reached because the call through a
+    // register was refused; Barzek `23f84a8` makes that call work, so the fixture had
+    // to change to one where the unreached body is genuinely unreachable.
+    let image = Image::parse(&guest("syscalls_poll")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
     assert!(
-        !text.contains("_start"),
-        "the engine named no body, so the report must not either: {text}"
+        run.bodies
+            .iter()
+            .any(|body| body.contains("rust_begin_unwind")),
+        "the panic handler is in the code map: {:?}",
+        run.bodies
     );
+    assert_eq!(
+        run.translations, 4,
+        "the four targets the run reached, and not the panic handler"
+    );
+    assert_eq!(run.bodies.len(), 5, "the map carries one body more");
 }
 
 #[test]
