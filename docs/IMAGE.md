@@ -90,6 +90,7 @@ Each is the first word the engine refused on that head, with the address it was 
 | `26357b3` | `0x265270` | `0xd51bd040` | `__set_thread_area`, the thread-pointer write |
 | `e4b99da` | `0x25e4c4` | `svc #0`, call 96 | the run's first answered call, `set_tid_address` |
 | `510476f` | - | guest fault, no address | the `br` dispatches; the fault's address is missing at the engine boundary |
+| `6009909` | - | guest fault, no address, 553 steps | the guard, not the step budget |
 
 ## What is left, by size
 

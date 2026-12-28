@@ -1,7 +1,7 @@
-# State, 28 December 2026, 10:02 EET
+# State, 28 December 2026, 11:05 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `ee1de3d`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `e910508`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `ee1de3d`,
-  pinning the engine at `510476f`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `e910508`,
+  pinning the engine at `6009909`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -209,11 +209,19 @@ x0 = 0x224710
 ```
 
 The missing address is the engine boundary: its context carries `fault_address` and
-`fault_address_valid`, and this fault arrives with the flag clear, so the emulator falls back to its
-interpreter replay and that does not reproduce a memory fault either. It says the address is not
-located rather than inventing one. `x0` at the fault is `0x224710`, which is inside no mapped region -
-the read-only segment ends at `0x214950` and the executable one begins at `0x224950` - so it is either
-a pointer the guest computed wrongly or a register the dispatcher did not carry. Census at this head: 4263 bodies, 74230 words, 2681 refused
+`fault_address_valid`, and this fault arrives with the flag clear even after `6009909` stores the
+return path's `X30` there, so the emulator falls back to its interpreter replay and that does not
+reproduce a memory fault either. It says the address is not located rather than inventing one. `x0`
+at the fault is `0x224710`, which is inside no mapped region - the read-only segment ends at
+`0x214950` and the executable one begins at `0x224950` - so it is either a pointer the guest computed
+wrongly or a register the dispatcher did not carry.
+
+The step count tells the two address-less faults apart, and the emulator now keeps it (`Run::steps`,
+what each entry used, summed from the engine's own countdown, since the engine resets the allowance
+per entry). At this head the run uses **553 steps over two entries** against an allowance of
+1,000,000 per entry: it is the fall-off-the-end guard, not the step budget. What would name the site
+is the address the block was continuing at when the guard fired, or the body it was in; the
+interpreter replay does not reproduce the fault, which fits a guard that only translated code has. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -230,10 +238,10 @@ and 5971 (8.04%) at `faee369`.
 
 ## Waiting on the engine
 
-The fault address on the dispatcher path. The indirect branch itself is carried now; what is missing
-is the address of the memory fault that stops the run two entries later. The engine has the address
-where it checks memory and the context has a field for it, so this is a value being dropped rather
-than a value that does not exist.
+The site of the fall-off-the-end guard. The indirect branch is carried and the run executes 553
+instructions before it stops, so what is missing is not an address the engine saw but the body whose
+end the block ran past. Either the guard carrying the body's address, or a way to see which bodies a
+run entered, would name the line.
 
 The `ADR`, extended-register `ADD` and integer load/store batches are closed. The entry-SP setter
 exists, so the entry block can go back inside the stack when someone spends the hour on it: the
@@ -267,7 +275,7 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
 `memset` runs to the end of its loop, `static_init_tls` finishes, `__set_thread_area` writes the
 thread pointer, `__init_tp` gets its `set_tid_address` answered, the indirect branch dispatches, and
-the run stops on a guest fault whose address the engine did not report. Ten call targets are
+the run stops on the fall-off-the-end guard after 553 executed instructions. Ten call targets are
 translated and one supervisor call is answered. Nothing has printed anything yet.
 
 ## Not claimed
