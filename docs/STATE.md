@@ -1,7 +1,7 @@
-# State, 28 December 2026, 09:50 EET
+# State, 28 December 2026, 09:52 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `9777c0a`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `22bc75f`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,8 +17,8 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `9777c0a`,
-  pinning the engine at `3df0c98`. 89 tests, fmt and clippy clean by exit status. It is the one that
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `22bc75f`,
+  pinning the engine at `26357b3`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
 - `engine-main-faee369` (pushed, unmerged): the pin at the engine's own main, the census binary, the
@@ -171,7 +171,20 @@ ADD/SUB shifted-register form, in which `Rn = 31` is the stack pointer. The engi
 form checks `rd`, `rn` and `rm` with `check_registers`, which accepts only 0..30, so it refuses the
 stack pointer; `check_gpr_or_sp` sits in the same file and accepts it. Finding it took a search rather
 than a report: 222 bodies are at least 252 bytes long, and exactly one of their words at +248 is
-refused for a register, which is how the site was pinned. Census at this head: 4263 bodies, 74230 words, 2681 refused
+refused for a register, which is how the site was pinned.
+
+`26357b3` fixes that arm and the run leaves TLS init: it now stops one body later, in
+`__set_thread_area`, on the first instruction of that body:
+
+```text
+maabar: __set_thread_area refused word 0xd51bd040 at +0 (guest 0x265270): unsupported ARM64 instruction 0xd51bd040 at code offset 0
+```
+
+That word occurs once in the image and its class is bits 31..21 = `11010101000`. Unlike the
+data-processing walls before it, this is a write to a system register - the guest setting its own
+thread pointer - and the engine's context already carries a thread pointer that the emulator fills
+at entry. So the fix is not a decode but a decision about state: accept the write, keep it where the
+context keeps the thread pointer, and return what the guest last wrote when the read form comes. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
@@ -188,11 +201,11 @@ and 5971 (8.04%) at `faee369`.
 
 ## Waiting on the engine
 
-The stack pointer in the ADD/SUB shifted-register form, at `0x25e6b0` - see the wall above. It is
-the one thing between this emulator and the first bytes out of a real image: the run gets no further
-than its first entry into the engine until that word decodes, and it meets it in `static_init_tls`
-before any supervisor call is answered. The register is the stack pointer, the file already has the
-check that accepts it, and the site is one instruction.
+The thread-pointer write at `0x265270` - see the wall above. It is the one thing between this
+emulator and the first bytes out of a real image: the run gets no further than its first entry into
+the engine until that word decodes, and it meets it in `__set_thread_area`, which musl runs before
+anything that touches thread-local storage. It is one instruction, it occurs once in the image, and
+the state it writes already exists in the engine's context.
 
 The `ADR`, extended-register `ADD` and integer load/store batches are closed. The entry-SP setter
 exists, so the entry block can go back inside the stack when someone spends the hour on it: the
@@ -203,16 +216,16 @@ as it is.
 ## The census, and the command that keeps it current
 
 `scripts/probe-real-image.sh [image]` prints the census and then where the run stops, so one command
-answers "how far does it get now" after every engine change. On `5dc0be3`:
+answers "how far does it get now" after every engine change. On `26357b3`:
 
 ```text
-4263 bodies, 74230 words, 2680 refused (3.61%), 1495 distinct word(s), 110 class(es)
+4263 bodies, 74230 words, 2645 refused (3.56%), 1471 distinct word(s), 110 class(es)
   1133  data processing (immediate)
    536  data processing (SIMD and FP)
    454  data processing (register)
    403  loads and stores
-    72  data processing (register), register X31
     71  branch, exception or system
+    37  data processing (register), register X31
     11  unallocated or reserved
 ```
 
@@ -224,9 +237,9 @@ layout, run and census times, and the counts the emulator keeps - is in `docs/IM
 ## How far the real image gets
 
 `_start` completes, the argument block is read, `__libc_start_main` and `__init_libc` are entered,
-`memset` runs to the end of its loop, and the run stops in `static_init_tls` at `0x25e6b0`, on its
-first entry into the engine. Six call targets are translated before that and no supervisor call is
-answered. Nothing has printed anything yet.
+`memset` runs to the end of its loop, `static_init_tls` finishes, and the run stops in
+`__set_thread_area` at `0x265270`, on its first entry into the engine. Four call targets are
+translated before that and no supervisor call is answered. Nothing has printed anything yet.
 
 ## Not claimed
 
