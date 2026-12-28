@@ -10,8 +10,6 @@ mod common;
 
 use common::{Load, PF_R, PF_W, PF_X, elf, image};
 
-const STACK_BLOCK: u64 = 0x40;
-
 use maabar_core::{
     AddressSpace, ENGINE_REGION_LIMIT, Fault, Image, PAGE_SIZE, RegionKind, STACK_SIZE, run_image,
 };
@@ -77,8 +75,13 @@ fn the_stack_is_mapped_where_the_layout_says_and_the_page_below_it_is_not() {
         layout.is_mapped(layout.stack_top),
         "the entry stack pointer is a mapped address: the argument block is there"
     );
+    assert_eq!(
+        block.end,
+        block.address + 0x100,
+        "the block's own end, which the auxiliary vector sized"
+    );
     assert!(
-        !layout.is_mapped(layout.stack_top + STACK_BLOCK),
+        !layout.is_mapped(block.end),
         "and one past the block is not"
     );
     assert!(layout.is_guard(layout.guard_base), "guard page");
@@ -361,4 +364,58 @@ fn a_branch_over_a_local_label_reaches_its_target() {
         "the taken branch skipped, the other did not"
     );
     assert_eq!(run.syscalls, 1, "the exit, and nothing before it");
+}
+
+#[test]
+fn the_entry_block_hands_the_guest_an_auxiliary_vector_it_can_read() {
+    // The values below are what the guest printed after walking the vector
+    // itself, not what the loader believes it wrote: the fixture reads `argc`,
+    // skips `argv` and `envp`, and formats whatever pairs it finds.
+    let image = image("auxv_walk");
+    let space = AddressSpace::from_image(&image).expect("space");
+    let layout = space.layout();
+    let block = layout.entry_block.expect("an entry block");
+    let headers = image.program_headers.expect("a header table");
+
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "the fixture found every pair it looks for"
+    );
+    let text = String::from_utf8(run.stdout.clone()).expect("utf8");
+    let field = |letter: char| -> u64 {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(letter))
+            .unwrap_or_else(|| panic!("no {letter} line in {text:?}"));
+        let digits = line.split("0x").nth(1).expect("a hex prefix");
+        u64::from_str_radix(digits.trim(), 16).expect("hex")
+    };
+
+    assert_eq!(
+        field('Z'),
+        PAGE_SIZE,
+        "AT_PAGESZ is the page size the loader guards the stack with"
+    );
+    assert_eq!(
+        field('Z'),
+        layout.guard_size,
+        "the same number, not a second one"
+    );
+    assert_eq!(field('P'), block.phdr, "AT_PHDR is where the loader put it");
+    assert_ne!(field('P'), 0, "and the table is inside a mapped segment");
+    assert_eq!(
+        field('E'),
+        image.entry,
+        "AT_ENTRY is where the image starts"
+    );
+    assert_eq!(field('N'), headers.count, "AT_PHNUM is how many there are");
+    assert_eq!(field('H'), 56, "AT_PHENT is one AArch64 header");
+    assert_ne!(field('R'), 0, "AT_RANDOM names bytes that are not all zero");
+    assert_eq!(
+        field('M'),
+        1,
+        "a PT_LOAD in that table covers the entry, so the four numbers agree"
+    );
 }

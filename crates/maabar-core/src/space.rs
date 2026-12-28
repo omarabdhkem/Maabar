@@ -133,13 +133,61 @@ pub struct EntryBlock {
     pub argv0: u64,
     /// The program name the block carries.
     pub name: &'static str,
+    /// Address of the auxiliary vector's first type word.
+    pub auxv: u64,
+    /// The program header table's guest address, or 0 when the image's headers
+    /// are not mapped and `AT_PHDR` cannot name them.
+    pub phdr: u64,
+    /// Address of the 16 bytes `AT_RANDOM` points at.
+    pub random: u64,
+    /// The page size the block told the guest through `AT_PAGESZ`, which is the
+    /// same constant the loader guards the stack and rounds `brk` and `mmap` to.
+    pub pagesz: u64,
 }
 
 /// The program name the emulator puts in `argv[0]`.
 const ENTRY_NAME: &str = "maabar";
 
-/// Bytes the entry block occupies, including the name and its terminator.
-const ENTRY_BLOCK_SIZE: u64 = 0x40;
+/// Words before the auxiliary vector: `argc`, `argv[0]`, the `argv` terminator
+/// and the `envp` terminator.
+const ENTRY_ARGV_WORDS: u64 = 4;
+
+/// Pairs in the auxiliary vector, counting the final `AT_NULL`.
+const ENTRY_AUXV_PAIRS: u64 = 12;
+
+/// Bytes the argument words occupy.
+const ENTRY_ARGV_SIZE: u64 = ENTRY_ARGV_WORDS * 8;
+
+/// Bytes the auxiliary vector occupies, each pair a type and a value.
+const ENTRY_AUXV_SIZE: u64 = ENTRY_AUXV_PAIRS * 16;
+
+/// Bytes `AT_RANDOM` points at.
+const ENTRY_RANDOM_SIZE: u64 = 16;
+
+/// Bytes the entry block occupies: the words, the auxiliary vector, the name and
+/// its terminator, and the random bytes, with room for alignment.
+const ENTRY_BLOCK_SIZE: u64 = ENTRY_ARGV_SIZE + ENTRY_AUXV_SIZE + 0x20;
+
+/// The auxiliary vector entry types a static process needs to start.
+///
+/// A type this block does not emit is one the guest will not find, which is the
+/// truth about a process the emulator started: it has no environment of its own
+/// and no identity to report, so `AT_UID`, `AT_GID` and the rest of that group
+/// are absent rather than zero.
+mod auxv {
+    pub const AT_NULL: u64 = 0;
+    pub const AT_PHDR: u64 = 3;
+    pub const AT_PHENT: u64 = 4;
+    pub const AT_PHNUM: u64 = 5;
+    pub const AT_PAGESZ: u64 = 6;
+    pub const AT_BASE: u64 = 7;
+    pub const AT_FLAGS: u64 = 8;
+    pub const AT_ENTRY: u64 = 9;
+    pub const AT_HWCAP: u64 = 16;
+    pub const AT_SECURE: u64 = 23;
+    pub const AT_RANDOM: u64 = 25;
+    pub const AT_EXECFN: u64 = 31;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -274,7 +322,7 @@ impl AddressSpace {
         // The argument block goes in last, on top of the stack the engine
         // allocated, so the guest's entry `SP` points at `argc` the way a
         // kernel's does.
-        let block = build_entry_block(&mut memory, stack_top)?;
+        let block = build_entry_block(&mut memory, stack_top, image, PAGE_SIZE)?;
         regions.push(Region {
             base: block.address,
             size: ENTRY_BLOCK_SIZE,
@@ -335,30 +383,84 @@ impl AddressSpace {
 /// `AT_NULL`, with the strings above it. `argv[0]` is the emulator's own name,
 /// and `envp` is empty, which is a plausible process entry and nothing more: it
 /// is not the caller's environment and it does not pretend to be.
-fn build_entry_block(memory: &mut GuestMemory, stack_top: u64) -> Result<EntryBlock, MaabarError> {
+///
+/// The auxiliary vector is not decoration. A static libc reads `AT_PAGESZ` to
+/// size its own allocator, `AT_RANDOM` for the stack canary, `AT_HWCAP` to pick
+/// between instruction-set variants of its string routines, and `AT_PHDR` to
+/// find the thread-local template in the program headers. A block that ended at
+/// `AT_NULL` would hand libc zeros for all four, and it would divide by a zero
+/// page size or scan a null program header table long before it printed
+/// anything.
+fn build_entry_block(
+    memory: &mut GuestMemory,
+    stack_top: u64,
+    image: &Image,
+    page_size: u64,
+) -> Result<EntryBlock, MaabarError> {
     let address = stack_top;
     memory.map_region(address, vec![0; ENTRY_BLOCK_SIZE as usize])?;
-    let argv0 = address + 0x30;
+    let auxv = address + ENTRY_ARGV_SIZE;
+    let name = auxv + ENTRY_AUXV_SIZE;
+    let random = name + 8;
+    let mut seed = [0u8; ENTRY_RANDOM_SIZE as usize];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| std::io::Read::read_exact(&mut source, &mut seed))
+        .map_err(MaabarError::NoRandomBytes)?;
+
     let words = [
         (address, 1), // argc
-        (address + 0x08, argv0),
+        (address + 0x08, name),
         (address + 0x10, 0), // argv terminator
         (address + 0x18, 0), // envp terminator
-        (address + 0x20, 0), // AT_NULL
-        (address + 0x28, 0), // ... and its value
     ];
     for (at, value) in words {
         memory.write_u64(at, value)?;
     }
+
+    // `AT_HWCAP` is zero because this emulator implements the base instruction
+    // set and none of the optional extensions, so that is the honest answer for
+    // a guest asking what it may rely on. `AT_BASE` is zero because there is no
+    // dynamic loader: a static image is the only thing that can run here.
+    let table = image.program_headers;
+    let entries = [
+        (auxv::AT_PHDR, table.map_or(0, |headers| headers.address)),
+        (
+            auxv::AT_PHENT,
+            table.map_or(0, |headers| headers.entry_size),
+        ),
+        (auxv::AT_PHNUM, table.map_or(0, |headers| headers.count)),
+        (auxv::AT_PAGESZ, page_size),
+        (auxv::AT_BASE, 0),
+        (auxv::AT_FLAGS, 0),
+        (auxv::AT_ENTRY, image.entry),
+        (auxv::AT_HWCAP, 0),
+        (auxv::AT_SECURE, 0),
+        (auxv::AT_RANDOM, random),
+        (auxv::AT_EXECFN, name),
+        (auxv::AT_NULL, 0),
+    ];
+    for (index, (kind, value)) in entries.iter().enumerate() {
+        let at = auxv + index as u64 * 16;
+        memory.write_u64(at, *kind)?;
+        memory.write_u64(at + 8, *value)?;
+    }
+
     for (index, byte) in ENTRY_NAME.as_bytes().iter().enumerate() {
-        memory.write_width(argv0 + index as u64, 1, u64::from(*byte))?;
+        memory.write_width(name + index as u64, 1, u64::from(*byte))?;
+    }
+    for (index, byte) in seed.iter().enumerate() {
+        memory.write_width(random + index as u64, 1, u64::from(*byte))?;
     }
     Ok(EntryBlock {
         address,
         end: address + ENTRY_BLOCK_SIZE,
         argc: 1,
-        argv0,
+        argv0: name,
         name: ENTRY_NAME,
+        auxv,
+        phdr: table.map_or(0, |headers| headers.address),
+        random,
+        pagesz: page_size,
     })
 }
 

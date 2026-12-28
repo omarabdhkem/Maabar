@@ -135,6 +135,23 @@ pub struct Segment {
     pub align: u64,
 }
 
+/// Where the image's program header table sits in guest memory.
+///
+/// The kernel tells a new process where its own program headers are through
+/// `AT_PHDR`, and static libc uses them to find the thread-local template. The
+/// table is only addressable when the file's headers fall inside a loadable
+/// segment, which is the usual case but not a rule, so this is `None` when they
+/// do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramHeaders {
+    /// Guest address of the first header.
+    pub address: u64,
+    /// Bytes per header.
+    pub entry_size: u64,
+    /// Number of headers.
+    pub count: u64,
+}
+
 /// One symbol from the image's static symbol table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
@@ -191,6 +208,9 @@ pub struct Image {
     pub symbols: Vec<Symbol>,
     /// The thread-local storage image, when the image declares one.
     pub tls: Option<ThreadLocalStorage>,
+    /// The program header table, when the file's headers are inside a segment
+    /// that gets mapped.
+    pub program_headers: Option<ProgramHeaders>,
 }
 
 impl Image {
@@ -236,6 +256,7 @@ impl Image {
         let shnum = u16_at(bytes, 60)? as usize;
 
         let mut segments = Vec::new();
+        let mut loads = Vec::new();
         let mut tls = None;
         for index in 0..phnum {
             let base = phoff
@@ -260,6 +281,7 @@ impl Image {
             let memsz = u64::from_le_bytes(header[40..48].try_into().expect("8 bytes"));
             let align = u64::from_le_bytes(header[48..56].try_into().expect("8 bytes"));
             check_segment(index, offset, vaddr, filesz, memsz, align)?;
+            loads.push((offset, filesz, vaddr));
             let mut contents = slice(bytes, offset as usize, filesz as usize)?.to_vec();
             if memsz > filesz {
                 contents.resize(memsz as usize, 0);
@@ -323,11 +345,35 @@ impl Image {
             return Err(ElfError::EntryNotExecutable { entry });
         }
 
+        // `AT_PHDR` can only name the table if the file's headers land inside a
+        // segment that is mapped; the address is the segment's own base plus how
+        // far into its file bytes the headers start.
+        let table_end = phentsize
+            .checked_mul(phnum)
+            .and_then(|bytes| (phoff as u64).checked_add(bytes as u64));
+        let program_headers = if phnum == 0 {
+            None
+        } else {
+            table_end.and_then(|end| {
+                loads
+                    .iter()
+                    .find(|(offset, filesz, _)| {
+                        (phoff as u64) >= *offset && end <= offset.saturating_add(*filesz)
+                    })
+                    .map(|(offset, _, vaddr)| ProgramHeaders {
+                        address: vaddr + (phoff as u64 - offset),
+                        entry_size: phentsize as u64,
+                        count: phnum as u64,
+                    })
+            })
+        };
+
         Ok(Self {
             entry,
             segments,
             symbols,
             tls,
+            program_headers,
         })
     }
 
@@ -358,7 +404,7 @@ impl Image {
     pub fn function_bodies(&self) -> Result<Vec<FunctionBody>, ElfError> {
         // Every address a body must stop before, which is where the next symbol
         // that describes code of its own starts. A local label is not one of
-        // those: `lld` emits a NOTYPE symbol for every label an assembly body
+        // those: `lld` emits a NOTYPE symbol for every label an assembly fixture
         // writes, and cutting a function at a label inside it would leave the
         // branch that jumps over the label naming an address no body holds.
         // A symbol with a size does describe an extent, so it still counts.

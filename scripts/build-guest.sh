@@ -9,7 +9,7 @@ target=aarch64-unknown-none
 out=${1:-guest/bin}
 mkdir -p "$out"
 
-for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_word plt_call write_hello write_bad_fd write_twice read_sp syscall_noops writev_regions branch_over_label; do
+for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_word plt_call write_hello write_bad_fd write_twice read_sp syscall_noops writev_regions auxv_walk branch_over_label; do
     extra=""
     case "$name" in
         # The fixtures with a section nothing in .text references keep it by
@@ -26,7 +26,7 @@ for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read
         # adrp/add, for the same reason: the pair has to survive relaxation.
         write_hello|write_bad_fd|write_twice|syscall_noops) extra="-C link-arg=--no-relax" ;;
         # The vector fixture keeps its .data section and its adrp/add pair.
-        branch_over_label) extra="-C link-arg=--no-relax" ;;
+        auxv_walk|branch_over_label) extra="-C link-arg=--no-relax" ;;
         writev_regions) extra="-C link-arg=--no-gc-sections -C link-arg=--no-relax" ;;
     esac
     rustc \

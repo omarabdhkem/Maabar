@@ -153,6 +153,11 @@ pub enum MaabarError {
         error: translation_core::TranslationError,
     },
 
+    /// The host supplied no bytes for `AT_RANDOM`, and inventing them would give
+    /// the guest a canary that is not random.
+    #[error("AT_RANDOM: the host supplied no random bytes: {0}")]
+    NoRandomBytes(std::io::Error),
+
     /// The host refused to seal the translated code as executable.
     #[error("executable memory: {0}")]
     ExecutableMemory(#[from] std::io::Error),
