@@ -554,6 +554,8 @@ pub fn run_image_watching(
                             engine_entries,
                             syscalls,
                             out_bytes: process.io.out.len(),
+                            syscall_numbers: syscall_log.iter().map(|call| call.number).collect(),
+                            trace: runtime.trace(),
                             error,
                         }
                     }

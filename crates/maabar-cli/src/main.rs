@@ -240,6 +240,18 @@ fn main() -> ExitCode {
                     |address| format!("0x{:x}", address + refusal.offset as u64),
                 );
                 let symbol = refusal.symbol.as_deref().unwrap_or("unknown");
+                if let MaabarError::Refused {
+                    syscall_numbers,
+                    trace,
+                    ..
+                } = &error
+                {
+                    let calls: Vec<String> = syscall_numbers.iter().map(u64::to_string).collect();
+                    eprintln!("syscalls answered: {}", calls.join(", "));
+                    let bodies: Vec<String> =
+                        trace.iter().map(|body| format!("0x{body:x}")).collect();
+                    eprintln!("bodies entered: {}", bodies.join(", "));
+                }
                 eprintln!(
                     "summary exit=none fault=Refused word={word} guest={guest} symbol={symbol} steps=unknown translations={translations} entries={engine_entries} syscalls={syscalls} out_bytes={out_bytes} err_bytes=unknown"
                 );

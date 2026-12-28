@@ -164,6 +164,15 @@ pub enum MaabarError {
         /// one fact worth having on a refused run - whether anything was printed
         /// before it stopped - is lost.
         out_bytes: usize,
+        /// The supervisor calls the run had answered, by number, in order.
+        ///
+        /// A refusal exits before the run state is built, and the calls a run made
+        /// before it stopped are what tells two runs apart when their counts
+        /// differ: fewer translations with a different set of calls is a different
+        /// path, not a shorter one.
+        syscall_numbers: Vec<u64>,
+        /// The bodies the run entered, oldest first, when a trace was asked for.
+        trace: Vec<u64>,
         /// The engine's own refusal.
         error: translation_core::TranslationError,
     },
