@@ -247,7 +247,17 @@ pub fn run_image_with_slots(
             fault_address: 0,
             fault_address_valid: 0,
         };
-        runtime.call(entry_point, &mut context);
+        // The first entry is the process's own, so it is a chain root; every
+        // later one continues a chain that stopped on a supervisor call, and it
+        // must be resumed rather than called. A call zeroes `X30` to mark the
+        // root, which for a continuation throws away the return address the
+        // guest needs: a body that writes and then returns would return to zero
+        // and the chain would end as if the process had finished.
+        if syscalls == 0 {
+            runtime.call(entry_point, &mut context);
+        } else {
+            runtime.resume(entry_point, &mut context);
+        }
         let fault = Fault::from_code(context.fault);
         match fault {
             Fault::SupervisorCall => {
@@ -486,7 +496,10 @@ fn replay_to_identify(
         fault_address: 0,
         fault_address_valid: 0,
     };
-    runtime.call(entry, &mut replay);
+    // A resume, not a call: the replay continues a chain that stopped on a
+    // supervisor call, and a call would zero `X30` and send the `ret` after the
+    // call to zero instead of back to its caller.
+    runtime.resume(entry, &mut replay);
     if replay.fault != BREAKPOINT_FAULT {
         return None;
     }

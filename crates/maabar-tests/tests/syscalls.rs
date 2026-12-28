@@ -30,6 +30,23 @@ fn a_guest_continues_with_the_answer_each_call_returned() {
 }
 
 #[test]
+fn a_call_answered_inside_a_function_that_returns_continues_after_it() {
+    // The shape of every libc wrapper that calls a syscall and returns: two
+    // functions, each writing a line, and the second reached only if the first
+    // return went where the guest put it. A resume that enters the engine as a
+    // fresh chain root loses X30 on the way, so the `ret` after the write goes to
+    // zero and the run ends silently with one line written and no exit status.
+    let image = Image::parse(&guest("resume_after_syscall")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(
+        run.stdout, b"A\nB\n",
+        "both calls answered and both returns landed"
+    );
+    assert_eq!(run.syscalls, 3, "two writes and the exit");
+    assert_eq!(run.exit, Some(0));
+}
+
+#[test]
 fn writev_assembles_buffers_that_live_in_two_different_regions() {
     // The vector names "hello" in the image's code region and "world\n" in its
     // data region, which the loader maps separately. A writev that assumed one
