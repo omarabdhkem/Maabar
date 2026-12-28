@@ -19,7 +19,7 @@ global_asm!(
     ".global _start",
     ".type _start, %function",
     "_start:",
-    "  mov x8, #218",
+    "  mov x8, #96",
     "  mov x0, #0",
     "  svc #0",
     "  mov x9, x0",

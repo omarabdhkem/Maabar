@@ -70,7 +70,11 @@ pub fn call(number: u64) -> Option<Call> {
         134 => "rt_sigaction",
         167 => "prctl",
         214 => "brk",
-        218 => "set_tid_address",
+        // 96, not 218: this ABI is the asm-generic table, where 96 is
+        // set_tid_address and 218 is request_key. 218 is the x86_64 number, and the
+        // fixture carried it too, so the two agreed with each other and not with the
+        // guest. The image's __init_tp is what settled it: it calls 96.
+        96 => "set_tid_address",
         222 => "mmap",
         226 => "mprotect",
         278 => "getrandom",
@@ -327,7 +331,7 @@ pub fn answer(
         179 => Ok(Answer::Return(sysinfo(arguments, memory))),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
-        218 => Ok(Answer::Return(1)),
+        96 => Ok(Answer::Return(1)),
         222 => Ok(Answer::Return(mmap(arguments, memory, process))),
         226 => Ok(Answer::Return(0)),
         132 | 134 => Ok(Answer::Return(0)),
@@ -1146,7 +1150,12 @@ mod tests {
         assert_eq!(call(214).map(|call| call.name), Some("brk"));
         assert_eq!(call(63).map(|call| call.name), Some("read"));
         assert_eq!(call(57).map(|call| call.name), Some("close"));
+        assert_eq!(call(96).map(|call| call.name), Some("set_tid_address"));
         assert_eq!(call(98), None, "futex is not answered");
+        // 218 is request_key on this ABI. It was here as set_tid_address, which is
+        // the x86_64 number, and the fixture used the same wrong number, so nothing
+        // disagreed until the image's __init_tp called 96.
+        assert_eq!(call(218), None, "218 is request_key, which is not answered");
     }
 
     #[test]
@@ -1314,7 +1323,7 @@ mod tests {
         );
         // The thread id, and the no-ops.
         assert_eq!(
-            answer(218, &[0; 6], &mut memory, &mut process),
+            answer(96, &[0; 6], &mut memory, &mut process),
             Ok(Answer::Return(1))
         );
         for number in [132, 134, 226] {
