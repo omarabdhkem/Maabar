@@ -17,6 +17,7 @@ pub mod exec;
 pub mod report;
 pub mod space;
 pub mod state;
+pub mod syscall;
 
 pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol, ThreadLocalStorage};
 pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
@@ -27,3 +28,4 @@ pub use space::{
     AddressSpace, Layout, Region, RegionKind, TlsBlock, ENGINE_REGION_LIMIT, PAGE_SIZE, STACK_SIZE,
 };
 pub use state::GuestState;
+pub use syscall::{Answer, Call, FileDescriptors, StandardIo, Stream};
