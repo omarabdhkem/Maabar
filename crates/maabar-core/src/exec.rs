@@ -855,8 +855,7 @@ fn name_of(bodies: &[FunctionBody], address: u64) -> String {
         .iter()
         .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
     {
-        Some(body) if address == body.address => body.name.clone(),
-        Some(body) => format!("{}+0x{:x}", body.name, address - body.address),
+        Some(body) => body.name.clone(),
         None => format!("0x{address:x}"),
     }
 }
