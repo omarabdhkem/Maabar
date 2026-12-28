@@ -9,7 +9,7 @@ target=aarch64-unknown-none
 out=${1:-guest/bin}
 mkdir -p "$out"
 
-for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_adr plt_call write_hello write_bad_fd write_twice read_sp; do
+for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_simd plt_call write_hello write_bad_fd write_twice read_sp; do
     extra=""
     case "$name" in
         # The fixtures with a section nothing in .text references keep it by

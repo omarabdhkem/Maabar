@@ -10,6 +10,11 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
+/// One refused class: family and reason, and the bits that identify the class.
+type Class = (String, u32);
+/// What a class costs: count, first address, first symbol, example word.
+type Evidence = (usize, u64, String, u32);
+
 use maabar_core::Image;
 use translation_core::arm64::decode;
 
@@ -63,7 +68,7 @@ fn main() -> ExitCode {
     // Grouped by encoding class rather than by exact word: the registers and
     // immediates inside a word differ from site to site, and a list of 4000
     // distinct words is not a list of 4000 problems.
-    let mut reasons: BTreeMap<(String, u32), (usize, u64, String, u32)> = BTreeMap::new();
+    let mut reasons: BTreeMap<Class, Evidence> = BTreeMap::new();
     for body in &bodies {
         for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
             let word = u32::from_le_bytes(*chunk);
@@ -103,8 +108,8 @@ fn main() -> ExitCode {
         distinct.len(),
         reasons.len()
     );
-    let mut rows: Vec<((String, u32), (usize, u64, String, u32))> = reasons.into_iter().collect();
-    rows.sort_by(|left, right| right.1.0.cmp(&left.1.0));
+    let mut rows: Vec<(Class, Evidence)> = reasons.into_iter().collect();
+    rows.sort_by_key(|(_, evidence)| std::cmp::Reverse(evidence.0));
 
     let mut by_family: BTreeMap<&str, usize> = BTreeMap::new();
     for ((class, _), (count, ..)) in &rows {
@@ -113,7 +118,7 @@ fn main() -> ExitCode {
     println!();
     println!("by family:");
     let mut families: Vec<(&str, usize)> = by_family.into_iter().collect();
-    families.sort_by(|left, right| right.1.cmp(&left.1));
+    families.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     for (family, count) in families {
         println!("{count:>6}  {family}");
     }
