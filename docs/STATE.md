@@ -1,7 +1,7 @@
-# State, 28 December 2026, 11:29 EET
+# State, 28 December 2026, 11:34 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
-an overnight run on `milestone-10-syscall-table` at `40161b2`; every number here was measured on the head named
+an overnight run on `milestone-10-syscall-table` at `1097876`; every number here was measured on the head named
 beside it, and where a number belongs to another head, that head is named with it.
 
 ## main
@@ -17,7 +17,7 @@ README.
 
 ## Branches
 
-- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `40161b2`,
+- `milestone-10-syscall-table` (pushed, unmerged): the branch this document describes, at `1097876`,
   pinning the engine at `422e431`. 89 tests, fmt and clippy clean by exit status. It is the one that
   carries the syscall table below, the descriptor table, the fixtures for a branch into another body,
   and the measurement script.
@@ -278,7 +278,16 @@ worked. The body executing then is `0x240c58`: sixteen instructions ending in a 
 with no return and no indirect branch in it, so the `0x40` came from inside its unit. `0x40` is 64 and
 is in no region of this image. The one arithmetic that would have explained it - a `blr` storing a
 body-relative next instruction - does not hold: no body the trace entered has a `blr` at offset
-`0x3c`, and `lang_start_internal`'s two are at offsets `0x398` and `0x4d0`. Census at this head: 4263 bodies, 74230 words, 2681 refused
+`0x3c`, and `lang_start_internal`'s two are at offsets `0x398` and `0x4d0`.
+
+The register file says what it is: **the stack pointer is zero**. The emulator prints `X0..=X30`, `SP`
+and the thread pointer when a guest fault stops a run, and at this one `SP = 0` while `X29 =
+0x7ffeffffff50`, a real stack address. `lang_start_internal`'s prologue is `sub sp, sp, #0x140` at
+`0x240bc8` and `add x29, sp, #0xe0` at `0x240be4`, so the stack pointer was real at `0x240be4`; by
+`0x240c70`, where the guest computes `add x26, sp, #0x30` and gets `0x30`, it is zero. The only call
+between those two points is the `bl` at `0x240c54` to `__aarch64_cas8_relax`, which the trace shows
+entered and returned. So the fault is a data access at `0 + 0x40`, and what is wrong is what a call
+does to `SP`, not what the CAS wrote back. Census at this head: 4263 bodies, 74230 words, 2681 refused
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
