@@ -65,6 +65,37 @@ pub enum ElfError {
         /// Name of the field.
         field: &'static str,
     },
+    /// A loadable segment's alignment is not a power of two, or its virtual
+    /// address and file offset do not agree modulo that alignment.
+    #[error(
+        "segment {index} is misaligned: vaddr 0x{vaddr:x} and offset 0x{offset:x} disagree modulo 0x{align:x}"
+    )]
+    MisalignedSegment {
+        /// Program header index.
+        index: usize,
+        /// Segment virtual address.
+        vaddr: u64,
+        /// Segment file offset.
+        offset: u64,
+        /// Declared alignment.
+        align: u64,
+    },
+    /// A segment claims more file bytes than memory bytes.
+    #[error("segment {index} has {file_size} file byte(s) but only {memory_size} in memory")]
+    BadSegmentSizes {
+        /// Program header index.
+        index: usize,
+        /// `p_filesz`.
+        file_size: u64,
+        /// `p_memsz`.
+        memory_size: u64,
+    },
+    /// The entry point is not inside an executable segment.
+    #[error("entry 0x{entry:x} is not inside an executable segment")]
+    EntryNotExecutable {
+        /// `e_entry` in the header.
+        entry: u64,
+    },
 }
 
 /// One loadable segment of the image.
@@ -76,6 +107,12 @@ pub struct Segment {
     pub bytes: Vec<u8>,
     /// Whether the segment carries code.
     pub executable: bool,
+    /// Whether the segment is writable (`PF_W`).
+    pub writable: bool,
+    /// Bytes the file supplies; the rest of [`Self::bytes`] is zero fill.
+    pub file_size: u64,
+    /// Declared segment alignment (`p_align`).
+    pub align: u64,
 }
 
 /// One symbol from the image's static symbol table.
@@ -170,18 +207,23 @@ impl Image {
                 continue;
             }
             let flags = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes"));
-            let offset = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes")) as usize;
+            let offset = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
             let vaddr = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
-            let filesz = u64::from_le_bytes(header[32..40].try_into().expect("8 bytes")) as usize;
-            let memsz = u64::from_le_bytes(header[40..48].try_into().expect("8 bytes")) as usize;
-            let mut contents = slice(bytes, offset, filesz)?.to_vec();
-            if memsz > contents.len() {
-                contents.resize(memsz, 0);
+            let filesz = u64::from_le_bytes(header[32..40].try_into().expect("8 bytes"));
+            let memsz = u64::from_le_bytes(header[40..48].try_into().expect("8 bytes"));
+            let align = u64::from_le_bytes(header[48..56].try_into().expect("8 bytes"));
+            check_segment(index, offset, vaddr, filesz, memsz, align)?;
+            let mut contents = slice(bytes, offset as usize, filesz as usize)?.to_vec();
+            if memsz > filesz {
+                contents.resize(memsz as usize, 0);
             }
             segments.push(Segment {
                 vaddr,
                 bytes: contents,
                 executable: flags & 0x1 != 0,
+                writable: flags & 0x2 != 0,
+                file_size: filesz,
+                align,
             });
         }
 
@@ -227,6 +269,13 @@ impl Image {
                     defined: shndx != 0,
                 });
             }
+        }
+
+        if !segments
+            .iter()
+            .any(|segment| segment.executable && contains(segment, entry))
+        {
+            return Err(ElfError::EntryNotExecutable { entry });
         }
 
         Ok(Self {
@@ -315,6 +364,37 @@ impl Image {
         bodies.sort_by_key(|body| body.address);
         Ok(bodies)
     }
+}
+
+/// Reject a loadable segment the kernel would also reject: an alignment that
+/// is not a power of two, an address and offset that disagree modulo that
+/// alignment, or more file bytes than memory bytes.
+fn check_segment(
+    index: usize,
+    offset: u64,
+    vaddr: u64,
+    file_size: u64,
+    memory_size: u64,
+    align: u64,
+) -> Result<(), ElfError> {
+    if file_size > memory_size {
+        return Err(ElfError::BadSegmentSizes {
+            index,
+            file_size,
+            memory_size,
+        });
+    }
+    if align > 1 {
+        if !align.is_power_of_two() || vaddr % align != offset % align {
+            return Err(ElfError::MisalignedSegment {
+                index,
+                vaddr,
+                offset,
+                align,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn contains(segment: &Segment, address: u64) -> bool {
