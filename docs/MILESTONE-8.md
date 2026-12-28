@@ -58,4 +58,6 @@ maabar: __libc_start_main refused by the engine at 0x25e440: unsupported ARM64 i
 ```
 
 That is the first time this emulator has run a real image into libc. The wall is now a decode gap
-in the engine rather than a layout mistake here, and it is written up as finding 12.
+in the engine rather than a layout mistake here: `0x8b21cc42` at `0x25e440` is `ADD` (extended
+register), the `sxtw`-indexed form, which the decoder does not have. Finding 12 has the bytes and
+the field decode.

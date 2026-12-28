@@ -236,7 +236,7 @@ Two limits follow, and both are the emulator's rather than the engine's:
   a value the emulator changed between the runs would break it; there is no such value yet,
   because nothing but a supervisor call can change one.
 
-## 12. The translator does not decode `ADD` (shifted register), which is where a real image gets to
+## 12. The decoder has no `ADD` (extended register), which is where a real image gets to
 
 With the stack fixed (milestone 8) and the engine's `X31` and fault-address branches in place, the
 static musl image runs through `_start` and stops in `__libc_start_main`:
@@ -246,8 +246,25 @@ $ maabar hello_aarch64
 maabar: __libc_start_main refused by the engine at 0x25e440: unsupported ARM64 instruction 0x8b21cc42 at code offset 24
 ```
 
-`0x8b21cc42` is `add x2, x2, x1, lsl #19`, the shifted-register form of `ADD`. The reference
-interpreter in the same crate decodes `AddShifted` and executes it, so the two backends disagree:
-the interpreter accepts an instruction the translator refuses, and the emulator reports it as a
-refusal because the runtime's chain cannot fall back. That disagreement is the useful part of this
-finding — it is a decode gap in one backend, not an instruction outside the engine's subset.
+The word is at guest address `0x25e440`, and it is in the image at file offset `0x4e440`:
+
+```text
+42 cc 21 8b        little-endian, so the word is 0x8b21cc42
+```
+
+Read as encoding fields: `sf`=1, `op`=0, `S`=0, bits 28-24 = `01011`, bit 21 = 1. Bit 21 is what
+separates the two families sharing those bits: 0 is `ADD`/`SUB` (shifted register), 1 is
+`ADD`/`SUB` (extended register). The remaining fields are `Rm`=x1, `option`=6 (`sxtw`), `imm3`=3,
+`Rn`=x2, `Rd`=x2, which is `add x2, x2, w1, sxtw #3` — the form a compiler emits for pointer
+arithmetic with a 32-bit index.
+
+What is established: this crate's decoder at `c1521ef` has no extended-register form in this
+family; it decodes the shifted-register forms, and the `sxtw`/`uxtw` extension appears only for a
+load or store's index register. What is **not** established, and was wrong in the first version of
+this finding: that the translator and the interpreter disagree here. They do not — the engine side
+measured both at `b547972` and both refuse this word. The first version also called it a
+shifted-register form, which bit 21 rules out.
+
+No AArch64 disassembler is available in this sandbox: `objdump` here is x86-64 only and qemu is not
+installed, so the reading above comes from the encoding fields rather than from a disassembler. The
+bytes are the evidence; the mnemonic follows from them.
