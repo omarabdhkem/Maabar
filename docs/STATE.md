@@ -1,4 +1,4 @@
-# State, 28 December 2026, 11:42 EET
+# State, 28 December 2026, 11:53 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
 an overnight run on `milestone-10-syscall-table` at `732e101`; every number here was measured on the head named
@@ -311,6 +311,25 @@ unchanged, and `0xc8a07c41` leaves it unchanged on both the matching and the mis
 only on the match. So the CAS is not the mechanism, and the candidates that remain are the frame
 arithmetic at `0x26d0e8` onwards - one `sub sp, sp, #0x40` and four `add sp, sp, #0x40` - and anything
 else in the chain that the sixteen-entry SP sample will name.
+
+The trace now carries the stack pointer at each body entry (engine `0f7b102`, the field landed in
+`c159343`). The sixteen entries of the real-image run, address and SP in order:
+
+```
+0x224950 sp=0x7fff00000000   0x2649a0 sp=0x7ffefffffde0   0x25e584 sp=0x7ffefffffde0
+0x25e74c sp=0x7ffefffffe30   0x25e4c8 sp=0x7ffefffffe10   0x25e750 sp=0x7ffefffffe30
+0x25e2e0 sp=0x7ffefffffe40   0x25e454 sp=0x7ffeffffffd0   0x25e3ec sp=0x7fff00000000
+0x224a10 sp=0x7ffeffffffb0   0x25e3dc sp=0x7ffeffffffb0   0x25e414 sp=0x7ffeffffffd0
+0x224b58 sp=0x7ffeffffffd0   0x240bc8 sp=0x7ffeffffffb0   0x26d0b8 sp=0x7ffefffffe70
+0x240c58 sp=0x0000000000000000
+```
+
+The boundary is between the fifteenth and the sixteenth: the atomic helper at `0x26d0b8` is entered on
+`0x7ffefffffe70`, and the code after its call, at `0x240c58`, is entered on zero. That body has no word
+that writes the stack pointer, and the controlled test of its compare-and-swap leaves the stack pointer
+alone, so the loss is not in a guest instruction: it is between the helper's `ret` and the dispatcher's
+next entry. The fault itself is `str x8, [sp, #64]` at `0x240c80` (guest address `0x40`), and `add x26,
+sp, #48` two words earlier at `0x240c70` leaves `x26 = 0x30`, which is what a zero stack pointer gives.
 
 The stack is not zero at the entry stack pointer - a peek there reads 1 - so a test that reads the
 stack is not a controlled read. Both CAS fixtures target a mapped data slot that the loader zero-fills. Census at this head: 4263 bodies, 74230 words, 2681 refused

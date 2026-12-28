@@ -233,8 +233,8 @@ fn main() -> ExitCode {
     }
     if !run.trace.is_empty() {
         eprintln!("bodies entered, oldest first:");
-        for address in &run.trace {
-            eprintln!("  0x{address:x}");
+        for entry in &run.trace {
+            eprintln!("  {entry}");
         }
     }
     if let Some(fault) = run.guest_fault {

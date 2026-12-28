@@ -138,7 +138,7 @@ pub struct Run {
     /// engine records one entry per translated unit entered, which is not the same as
     /// one per guest call: a unit carries the callee and the return inside it, so a
     /// chain of three calls can be one entry.
-    pub trace: Vec<u64>,
+    pub trace: Vec<translation_core::runtime::TraceEntry>,
     /// The address the engine reported when the chain left translated code: the
     /// address the guest branched to that no body starts at, or the end of the body
     /// a block ran past. It is not a memory address and carries no width, which is
@@ -448,7 +448,7 @@ pub fn run_image_observed(
         .map(|&address| (address, space.memory().read_u64(address).ok()))
         .collect();
     let trace = if trace.is_some() {
-        runtime.trace()
+        runtime.trace_entries()
     } else {
         Vec::new()
     };
