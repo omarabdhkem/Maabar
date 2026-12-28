@@ -651,6 +651,29 @@ Until then, a divergence at instruction 0 in `x30` alone should be read as a sta
 harness's call convention rather than about the guest, and not as evidence that the two backends
 disagree about an instruction.
 
+### The oracle, and why the wrong number survived a night of green runs
+
+`qemu-aarch64` 7.2.0 from `multiarch/qemu-user-static` release `v7.2.0-1` is a real kernel
+implementation in user space, and it is the release the engine's CI pins for its randomized corpus -
+so a run compared against it and the corpus are judged by the same implementation. It is a download,
+not an installed tool: `https://github.com/multiarch/qemu-user-static/releases/download/v7.2.0-1/qemu-aarch64-static.tar.gz`.
+Its answer for the real image is `hello 55\n` and exit 3, stable across runs and unchanged by argv or
+environment. Ours is `hello 27\n` and exit 3, and the difference is `extr` with its two source
+registers exchanged in the lowering: `extr x10, x10, x12, #1` with x10 = 0 and x12 = 0x38 gives 0x1c
+and we give 0.
+
+The lesson is not the bug, it is why every gate we had stayed green while the output was wrong. Three
+times tonight a defect escaped because the test around it could not fail:
+
+- the refusal fixtures asserted a closed gap, so they passed whatever the run did;
+- a stack-pointer fixture whose stack pointer is zero cannot tell `xzr` from `sp`;
+- and `ror` is `extr Xd, Xn, Xn, #lsb`, both slots the same register, so every ROR-shaped test
+  passes with the two halves swapped - which is exactly the shape of this bug.
+
+A golden record does not help with any of the three: it holds our behaviour still, and our behaviour
+was wrong. Only an implementation that is not ours catches this class, which is why the qemu
+comparison belongs in the record as a correctness check and not as a convenience.
+
 ## What is next, in order
 
 1. **The pair decode, then whatever the run hits next.** The image stops on the first word the engine
