@@ -20,10 +20,23 @@ cd "$root"
 census=crates/maabar-tests/census.txt
 
 names=$(mktemp)
-trap 'rm -f "$names"' EXIT
-cargo test --workspace -- --list 2>/dev/null \
-    | sed -n 's/: test$//p' \
-    | sort > "$names"
+log=$(mktemp)
+trap 'rm -f "$names" "$log"' EXIT
+if ! cargo test --workspace -- --list > "$log" 2>&1; then
+    printf 'cargo could not list the tests: this is a build problem, not a census\n' >&2
+    cat "$log" >&2
+    exit 1
+fi
+sed -n 's/: test$//p' "$log" | sort > "$names"
+
+# An empty list is not a tree with no tests: it is the listing having gone wrong
+# (a locked target directory, a filtered invocation). Reported as a diff against
+# the census it would read as every test having been deleted at once.
+if [ ! -s "$names" ]; then
+    printf 'cargo listed no tests at all: nothing was compared\n' >&2
+    cat "$log" >&2
+    exit 1
+fi
 
 if [ "${1:-}" = "--update" ]; then
     cp "$names" "$census"
