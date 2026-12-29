@@ -12,6 +12,9 @@
 //! instruction. Locating that instruction is [`crate::exec`]'s job; what a call
 //! means is this module's.
 
+use std::cell::{Ref, RefCell, RefMut};
+use std::rc::Rc;
+
 use translation_core::GuestMemory;
 
 use crate::space::{PAGE_SIZE, STACK_SIZE};
@@ -451,6 +454,17 @@ pub struct Unanswered {
 /// puts it, and an anonymous mapping grows down from the page below the thread
 /// block, which is where a kernel puts those too. Neither can take memory the
 /// other holds, because they grow towards each other from two ends.
+/// What the descriptors point at: the files, directories and pipes a process holds.
+///
+/// One of these can be shared by more than one process after a fork, which is why
+/// it lives behind an `Rc<RefCell<..>>` rather than in the process.
+#[derive(Debug, Default)]
+struct Objects {
+    files: Vec<Option<OpenFile>>,
+    dirs: Vec<Option<OpenDir>>,
+    pipes: Vec<Option<Pipe>>,
+}
+
 #[derive(Debug)]
 pub struct Process {
     /// The process's descriptors.
@@ -459,12 +473,14 @@ pub struct Process {
     pub io: StandardIo,
     /// Pages the guest made inaccessible, and the bytes they held.
     pub inaccessible: Inaccessible,
-    /// The files this process has open, indexed by `Stream::File`.
-    files: Vec<Option<OpenFile>>,
-    /// The directories this process has open, indexed by `Stream::Dir`.
-    dirs: Vec<Option<OpenDir>>,
-    /// The pipes this process holds, indexed by `Stream::Pipe`.
-    pipes: Vec<Option<Pipe>>,
+    /// The objects the descriptors name, indexed by the tag in the stream.
+    ///
+    /// Shared with a forked child rather than copied, which is what a kernel does
+    /// with the file descriptions behind a descriptor table: a parent and child
+    /// writing to one pipe write to one pipe, and a read in one of them moves the
+    /// offset the other sees. The table itself is copied, so a descriptor one
+    /// process closes is still open in the other.
+    objects: Rc<RefCell<Objects>>,
     /// The directory the guest's paths resolve under, canonical, when one was given.
     root: Option<std::path::PathBuf>,
     /// The guest's working directory, as a path inside the root. It starts at
@@ -490,9 +506,7 @@ impl Process {
             descriptors: FileDescriptors::standard(),
             io: StandardIo::default(),
             inaccessible: Inaccessible::default(),
-            files: Vec::new(),
-            dirs: Vec::new(),
-            pipes: Vec::new(),
+            objects: Rc::new(RefCell::new(Objects::default())),
             root: None,
             cwd: "/".to_owned(),
             heap_start,
@@ -562,14 +576,17 @@ impl Process {
 
     /// Put an open file in a descriptor slot, and answer with the descriptor.
     fn open_file(&mut self, file: OpenFile) -> Option<u64> {
-        let index = match self.files.iter().position(Option::is_none) {
-            Some(index) => {
-                self.files[index] = Some(file);
-                index
-            }
-            None => {
-                self.files.push(Some(file));
-                self.files.len() - 1
+        let index = {
+            let mut objects = self.objects.borrow_mut();
+            match objects.files.iter().position(Option::is_none) {
+                Some(index) => {
+                    objects.files[index] = Some(file);
+                    index
+                }
+                None => {
+                    objects.files.push(Some(file));
+                    objects.files.len() - 1
+                }
             }
         };
         self.descriptors.insert(Stream::File(index), 3)
@@ -577,14 +594,17 @@ impl Process {
 
     /// Put an open directory in a descriptor slot, and answer with the descriptor.
     fn open_dir(&mut self, dir: OpenDir) -> Option<u64> {
-        let index = match self.dirs.iter().position(Option::is_none) {
-            Some(index) => {
-                self.dirs[index] = Some(dir);
-                index
-            }
-            None => {
-                self.dirs.push(Some(dir));
-                self.dirs.len() - 1
+        let index = {
+            let mut objects = self.objects.borrow_mut();
+            match objects.dirs.iter().position(Option::is_none) {
+                Some(index) => {
+                    objects.dirs[index] = Some(dir);
+                    index
+                }
+                None => {
+                    objects.dirs.push(Some(dir));
+                    objects.dirs.len() - 1
+                }
             }
         };
         self.descriptors.insert(Stream::Dir(index), 3)
@@ -598,14 +618,17 @@ impl Process {
             readers: 1,
             writers: 1,
         };
-        let index = match self.pipes.iter().position(Option::is_none) {
-            Some(index) => {
-                self.pipes[index] = Some(pipe);
-                index
-            }
-            None => {
-                self.pipes.push(Some(pipe));
-                self.pipes.len() - 1
+        let index = {
+            let mut objects = self.objects.borrow_mut();
+            match objects.pipes.iter().position(Option::is_none) {
+                Some(index) => {
+                    objects.pipes[index] = Some(pipe);
+                    index
+                }
+                None => {
+                    objects.pipes.push(Some(pipe));
+                    objects.pipes.len() - 1
+                }
             }
         };
         let read = self.descriptors.insert(
@@ -626,51 +649,139 @@ impl Process {
     }
 
     /// The pipe a descriptor names, if it is still open.
-    fn pipe_mut(&mut self, index: usize) -> Option<&mut Pipe> {
-        self.pipes.get_mut(index).and_then(Option::as_mut)
+    ///
+    /// The borrow lives as long as the returned guard, so a caller must not reach
+    /// for another object while it holds one. Nothing here does: each caller takes
+    /// one object, does one thing with it, and drops it.
+    fn pipe_mut(&self, index: usize) -> Option<RefMut<'_, Pipe>> {
+        let objects = self.objects.borrow_mut();
+        if objects.pipes.get(index).is_none_or(Option::is_none) {
+            return None;
+        }
+        Some(RefMut::map(objects, |objects| {
+            objects.pipes[index].as_mut().expect("checked above")
+        }))
+    }
+
+    /// The pipe a descriptor names, for reading its facts.
+    fn pipe(&self, index: usize) -> Option<Ref<'_, Pipe>> {
+        let objects = self.objects.borrow();
+        if objects.pipes.get(index).is_none_or(Option::is_none) {
+            return None;
+        }
+        Some(Ref::map(objects, |objects| {
+            objects.pipes[index].as_ref().expect("checked above")
+        }))
     }
 
     /// The open directory a descriptor names, if it is still open.
-    fn dir_mut(&mut self, index: usize) -> Option<&mut OpenDir> {
-        self.dirs.get_mut(index).and_then(Option::as_mut)
+    fn dir_mut(&self, index: usize) -> Option<RefMut<'_, OpenDir>> {
+        let objects = self.objects.borrow_mut();
+        if objects.dirs.get(index).is_none_or(Option::is_none) {
+            return None;
+        }
+        Some(RefMut::map(objects, |objects| {
+            objects.dirs[index].as_mut().expect("checked above")
+        }))
+    }
+
+    /// The open directory a descriptor names, for reading its facts.
+    fn dir(&self, index: usize) -> Option<Ref<'_, OpenDir>> {
+        let objects = self.objects.borrow();
+        if objects.dirs.get(index).is_none_or(Option::is_none) {
+            return None;
+        }
+        Some(Ref::map(objects, |objects| {
+            objects.dirs[index].as_ref().expect("checked above")
+        }))
     }
 
     /// The open file a descriptor names, if it is still open.
-    fn file_mut(&mut self, index: usize) -> Option<&mut OpenFile> {
-        self.files.get_mut(index).and_then(Option::as_mut)
+    fn file_mut(&self, index: usize) -> Option<RefMut<'_, OpenFile>> {
+        let objects = self.objects.borrow_mut();
+        if objects.files.get(index).is_none_or(Option::is_none) {
+            return None;
+        }
+        Some(RefMut::map(objects, |objects| {
+            objects.files[index].as_mut().expect("checked above")
+        }))
     }
 
     /// The open file a descriptor names, for reading its facts.
-    fn file(&self, index: usize) -> Option<&OpenFile> {
-        self.files.get(index).and_then(Option::as_ref)
+    fn file(&self, index: usize) -> Option<Ref<'_, OpenFile>> {
+        let objects = self.objects.borrow();
+        if objects.files.get(index).is_none_or(Option::is_none) {
+            return None;
+        }
+        Some(Ref::map(objects, |objects| {
+            objects.files[index].as_ref().expect("checked above")
+        }))
     }
 
     /// Drop what a stream held, which is what closing a descriptor does.
     fn release(&mut self, stream: Stream) {
+        let mut objects = self.objects.borrow_mut();
         match stream {
             Stream::File(index) => {
-                if let Some(slot) = self.files.get_mut(index) {
+                if let Some(slot) = objects.files.get_mut(index) {
                     *slot = None;
                 }
             }
             Stream::Dir(index) => {
-                if let Some(slot) = self.dirs.get_mut(index) {
+                if let Some(slot) = objects.dirs.get_mut(index) {
                     *slot = None;
                 }
             }
             Stream::Pipe { index, end } => {
-                if let Some(Some(pipe)) = self.pipes.get_mut(index) {
+                if let Some(Some(pipe)) = objects.pipes.get_mut(index) {
                     match end {
                         PipeEnd::Read => pipe.readers = pipe.readers.saturating_sub(1),
                         PipeEnd::Write => pipe.writers = pipe.writers.saturating_sub(1),
                     }
                     // The last end closed takes the buffer with it.
                     if pipe.readers == 0 && pipe.writers == 0 {
-                        self.pipes[index] = None;
+                        objects.pipes[index] = None;
                     }
                 }
             }
             Stream::Input | Stream::Output | Stream::Error | Stream::Null => {}
+        }
+    }
+
+    /// How many pipe slots the objects hold, open or not. For the tests that read
+    /// the table's shape rather than what it names.
+    #[cfg(test)]
+    fn pipe_count(&self) -> usize {
+        self.objects.borrow().pipes.len()
+    }
+
+    /// Whether every pipe slot is empty, which is what closing both ends of the
+    /// only pipe leaves behind.
+    #[cfg(test)]
+    fn no_pipes(&self) -> bool {
+        self.objects.borrow().pipes.iter().all(Option::is_none)
+    }
+
+    /// A copy of this process for a forked child: its own descriptor table, and
+    /// the objects behind it shared with the parent.
+    ///
+    /// Everything a fork gives the child is copied - the table, the root, the
+    /// working directory, the heap and the mapping top - except the objects, which
+    /// are what a kernel shares, and the output, which is the run's rather than the
+    /// process's.
+    #[must_use]
+    pub fn forked(&self) -> Self {
+        Self {
+            descriptors: self.descriptors.clone(),
+            io: StandardIo::default(),
+            inaccessible: self.inaccessible.clone(),
+            objects: Rc::clone(&self.objects),
+            root: self.root.clone(),
+            cwd: self.cwd.clone(),
+            heap_start: self.heap_start,
+            heap_end: self.heap_end,
+            mapping_top: self.mapping_top,
+            sigprocmask: self.sigprocmask,
         }
     }
 
@@ -1254,7 +1365,7 @@ fn write(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u
         if end == PipeEnd::Read {
             return negated(EBADF);
         }
-        let Some(pipe) = process.pipe_mut(index) else {
+        let Some(mut pipe) = process.pipe_mut(index) else {
             return negated(EBADF);
         };
         if pipe.readers == 0 {
@@ -1274,7 +1385,7 @@ fn write(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u
     }
     if let Stream::File(index) = stream {
         use std::io::{Seek, SeekFrom, Write};
-        let Some(open) = process.file_mut(index) else {
+        let Some(mut open) = process.file_mut(index) else {
             return negated(EBADF);
         };
         if !open.writable {
@@ -1334,7 +1445,7 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
         if end == PipeEnd::Read {
             return negated(EBADF);
         }
-        let Some(pipe) = process.pipe_mut(index) else {
+        let Some(mut pipe) = process.pipe_mut(index) else {
             return negated(EBADF);
         };
         if pipe.readers == 0 {
@@ -1348,7 +1459,7 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
     }
     if let Stream::File(index) = stream {
         use std::io::Write;
-        let Some(open) = process.file_mut(index) else {
+        let Some(mut open) = process.file_mut(index) else {
             return negated(EBADF);
         };
         if !open.writable {
@@ -1415,20 +1526,16 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
             Some(Stream::Dir(_)) => asked & POLLIN,
             // A pipe is ready for what it can do now: readable when it holds
             // bytes or has no writer left, writable when it has room and a reader.
-            Some(Stream::Pipe { index, end }) => {
-                match process.pipes.get(index).and_then(Option::as_ref) {
-                    Some(pipe) => match end {
-                        PipeEnd::Read if !pipe.buffer.is_empty() || pipe.writers == 0 => {
-                            asked & POLLIN
-                        }
-                        PipeEnd::Write if pipe.readers > 0 && pipe.buffer.len() < PIPE_CAPACITY => {
-                            asked & POLLOUT
-                        }
-                        _ => 0,
-                    },
-                    None => POLLNVAL,
-                }
-            }
+            Some(Stream::Pipe { index, end }) => match process.pipe(index) {
+                Some(pipe) => match end {
+                    PipeEnd::Read if !pipe.buffer.is_empty() || pipe.writers == 0 => asked & POLLIN,
+                    PipeEnd::Write if pipe.readers > 0 && pipe.buffer.len() < PIPE_CAPACITY => {
+                        asked & POLLOUT
+                    }
+                    _ => 0,
+                },
+                None => POLLNVAL,
+            },
             None => POLLNVAL,
         };
         memory.write_width(base + revents_at, 2, revents).ok()?;
@@ -1590,7 +1697,7 @@ fn lseek(arguments: &[u64; 6], process: &mut Process) -> u64 {
     let (descriptor, offset, whence) = (arguments[0], arguments[1] as i64, arguments[2]);
     match process.descriptors.stream(descriptor) {
         Some(Stream::File(index)) => {
-            let Some(open) = process.file_mut(index) else {
+            let Some(mut open) = process.file_mut(index) else {
                 return negated(EBADF);
             };
             let from = match whence {
@@ -1755,7 +1862,7 @@ fn read(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
         Some(Stream::File(index)) => {
             use std::io::Read;
             let mut chunk = vec![0u8; count.min(0x10_0000) as usize];
-            let Some(open) = process.file_mut(index) else {
+            let Some(mut open) = process.file_mut(index) else {
                 return negated(EBADF);
             };
             let read = match open.file.read(&mut chunk) {
@@ -1775,7 +1882,7 @@ fn read(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
             if end == PipeEnd::Write {
                 return negated(EBADF);
             }
-            let Some(pipe) = process.pipe_mut(index) else {
+            let Some(mut pipe) = process.pipe_mut(index) else {
                 return negated(EBADF);
             };
             if pipe.buffer.is_empty() {
@@ -1934,7 +2041,7 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
             ),
             None => return negated(EBADF),
         },
-        Stream::Dir(index) => match process.dirs.get(index).and_then(Option::as_ref) {
+        Stream::Dir(index) => match process.dir(index) {
             Some(dir) => (
                 std::fs::metadata(&dir.host).map_or(0, |metadata| metadata.len()),
                 StatKind::Dir,
@@ -1943,7 +2050,7 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
         },
         // A pipe is not a file and has no size a guest may rely on: a kernel
         // reports the bytes waiting, which is what this reports.
-        Stream::Pipe { index, .. } => match process.pipes.get(index).and_then(Option::as_ref) {
+        Stream::Pipe { index, .. } => match process.pipe(index) {
             Some(pipe) => (pipe.buffer.len() as u64, StatKind::Char),
             None => return negated(EBADF),
         },
@@ -2025,7 +2132,7 @@ fn getdents64(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
     let Stream::Dir(index) = stream else {
         return negated(ENOTDIR);
     };
-    let Some(dir) = process.dir_mut(index) else {
+    let Some(mut dir) = process.dir_mut(index) else {
         return negated(EBADF);
     };
     // The listing is read now, not remembered: a file that appeared since the
@@ -2863,6 +2970,76 @@ mod tests {
     }
 
     #[test]
+    fn a_forked_process_shares_the_objects_its_descriptors_name() {
+        // What a kernel shares across a fork is the file description, not the
+        // descriptor table. A pipe made before the fork is one pipe: the child writes
+        // through its own descriptor number and the parent reads the bytes it wrote.
+        // If the objects were copied instead of shared, the parent's read would find
+        // an empty pipe and this is the test that says so.
+        let (mut memory, mut parent) = setup(b"");
+        let (read, write) = parent.make_pipe().expect("a pipe");
+        let mut child = parent.forked();
+        assert_eq!(
+            parent.descriptors.stream(write),
+            child.descriptors.stream(write),
+            "the same object behind two tables"
+        );
+
+        let buffer = 0x1000;
+        for (index, byte) in b"ping".iter().enumerate() {
+            memory
+                .write_width(buffer + index as u64, 1, u64::from(*byte))
+                .expect("buffer");
+        }
+        assert_eq!(
+            answer(64, &[write, buffer, 4, 0, 0, 0], &mut memory, &mut child),
+            Ok(Answer::Return(4)),
+            "the child's write"
+        );
+        assert_eq!(
+            answer(63, &[read, buffer, 4, 0, 0, 0], &mut memory, &mut parent),
+            Ok(Answer::Return(4)),
+            "the parent's read of what the child wrote"
+        );
+        let mut got = [0u8; 4];
+        for (index, slot) in got.iter_mut().enumerate() {
+            *slot = memory.read_width(buffer + index as u64, 1).expect("read") as u8;
+        }
+        assert_eq!(&got, b"ping");
+    }
+
+    #[test]
+    fn a_forked_process_shares_a_file_offset() {
+        // The other half of the same rule: a read in the child moves the offset the
+        // parent sees, because there is one file description behind both tables.
+        let path = std::env::temp_dir().join(format!("maabar-fork-{}", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create");
+        let (_, mut parent) = setup(b"");
+        let descriptor = parent
+            .open_file(OpenFile {
+                file,
+                path: "shared".to_owned(),
+                writable: true,
+                append: false,
+                offset: 0,
+            })
+            .expect("a descriptor");
+        let child = parent.forked();
+        assert_eq!(
+            parent.descriptors.stream(descriptor),
+            child.descriptors.stream(descriptor)
+        );
+
+        child.file_mut(0).expect("the child's file").offset = 7;
+        assert_eq!(
+            parent.file(0).expect("the parent's file").offset,
+            7,
+            "one file description, one offset"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn execve_carries_the_guest_argv_and_envp() {
         // The vectors are the part of an exec no run can show yet: the new image's
         // entry block lays out an argument vector of its own until step four of
@@ -3453,7 +3630,7 @@ mod tests {
         let read_end = memory.read_width(0x1100, 4).expect("read end");
         let write_end = memory.read_width(0x1104, 4).expect("write end");
         assert_eq!((read_end, write_end), (3, 4), "the lowest two free slots");
-        assert_eq!(process.pipes.len(), 1, "one pipe, two descriptors");
+        assert_eq!(process.pipe_count(), 1, "one pipe, two descriptors");
 
         // Nothing has been written yet, and a writer is open: the read would have
         // waited, and this emulator does not wait.
@@ -3513,10 +3690,7 @@ mod tests {
             answer(57, &[read_end, 0, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(0))
         );
-        assert!(
-            process.pipes.iter().all(Option::is_none),
-            "no ends left, no pipe"
-        );
+        assert!(process.no_pipes(), "no ends left, no pipe");
     }
 
     #[test]
