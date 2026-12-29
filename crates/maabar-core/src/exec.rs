@@ -437,6 +437,7 @@ pub fn run_image_watching(
     let mut held: Option<Image>;
     let mut current = image;
     let mut so_far: Option<Run> = None;
+    let mut exec_request: Option<ExecRequest> = None;
     loop {
         match run_one_image(
             current,
@@ -448,6 +449,7 @@ pub fn run_image_watching(
             watched_register,
             diverge,
             &mut process,
+            exec_request.as_ref(),
         )? {
             Step::Ended(run) => {
                 return Ok(match so_far {
@@ -459,7 +461,9 @@ pub fn run_image_watching(
                 // The header was checked when the call was answered; this is the
                 // parse that reads the rest of the image, and its complaint is the
                 // stop a malformed one gets.
-                held = Some(Image::parse(&request.image)?);
+                let next = Image::parse(&request.image)?;
+                exec_request = Some(request);
+                held = Some(next);
                 current = held.as_ref().expect("the image just parsed");
                 so_far = Some(match so_far {
                     Some(earlier) => run.preceded_by(earlier),
@@ -496,6 +500,7 @@ fn run_one_image(
     watched_register: Option<u8>,
     diverge: bool,
     process: &mut syscall::Process,
+    exec: Option<&ExecRequest>,
 ) -> Result<Step, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
@@ -515,7 +520,20 @@ fn run_one_image(
         .map(|body| body.name.clone())
         .unwrap_or_else(|| format!("0x{entry_address:x}"));
 
-    let mut space = AddressSpace::from_image(image)?;
+    // An exec'd image is entered the way a kernel enters one: the guest's own
+    // vectors on the stack, and no argument registers. The registers are the
+    // caller's for the first image, because a run entered at a symbol is the
+    // emulator's own idea of a process rather than a kernel's.
+    let mut space = match exec {
+        Some(request) => AddressSpace::from_image_with_arguments(
+            image,
+            &request.argv,
+            &request.envp,
+            &request.guest_path,
+        )?,
+        None => AddressSpace::from_image(image)?,
+    };
+    let arguments = if exec.is_some() { [0u64; 6] } else { arguments };
     let (map, segments) = code_map(&bodies, slots)?;
     let mut runtime = TranslationRuntime::new(map);
     if let Some(capacity) = trace {

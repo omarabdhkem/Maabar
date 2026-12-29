@@ -56,7 +56,7 @@ fn the_stack_is_mapped_where_the_layout_says_and_the_page_below_it_is_not() {
     assert_eq!(layout.stack_top - layout.stack_base, STACK_SIZE as u64);
     assert_eq!(layout.guard_size, PAGE_SIZE);
     assert_eq!(layout.guard_base + PAGE_SIZE, layout.stack_base);
-    let block = layout.entry_block.expect("an entry block");
+    let block = layout.entry_block.as_ref().expect("an entry block");
     assert_eq!(
         space.stack_pointer(),
         block.address,
@@ -184,7 +184,7 @@ fn the_entry_stack_pointer_points_at_the_argument_block() {
     // then the auxiliary vector's AT_NULL, with the name above them.
     let image = image("read_sp");
     let space = AddressSpace::from_image(&image).expect("space");
-    let block = space.layout().entry_block.expect("an entry block");
+    let block = space.layout().entry_block.as_ref().expect("an entry block");
     assert_eq!(space.stack_pointer(), block.address, "SP is where argc is");
     assert!(block.address < block.end, "the block has bytes");
     assert_eq!(
@@ -420,7 +420,7 @@ fn the_entry_block_hands_the_guest_an_auxiliary_vector_it_can_read() {
     let image = image("auxv_walk");
     let space = AddressSpace::from_image(&image).expect("space");
     let layout = space.layout();
-    let block = layout.entry_block.expect("an entry block");
+    let block = layout.entry_block.as_ref().expect("an entry block");
     let headers = image.program_headers.expect("a header table");
 
     let run = run_image(&image, None, [0; 6]).expect("run");

@@ -121,7 +121,7 @@ impl Region {
 /// `envp` and the auxiliary vector above it, so the first thing a real `_start`
 /// does is load through `[sp]`. An emulator that leaves `sp` at the end of the
 /// stack gives the guest an address nothing is mapped at, and the load faults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryBlock {
     /// The address the guest's `SP` holds at entry: where `argc` is.
     pub address: u64,
@@ -131,8 +131,9 @@ pub struct EntryBlock {
     pub argc: u64,
     /// The address `argv[0]` points at.
     pub argv0: u64,
-    /// The program name the block carries.
-    pub name: &'static str,
+    /// The program name the block carries: `argv[0]` for an image the emulator
+    /// started, and the path the guest asked for when it execs one.
+    pub name: String,
     /// Address of the auxiliary vector's first type word.
     pub auxv: u64,
     /// The program header table's guest address, or 0 when the image's headers
@@ -148,15 +149,8 @@ pub struct EntryBlock {
 /// The program name the emulator puts in `argv[0]`.
 const ENTRY_NAME: &str = "maabar";
 
-/// Words before the auxiliary vector: `argc`, `argv[0]`, the `argv` terminator
-/// and the `envp` terminator.
-const ENTRY_ARGV_WORDS: u64 = 4;
-
 /// Pairs in the auxiliary vector, counting the final `AT_NULL`.
 const ENTRY_AUXV_PAIRS: u64 = 12;
-
-/// Bytes the argument words occupy.
-const ENTRY_ARGV_SIZE: u64 = ENTRY_ARGV_WORDS * 8;
 
 /// Bytes the auxiliary vector occupies, each pair a type and a value.
 const ENTRY_AUXV_SIZE: u64 = ENTRY_AUXV_PAIRS * 16;
@@ -173,10 +167,6 @@ const ENTRY_RANDOM_SIZE: u64 = 16;
 /// A caller that wants different bytes can pass its own; nothing in this emulator
 /// needs them to be unpredictable.
 const ENTRY_RANDOM: [u8; ENTRY_RANDOM_SIZE as usize] = *b"maabar-guest-see";
-
-/// Bytes the entry block occupies: the words, the auxiliary vector, the name and
-/// its terminator, and the random bytes, with room for alignment.
-const ENTRY_BLOCK_SIZE: u64 = ENTRY_ARGV_SIZE + ENTRY_AUXV_SIZE + 0x20;
 
 /// Bytes mapped for the arguments, which is the whole page the block sits in.
 ///
@@ -278,6 +268,28 @@ impl AddressSpace {
     /// when a segment reaches the stack or its guard page, and an engine error
     /// when the stack cannot be allocated or a region cannot be mapped.
     pub fn from_image(image: &Image) -> Result<Self, MaabarError> {
+        Self::from_image_with_arguments(image, &[ENTRY_NAME.as_bytes().to_vec()], &[], ENTRY_NAME)
+    }
+
+    /// The same, with the argument vector and environment a process was given.
+    ///
+    /// A process the emulator starts is given its own name and no environment,
+    /// which is a plausible entry and nothing more. A process that execs is given
+    /// what the guest passed to `execve`: its own words, in its own order, laid
+    /// out on the stack the way a kernel lays them out, with `execfn` naming the
+    /// path it asked for in `AT_EXECFN`.
+    ///
+    /// # Errors
+    ///
+    /// As [`AddressSpace::from_image`], and [`MaabarError::EntryBlockTooLarge`]
+    /// when the vectors and their strings do not fit in the page the block sits
+    /// in.
+    pub fn from_image_with_arguments(
+        image: &Image,
+        argv: &[Vec<u8>],
+        envp: &[Vec<u8>],
+        execfn: &str,
+    ) -> Result<Self, MaabarError> {
         let mut memory = GuestMemory::with_stack(STACK_SIZE)?;
         let stack_top = memory.stack_pointer();
         let stack_base = stack_top - STACK_SIZE as u64;
@@ -341,7 +353,8 @@ impl AddressSpace {
         // The argument block goes in last, on top of the stack the engine
         // allocated, so the guest's entry `SP` points at `argc` the way a
         // kernel's does.
-        let block = build_entry_block(&mut memory, stack_top, image, PAGE_SIZE)?;
+        let block =
+            build_entry_block(&mut memory, stack_top, image, PAGE_SIZE, argv, envp, execfn)?;
         regions.push(Region {
             base: block.address,
             size: ENTRY_REGION_SIZE,
@@ -385,6 +398,7 @@ impl AddressSpace {
     pub fn stack_pointer(&self) -> u64 {
         self.layout
             .entry_block
+            .as_ref()
             .map_or_else(|| self.memory.stack_pointer(), |block| block.address)
     }
 
@@ -399,9 +413,11 @@ impl AddressSpace {
 ///
 /// The shape is the one Linux uses: `argc`, then `argv` terminated by a null,
 /// then `envp` terminated by a null, then the auxiliary vector terminated by
-/// `AT_NULL`, with the strings above it. `argv[0]` is the emulator's own name,
-/// and `envp` is empty, which is a plausible process entry and nothing more: it
-/// is not the caller's environment and it does not pretend to be.
+/// `AT_NULL`, with the strings above it. A process the emulator starts is given
+/// `argv = ["maabar"]` and no environment, which is a plausible process entry and
+/// nothing more: it is not the caller's environment and it does not pretend to be.
+/// A process that execs is given the guest's own words, and the block is as long as
+/// they are.
 ///
 /// The auxiliary vector is not decoration. A static libc reads `AT_PAGESZ` to
 /// size its own allocator, `AT_RANDOM` for the stack canary, `AT_HWCAP` to pick
@@ -415,23 +431,55 @@ fn build_entry_block(
     stack_top: u64,
     image: &Image,
     page_size: u64,
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
+    execfn: &str,
 ) -> Result<EntryBlock, MaabarError> {
+    /// Where a string starts: on an eight-byte boundary, so a guest that walks the
+    /// block a word at a time reads whole pointers and then whole strings.
+    fn aligned(value: u64) -> u64 {
+        value.div_ceil(8) * 8
+    }
     let address = stack_top;
     memory.map_region(address, vec![0; ENTRY_REGION_SIZE as usize])?;
-    let auxv = address + ENTRY_ARGV_SIZE;
-    let name = auxv + ENTRY_AUXV_SIZE;
-    let random = name + 8;
-    let seed = ENTRY_RANDOM;
+    let words = 1 + (argv.len() as u64 + 1) + (envp.len() as u64 + 1);
+    let auxv = address + words * 8;
+    let mut cursor = auxv + ENTRY_AUXV_SIZE;
 
-    let words = [
-        (address, 1), // argc
-        (address + 0x08, name),
-        (address + 0x10, 0), // argv terminator
-        (address + 0x18, 0), // envp terminator
-    ];
-    for (at, value) in words {
-        memory.write_u64(at, value)?;
+    let mut argv_pointers = Vec::with_capacity(argv.len());
+    for string in argv {
+        argv_pointers.push(cursor);
+        cursor = aligned(cursor + string.len() as u64 + 1);
     }
+    let mut envp_pointers = Vec::with_capacity(envp.len());
+    for string in envp {
+        envp_pointers.push(cursor);
+        cursor = aligned(cursor + string.len() as u64 + 1);
+    }
+    let name = cursor;
+    cursor = aligned(cursor + execfn.len() as u64 + 1);
+    let random = cursor;
+    let end = random + ENTRY_RANDOM_SIZE;
+    if end > address + ENTRY_REGION_SIZE {
+        return Err(MaabarError::EntryBlockTooLarge {
+            needed: end - address,
+            available: ENTRY_REGION_SIZE,
+        });
+    }
+
+    memory.write_u64(address, argv.len() as u64)?;
+    let mut at = address + 8;
+    for pointer in &argv_pointers {
+        memory.write_u64(at, *pointer)?;
+        at += 8;
+    }
+    memory.write_u64(at, 0)?; // argv terminator
+    at += 8;
+    for pointer in &envp_pointers {
+        memory.write_u64(at, *pointer)?;
+        at += 8;
+    }
+    memory.write_u64(at, 0)?; // envp terminator
 
     // `AT_HWCAP` is zero because this emulator implements the base instruction
     // set and none of the optional extensions, so that is the honest answer for
@@ -461,18 +509,24 @@ fn build_entry_block(
         memory.write_u64(at + 8, *value)?;
     }
 
-    for (index, byte) in ENTRY_NAME.as_bytes().iter().enumerate() {
+    let pointers = argv_pointers.iter().chain(envp_pointers.iter());
+    for (string, pointer) in argv.iter().chain(envp.iter()).zip(pointers) {
+        for (index, byte) in string.iter().enumerate() {
+            memory.write_width(pointer + index as u64, 1, u64::from(*byte))?;
+        }
+    }
+    for (index, byte) in execfn.as_bytes().iter().enumerate() {
         memory.write_width(name + index as u64, 1, u64::from(*byte))?;
     }
-    for (index, byte) in seed.iter().enumerate() {
+    for (index, byte) in ENTRY_RANDOM.iter().enumerate() {
         memory.write_width(random + index as u64, 1, u64::from(*byte))?;
     }
     Ok(EntryBlock {
         address,
-        end: address + ENTRY_BLOCK_SIZE,
-        argc: 1,
-        argv0: name,
-        name: ENTRY_NAME,
+        end,
+        argc: argv.len() as u64,
+        argv0: argv_pointers.first().copied().unwrap_or(0),
+        name: execfn.to_owned(),
         auxv,
         phdr: table.map_or(0, |headers| headers.address),
         random,

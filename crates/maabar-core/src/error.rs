@@ -70,6 +70,16 @@ pub enum MaabarError {
         stack_base: u64,
     },
 
+    /// The argument block does not fit in the page it sits in: the vectors a guest
+    /// passed to `execve` are longer than a kernel's stack block has room for.
+    #[error("the argument block needs {needed} bytes and the page holds {available}")]
+    EntryBlockTooLarge {
+        /// Bytes the block needs, strings included.
+        needed: u64,
+        /// Bytes the block's page holds.
+        available: u64,
+    },
+
     /// The interpreter reported a guest memory access outside every mapped
     /// region. The interpreter cannot leave a guest state behind when it stops
     /// this way, so the fault is reported as an error carrying the address and

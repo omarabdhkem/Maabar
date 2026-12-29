@@ -1,6 +1,6 @@
 # Milestone 13: execve, built as far as step 3
 
-**Planned 29 December 2026. Steps 1 to 3 are in the tree and green; steps 4 and 5 are not.**
+**Planned 29 December 2026. Steps 1 to 4 are in the tree and green; step 5 is not.**
 
 The decision is made (`docs/OPEN-QUESTIONS.md`): a guest may exec an AArch64 ELF under its own root,
 anything outside is refused by name, the new image inherits the root and the working directory, and
@@ -41,7 +41,7 @@ is a function boundary and not a copy of the loop's state in and out of the cont
    checks the first four bytes for `\x7fELF` and `e_machine` for AArch64, and answers with the path
    and the two vectors. `EACCES` for a path outside the root, `ENOEXEC` for something that is not an
    AArch64 ELF, `ENOENT` for a path that is not there.
-4. **The entry block for the new image.** Not done. `build_entry_block` writes `argc = 1` and `argv[0] =
+4. **The entry block for the new image.** Done: `build_entry_block` takes the guest's vectors and lays them out the way a kernel does, and `AddressSpace::from_image_with_arguments` is the constructor that carries them. `build_entry_block` writes `argc = 1` and `argv[0] =
    "maabar"` today. It needs a variant that takes the guest's own `argv` and `envp` and lays them out
    above the new stack the way a kernel does.
 5. **`O_CLOEXEC`.** Not done. It is accepted and ignored today because nothing was inherited across an exec.

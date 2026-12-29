@@ -5,7 +5,7 @@
 //! `exit` below is a refusal, and the status it leaves is the errno it was given,
 //! which is how the tests read `EACCES`, `ENOENT` and `ENOEXEC` back out of a run.
 //!
-//! `argv` carries the path twice - as `argv[0]` and again as a second word - so a
+//! `argv` carries the path as `argv[0]` and the word `carried` as `argv[1]`, so a
 //! test can tell that the guest's own vector reached the new image rather than one
 //! the emulator made up.
 //!
@@ -40,11 +40,13 @@ global_asm!(
     ".section .rodata",
     "path:",
     ".asciz \"/second\"",
+    "carried:",
+    ".asciz \"carried\"",
     ".section .data",
     ".p2align 3",
     "argv:",
     ".quad path",
-    ".quad path",
+    ".quad carried",
     ".quad 0",
     "envp:",
     ".quad 0",

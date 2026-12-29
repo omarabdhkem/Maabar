@@ -30,8 +30,8 @@ The slices, in the order they landed:
 - execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
   outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
 
-153 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present. `scripts/test-census.sh` prints `153 test(s), all in the census`.
+155 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present. `scripts/test-census.sh` prints `155 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -145,10 +145,17 @@ the root it ends 13. The calls of both images are in the log in the order they h
 add up. Each of those was made to fail on purpose: dropping the exec request fails the two runs that
 need it, and clearing the root on the exchange fails the one that reads a file afterwards.
 
-Not done yet, and named in `docs/MILESTONE-13.md`: the entry block that lays out the guest's own
-`argv` and `envp` for the new image (step 4; it still writes `argc = 1`, `argv[0] = "maabar"`), and
-`O_CLOEXEC`, which is accepted and ignored today and now has something to be honoured across (step 5).
-The working directory is carried by the process, but no test yet execs and then opens a relative path.
+Step 4 is in too: the new image's entry block is the guest's own `argv` and `envp`, laid out the way a
+kernel lays them out - `argc`, the pointers, both terminators, the auxiliary vector, then the strings -
+and `AT_EXECFN` names the path the guest asked for. `guest/argv_echo.rs` prints `argv[1]` and exits
+with `argc`, so a run that execs it reads back both the word the guest passed and how many there were;
+`guest/exec_after_chdir.rs` chdirs to `/sub` and execs `guest/read_relative.rs`, which opens `rel.txt`
+by a relative path, so the directory the process carries is checked rather than assumed. Red runs:
+ignoring the vectors fails the `argv` test and leaves the directory test green; resetting the
+directory on the exchange fails the directory test and leaves the `argv` one green.
+
+Not done, and named in `docs/MILESTONE-13.md`: `O_CLOEXEC`, which is accepted and ignored today and
+now has something to be honoured across (step 5).
 
 ## Still open
 

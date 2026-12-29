@@ -81,6 +81,41 @@ fn the_new_image_reads_under_the_root_it_inherited() {
 }
 
 #[test]
+fn the_new_image_sees_the_guests_own_argv() {
+    // The second image writes `argv[1]` and exits with `argc`, so the two halves of
+    // the argument block are both read back: the guest's own word, and how many
+    // words it passed. A block the emulator laid out for itself would say `maabar`
+    // and 1.
+    let directory = root("argv", &[("second", &guest("argv_echo"))]);
+    let run = run_image_with_root(&exec_fixture(), None, [0; 6], Some(&directory))
+        .expect("the run reaches the second image's own exit");
+    assert_eq!(
+        run.stdout, b"carried",
+        "the word the guest put in argv[1], not one the emulator made up"
+    );
+    assert_eq!(run.exit, Some(2), "argc, as the fixture reports it");
+}
+
+#[test]
+fn the_new_image_keeps_the_working_directory() {
+    // The first image chdirs to `/sub` and then execs; the second opens `rel.txt`
+    // by a relative path. It lands under `/sub` only if the directory survived the
+    // exec, which is the one thing the process carries that no earlier test looked
+    // at.
+    let directory = root("cwd", &[("second", &guest("read_relative"))]);
+    std::fs::create_dir_all(directory.join("sub")).expect("the subdirectory");
+    std::fs::write(directory.join("sub").join("rel.txt"), b"under sub\n").expect("the file");
+    let image = Image::parse(&guest("exec_after_chdir")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory))
+        .expect("the run reaches the second image's own exit");
+    assert_eq!(
+        run.stdout, b"under sub\n",
+        "a relative path resolved against the directory the first image set"
+    );
+    assert_eq!(run.exit, Some(0), "the second image's every step succeeded");
+}
+
+#[test]
 fn a_path_that_is_not_there_returns_enoent() {
     let directory = root("enoent", &[("hello.txt", b"nothing named second\n")]);
     let run = run_image_with_root(&exec_fixture(), None, [0; 6], Some(&directory))

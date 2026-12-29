@@ -552,11 +552,12 @@ fn print_layout(image: &Image) -> Result<(), MaabarError> {
                 region.size,
                 layout
                     .entry_block
+                    .as_ref()
                     .map_or(layout.stack_top, |block| block.address)
             ),
         }
     }
-    if let Some(block) = layout.entry_block {
+    if let Some(block) = layout.entry_block.as_ref() {
         eprintln!(
             "  entry 0x{:08x}..0x{:08x} argc {}, argv[0] {:?} at 0x{:x}, envp empty, auxv at 0x{:x} (pagesz {}, phdr 0x{:x}, entry 0x{:x})",
             block.address,
