@@ -8,7 +8,8 @@ use maabar_core::{
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
-              [--slot SLOT=SYMBOL]... [--layout] [--stats] [--trace N] [--peek ADDRESS]...
+              [--slot SLOT=SYMBOL]... [--root DIR] [--layout] [--stats] [--trace N]
+              [--peek ADDRESS]...
 
 Runs the image's function bodies as one translation unit through the engine.
 With no --entry, the image's own entry point is used. --arg, --arg-symbol and
@@ -28,7 +29,11 @@ address when the run ends, which is the only way to see what a store left behind
 where it stops; the interpreter has no supervisor-call layer, so it stops at the
 image's first svc.
 --diverge replays the last body the run entered on both the translated path and
-the reference interpreter and reports the first instruction where they differ.";
+the reference interpreter and reports the first instruction where they differ.
+--root gives the guest a directory: an openat of a path under it opens the host
+file, and a path that would leave it - through .., or through a link - is refused
+by name. Without --root the guest has no files at all: its three streams and
+/dev/null, and a refusal for everything else.";
 
 enum Argument {
     Value(u64),
@@ -49,6 +54,7 @@ fn main() -> ExitCode {
     let mut peeks: Vec<u64> = Vec::new();
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
+    let mut root: Option<std::path::PathBuf> = None;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--entry" => match arguments.next() {
@@ -97,6 +103,10 @@ fn main() -> ExitCode {
                     Err(_) => return fail(&format!("`{value}` is not an address")),
                 },
                 None => return fail("--peek needs an address"),
+            },
+            "--root" => match arguments.next() {
+                Some(directory) => root = Some(std::path::PathBuf::from(directory)),
+                None => return fail("--root needs a directory"),
             },
             "--diverge" => diverge = true,
             "--interpret" => interpret = true,
@@ -201,6 +211,7 @@ fn main() -> ExitCode {
         &peeks,
         watch,
         diverge,
+        root.as_deref(),
     ) {
         Ok(run) => run,
         Err(error) => {

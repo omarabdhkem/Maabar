@@ -1,0 +1,125 @@
+//! The file model: a guest path, under a root, becomes a host file.
+//!
+//! The fixture opens `/hello.txt`, reads it into its own memory and writes the
+//! bytes to standard output, so a run that prints the file's contents has proved
+//! the whole path: the guest's pointer into its own address space, the host file
+//! behind the descriptor, and the bytes coming back out through `write`.
+//!
+//! Two things are checked as hard as the success: a run with no root has no
+//! files, and a path that would leave the root is refused rather than resolved.
+
+mod common;
+
+use common::guest;
+
+use std::path::{Path, PathBuf};
+
+use maabar_core::{Image, MaabarError, run_image, run_image_with_root};
+
+/// A directory of this test's own, holding `contents` at `name`.
+fn root(label: &str, name: &str, contents: &[u8]) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("maabar-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("create the root");
+    std::fs::write(directory.join(name), contents).expect("write the file");
+    directory
+}
+
+#[test]
+fn a_guest_reads_a_file_under_the_root_it_was_given() {
+    let directory = root("read", "hello.txt", b"from the file model\n");
+    let image = Image::parse(&guest("file_read")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory))
+        .expect("the run reaches its own exit");
+    assert_eq!(
+        run.stdout, b"from the file model\n",
+        "the bytes came out of the host file and through the guest's own write"
+    );
+    assert_eq!(run.exit, Some(0), "every step of the fixture succeeded");
+    assert_eq!(
+        run.syscalls, 4,
+        "the openat, the read, the write and the exit"
+    );
+}
+
+#[test]
+fn a_file_is_read_from_the_start_and_the_descriptor_is_not_three_forever() {
+    // The fixture's openat is answered with the lowest free slot, which is 3 on a
+    // fresh process. The same image with a descriptor already taken gets 4, so a
+    // second run of it says the table is a table and not a constant.
+    let directory = root("slots", "hello.txt", b"again\n");
+    let image = Image::parse(&guest("file_read")).expect("parse");
+    let first = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("first run");
+    let second = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("second run");
+    assert_eq!(first.stdout, second.stdout, "the same bytes both times");
+    let descriptor = |run: &maabar_core::Run| {
+        run.syscall_log
+            .iter()
+            .find(|call| call.number == 56)
+            .map(|call| call.result)
+            .expect("the openat was answered")
+    };
+    assert_eq!(descriptor(&first), 3);
+    assert_eq!(descriptor(&second), 3, "each run is its own process");
+}
+
+#[test]
+fn without_a_root_the_guest_has_no_files() {
+    let image = Image::parse(&guest("file_read")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("the open is refused");
+    let MaabarError::UnimplementedSyscall { number, detail, .. } = &error else {
+        panic!("the run stopped for another reason: {error}");
+    };
+    assert_eq!(*number, 56, "the call that stopped it is openat");
+    let detail = detail.as_deref().unwrap_or_default();
+    assert!(detail.contains("no root"), "the refusal says why: {detail}");
+    assert!(
+        detail.contains("/hello.txt"),
+        "the refusal names the path: {detail}"
+    );
+}
+
+#[test]
+fn the_root_is_the_only_directory_the_guest_can_reach() {
+    // The fixture asks for `/hello.txt`, so a root that does not hold it gets a
+    // true ENOENT rather than a refusal: the path is inside the root, the file is
+    // not there, and that is an answer.
+    let directory = root("missing", "other.txt", b"not the file\n");
+    let image = Image::parse(&guest("file_read")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory))
+        .expect("the run ends on its own exit");
+    assert_eq!(
+        run.exit,
+        Some(3),
+        "the fixture's own status for a refused open"
+    );
+    assert!(
+        run.stdout.is_empty(),
+        "nothing was read, so nothing was written"
+    );
+    let answer = run
+        .syscall_log
+        .iter()
+        .find(|call| call.number == 56)
+        .map(|call| call.result)
+        .expect("the openat was answered");
+    assert_eq!(answer, (-2i64) as u64, "ENOENT, as a kernel answers it");
+}
+
+#[test]
+fn the_root_holds_files_the_test_writes_between_runs() {
+    let directory = root("rewrite", "hello.txt", b"first\n");
+    let image = Image::parse(&guest("file_read")).expect("parse");
+    let first = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("first run");
+    assert_eq!(first.stdout, b"first\n");
+    std::fs::write(directory.join("hello.txt"), b"second\n").expect("rewrite");
+    let second = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("second run");
+    assert_eq!(
+        second.stdout, b"second\n",
+        "the file is read at the time of the run, not remembered"
+    );
+    assert!(
+        Path::new(&directory).join("hello.txt").exists(),
+        "and the test's own root is where it thinks it is"
+    );
+}

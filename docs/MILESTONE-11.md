@@ -1,0 +1,85 @@
+# Milestone 11: the file model
+
+**Built and measured 29 December 2026, engine `ab148b0`, Rust 1.101.0, x86_64 Linux.**
+
+The image runs to its own exit and prints. What it could not do was touch a file: `openat` served
+`/dev/null` and refused every other path by number, `read` was end of file on everything, and there
+was no path namespace at all. This milestone gives the guest a directory and makes the descriptor
+table carry real files.
+
+## What the guest gets
+
+`--root DIR` on the command line, or `run_image_with_root` in the library. A guest path resolves
+under that directory:
+
+- `openat(AT_FDCWD, path, flags, mode)` opens the host file, for `O_RDONLY`, `O_WRONLY` or `O_RDWR`,
+  with `O_CREAT`, `O_TRUNC` and `O_APPEND`. `O_CLOEXEC` and `O_NOFOLLOW` are accepted and are
+  no-ops, because nothing is inherited and nothing is followed.
+- `read`, `write`, `writev`, `lseek` and `fstat` act on the file behind the descriptor. The offset
+  is the guest's, kept in the descriptor's own entry; `fstat` reports `S_IFREG` and the host file's
+  size.
+- `close` drops the host handle, so a descriptor that was closed and reopened does not hold two.
+- `ppoll` reports a regular file as always ready, which is what a kernel reports for one.
+
+## What is refused, and why it is refused rather than answered
+
+- **A path outside the root.** `..` is refused rather than normalised, and a path whose parent
+  resolves through a host symlink to somewhere outside the root, or whose last component is a
+  symlink, is refused too. A root that can be walked out of is not a root.
+- **No root at all.** Without one the guest has its three streams and `/dev/null`, and every other
+  path is refused by name. That is the conservative default: a file model with no root is a guest
+  that can read the host's disk.
+- **A directory descriptor other than `AT_FDCWD`.** There are no directory descriptors to name yet.
+- **An open mode this emulator does not implement**, named by its bits: `O_DIRECTORY` and the rest
+  of the `O_*` space are refused rather than silently ignored, because a guest that asked for a
+  directory and got a file has been lied to.
+
+A path that is inside the root and does not exist is a different thing: that is a true `ENOENT`,
+answered as a kernel answers it, and the host's own refusals (`EACCES`, `EISDIR`) come back as the
+errno a kernel would return rather than as a refusal.
+
+## The fixtures and what they prove
+
+`guest/file_read.rs` opens `/hello.txt`, reads it into its own memory and writes the bytes to
+standard output. Exit status 0 when all three succeeded, 3, 4 or 5 when the open, the read or the
+write failed. Run against a root holding `from the file model\n`:
+
+```text
+syscall openat(0xffffffffffffff9c, 0x200190, 0x0, 0x0, 0x0, 0x0) -> 0x3
+syscall read(0x3, 0x220250, 0x40, 0x0, 0x0, 0x0) -> 0x14
+syscall write(0x1, 0x220250, 0x14, 0x0, 0x0, 0x0) -> 0x14
+syscall exit(0x0, 0x220250, 0x14, 0x0, 0x0, 0x0) -> 0x0
+summary exit=0 fault_address=none steps=30 translations=4 entries=4 syscalls=4 out_bytes=20
+```
+
+and the twenty bytes on standard output are the file's. The tests around it:
+
+- `a_guest_reads_a_file_under_the_root_it_was_given` - the bytes, the exit status, the four calls.
+- `the_root_is_the_only_directory_the_guest_can_reach` - a root without the file answers `ENOENT`,
+  which is a true answer, and the fixture's own status 3 says it noticed.
+- `without_a_root_the_guest_has_no_files` - the run stops on `openat`, and the refusal names the path
+  and says there is no root.
+- `the_root_holds_files_the_test_writes_between_runs` - the file is read when the run happens, not
+  remembered from the last one.
+- In `maabar_core::syscall`: `a_path_that_leaves_the_root_is_refused_rather_than_resolved` (three
+  escapes, and a readable path in the same root so the refusal is about the escape),
+  `a_file_is_read_written_seeked_and_reported_through_its_descriptor` (read, seek back, seek to the
+  end, `fstat`'s mode and size, a write that lands in the host file, a close that makes the next read
+  `EBADF`), and `an_open_mode_this_emulator_does_not_implement_is_refused_by_name`.
+
+The round-trip test is the one that could quietly pass: a read, a seek and a write that all returned
+the right count could still be three calls on nothing. It checks the bytes in the guest's memory and
+the bytes in the host file, which are two places a wrong answer would show.
+
+## What this milestone does not claim
+
+- No directories: no `mkdirat`, no `getdents64`, no `chdir`, and `fstat` of a directory is not
+  reached because a directory cannot be opened.
+- No pipes, sockets, or devices beyond `/dev/null`. `ioctl` still answers `ENOTTY` for everything.
+- No permissions or ownership: `fstat` reports `-1` for user and group, as it did for the streams,
+  and the host's own permissions are what decide an open.
+- No `readlinkat`, `statx`, `renameat`, `unlinkat` or `newfstatat` of a real path: they are refused
+  by number as before.
+- The root is not a jail. It refuses the escapes it knows - `..`, a symlinked last component, a
+  parent that canonicalises outside - and a host filesystem that changes under the run is not
+  something a single check can promise anything about.

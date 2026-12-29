@@ -56,6 +56,17 @@ Not enforced: read against write against execute. The engine's guest memory is o
 mapping with no page protection, so a page that may be read but not written is a page the engine
 will write. That needs a permission check on every access, which is the engine's to add.
 
+## Milestone 11: the file model
+
+`--root DIR` gives the guest a directory. A path under it opens the real host file; `read`, `write`,
+`writev`, `lseek`, `fstat` and `close` act on it; `..` and a symlink out of the root are refused, and
+so is every path when no root was given. `guest/file_read.rs` reads a file and writes its bytes to
+standard output: 30 steps, 4 calls, exit 0, and the bytes are the file's. `docs/MILESTONE-11.md` has
+the refusals, the tests and what it does not claim - no directories, no pipes, no sockets, no
+permissions, and a root that is not a jail.
+
+The real image's record is unchanged by all of it: 3552 steps, `hello 55`, exit 3.
+
 ## Still open
 
 - The reference interpreter cannot compile the image (`0x9e660008`, an FP move, at code offset 12),

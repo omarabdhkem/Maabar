@@ -317,6 +317,35 @@ pub fn run_image_observed(
         peeks,
         None,
         false,
+        None,
+    )
+}
+
+/// Run an image with a directory its guest paths resolve under.
+///
+/// Without a root the guest has no files: its three streams, `/dev/null`, and a
+/// refusal by name for every other path. With one, an `openat` of a path under
+/// that directory opens the host file, which is the whole of the file model.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn run_image_with_root(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    root: Option<&std::path::Path>,
+) -> Result<Run, MaabarError> {
+    run_image_watching(
+        image,
+        entry_symbol,
+        arguments,
+        &[],
+        None,
+        &[],
+        None,
+        false,
+        root,
     )
 }
 
@@ -339,6 +368,7 @@ pub fn run_image_watching(
     peeks: &[u64],
     watched_register: Option<u8>,
     diverge: bool,
+    root: Option<&std::path::Path>,
 ) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
@@ -394,6 +424,7 @@ pub fn run_image_watching(
         .unwrap_or(layout.stack_base);
     let mapping_top = layout.tls.map_or(layout.guard_base, |tls| tls.base);
     let mut process = syscall::Process::new(image_end, mapping_top);
+    process.set_root(root.map(std::path::Path::to_path_buf));
     // Where the next entry happens: the image's entry point, then the
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
