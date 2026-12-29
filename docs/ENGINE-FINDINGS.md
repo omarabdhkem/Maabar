@@ -268,3 +268,44 @@ shifted-register form, which bit 21 rules out.
 No AArch64 disassembler is available in this sandbox: `objdump` here is x86-64 only and qemu is not
 installed, so the reading above comes from the encoding fields rather than from a disassembler. The
 bytes are the evidence; the mnemonic follows from them.
+
+## 13. The reference interpreter cannot compile the image, so the differential is closed
+
+Measured at the pinned engine `ab148b0`, on the real image. `--interpret` stops before it runs
+anything:
+
+```text
+$ maabar hello_aarch64 --interpret
+maabar: engine: unsupported ARM64 instruction 0x9e660008 at code offset 12
+```
+
+The same word at the same offset was measured at `38b14ff`, where the note also named body `0x2270e4`
+as the one holding it.
+
+The word's own fields put it in the floating-point data-processing group: bits 28-24 are `11110`,
+which is where moves between a general-purpose register and a vector register live. The decoder at
+that commit has no arm for the word, and the refusal is at *compile* time: the interpreter compiles
+every body in the unit before it executes one, so it stops on a word the run itself would never
+reach - `0x2270e4` is a body the translated run completes without entering.
+
+What that costs, precisely:
+
+- **The backend differential stays closed.** `--diverge` compares the translated path with the
+  interpreter for the last body the run entered, and it cannot be trusted while the interpreter
+  cannot build the unit. The check that would have caught the `extr` register swap in a minute is not
+  available for this image.
+- **qemu is the only oracle.** The gate's second and third lines run `qemu-aarch64` 7.2.0
+  (`docs/STATE.md`, "The oracle"), which is an implementation that is not ours - which is the
+  property that matters - but it answers only what a run *did*: bytes, exit status. It cannot say
+  which instruction produced them.
+- **The interpreter is still an oracle for the fixtures.** Every freestanding fixture in `guest/`
+  compiles and runs under it, so the differential is not closed for the code the tests cover; it is
+  closed for libc, which is where the walls have been.
+
+Earlier heads hit the same wall at a different word: `24efc52` refused `0x5ac00308` (`rbit w24`) at
+code offset 228, because the whole data-processing (1 source) group is missing from the shared
+decoder - `RBIT`, `REV16`, `REV`, `REV32`, `CLZ` and `CLS` with it. So the gap is a family, not a
+word, and closing it is engine work rather than a Maabar change.
+
+What would reopen the differential: any arm for the floating-point data-processing group in the
+decoder, or an interpreter that compiles a body when the run enters it rather than a unit up front.

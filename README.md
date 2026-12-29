@@ -106,7 +106,13 @@ measured.
 cargo test --workspace          # the suite
 cargo fmt --all --check         # formatting
 cargo clippy --workspace --all-targets -- -D warnings
+scripts/test-census.sh          # the tests are the ones the census lists
 ```
+
+The last one exists because a change deleted five tests and the suite stayed green: a block
+replacement whose range covered more than it was meant to. The census is a list of test names, and
+the check fails when the tree and the list disagree, so removing a test is a visible two-line change
+rather than a suite that is quietly smaller. `scripts/test-census.sh --update` rewrites it.
 
 All three pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
 the `aarch64-unknown-none` target and `rust-lld`, which the standard rustup toolchain has.
