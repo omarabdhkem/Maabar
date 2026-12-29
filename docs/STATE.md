@@ -41,9 +41,14 @@ git fetch /path/to/maabar-kernel-gate-prot-none.bundle kernel-gate-prot-none:ker
 **`git clone <bundle> maabar` is not enough and it fails quietly.** A bundle records no `HEAD`, so
 that clone prints `warning: remote HEAD refers to nonexistent ref, unable to checkout`, leaves you on
 an empty `master`, and looks like a successful clone of nothing. Both commands above were run against
-this bundle before they were written here: the first gives `47ab2ac`, branch
-`kernel-gate-prot-none`, 235 commits and 92 tracked files; the second gives an empty tree and no
-`HEAD` to resolve.
+the bundle that carries this file: the first checks out branch `kernel-gate-prot-none` with its full
+history and a working tree, the second leaves an empty tree with no `HEAD` to resolve.
+
+There is no hash and no commit count in this section on purpose. A note that travels inside the
+artifact it describes is one commit stale the moment anyone touches the artifact, and the numbers
+would be wrong exactly when somebody needs them. What is written here is the invariant: with the
+branch named, the clone gives you the branch and its history; without it, you get nothing and a
+warning you have to read.
 
 ## The gate, as it stands
 
