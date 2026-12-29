@@ -22,6 +22,29 @@ section that says otherwise is kept for its evidence rather than its conclusion.
 117 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
 clean, with the real image present.
 
+## Getting this branch from a bundle
+
+The branch is also carried as a git bundle, `maabar-kernel-gate-prot-none.bundle`, because a branch
+that exists in one filesystem is one disk away from not existing. Restoring it needs the branch named
+on the command line:
+
+```sh
+git clone -b kernel-gate-prot-none maabar-kernel-gate-prot-none.bundle maabar
+```
+
+or, into a repository that already exists:
+
+```sh
+git fetch /path/to/maabar-kernel-gate-prot-none.bundle kernel-gate-prot-none:kernel-gate-prot-none
+```
+
+**`git clone <bundle> maabar` is not enough and it fails quietly.** A bundle records no `HEAD`, so
+that clone prints `warning: remote HEAD refers to nonexistent ref, unable to checkout`, leaves you on
+an empty `master`, and looks like a successful clone of nothing. Both commands above were run against
+this bundle before they were written here: the first gives `47ab2ac`, branch
+`kernel-gate-prot-none`, 235 commits and 92 tracked files; the second gives an empty tree and no
+`HEAD` to resolve.
+
 ## The gate, as it stands
 
 All three lines are automated and they answer different questions:
