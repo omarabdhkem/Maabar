@@ -38,6 +38,10 @@ pub const EEXIST: u64 = 17;
 pub const EISDIR: u64 = 21;
 /// Linux's `ENOTDIR`: the path names a file and the call wanted a directory.
 pub const ENOTDIR: u64 = 20;
+/// Linux's `EPIPE`: the read end of the pipe is gone.
+pub const EPIPE: u64 = 32;
+/// Linux's `EAGAIN`: the call would have waited, and this emulator does not wait.
+pub const EAGAIN: u64 = 11;
 
 /// `AT_FDCWD`, the working directory as a descriptor.
 pub const AT_FDCWD: u64 = (-100i64) as u64;
@@ -66,6 +70,7 @@ pub fn call(number: u64) -> Option<Call> {
         35 => "unlinkat",
         38 => "renameat",
         49 => "chdir",
+        59 => "pipe2",
         56 => "openat",
         61 => "getdents64",
         62 => "lseek",
@@ -131,7 +136,46 @@ pub enum Stream {
     /// A descriptor on an open directory, by index into the process's open
     /// directories.
     Dir(usize),
+    /// One end of a pipe, by index into the process's pipes.
+    ///
+    /// The end is part of the descriptor and not of the pipe, which is the point:
+    /// one pipe is one buffer with two descriptors on it, and which end a
+    /// descriptor is decides what `read` and `write` do to it.
+    Pipe { index: usize, end: PipeEnd },
 }
+
+/// Which end of a pipe a descriptor is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeEnd {
+    /// The end that reads.
+    Read,
+    /// The end that writes.
+    Write,
+}
+
+/// One pipe: a buffer and the two descriptors that may name it.
+///
+/// A pipe is the first object in this emulator that is not a host handle and that
+/// more than one descriptor can name, so it is where the descriptor model shows
+/// what it assumed. What it assumes is that a descriptor is a tag and the object
+/// lives in a table the process owns: the tag is `Stream`, the table is this
+/// vector, and a pipe being one object with two tags costs nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pipe {
+    /// The bytes written and not yet read.
+    pub buffer: Vec<u8>,
+    /// How many read ends are open. Zero means nobody can read: a write is EPIPE.
+    pub readers: usize,
+    /// How many write ends are open. Zero means end of file to a reader.
+    pub writers: usize,
+}
+
+/// The largest a pipe's buffer grows before a write has to wait.
+///
+/// A kernel's default pipe holds 64 KiB, and a write that would go past it waits
+/// for a reader. This emulator has one thread, so it cannot wait; it answers
+/// EAGAIN instead, and says so.
+pub const PIPE_CAPACITY: usize = 64 * 1024;
 
 /// One entry of a directory, as the listing had it when the directory was opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +364,8 @@ impl StandardIo {
             // Nothing reads a null descriptor and nothing is kept from one.
             // A file's bytes went to the file, not here.
             Stream::Input | Stream::Null | Stream::File(_) | Stream::Dir(_) => {}
+            // A pipe's bytes went into the pipe.
+            Stream::Pipe { .. } => {}
         }
     }
 }
@@ -362,6 +408,8 @@ pub struct Process {
     files: Vec<Option<OpenFile>>,
     /// The directories this process has open, indexed by `Stream::Dir`.
     dirs: Vec<Option<OpenDir>>,
+    /// The pipes this process holds, indexed by `Stream::Pipe`.
+    pipes: Vec<Option<Pipe>>,
     /// The directory the guest's paths resolve under, canonical, when one was given.
     root: Option<std::path::PathBuf>,
     /// The guest's working directory, as a path inside the root. It starts at
@@ -389,6 +437,7 @@ impl Process {
             inaccessible: Inaccessible::default(),
             files: Vec::new(),
             dirs: Vec::new(),
+            pipes: Vec::new(),
             root: None,
             cwd: "/".to_owned(),
             heap_start,
@@ -455,6 +504,46 @@ impl Process {
         self.descriptors.insert(Stream::Dir(index), 3)
     }
 
+    /// Make a pipe, and answer with its read end and its write end, in that
+    /// order, in the lowest free slots.
+    fn make_pipe(&mut self) -> Option<(u64, u64)> {
+        let pipe = Pipe {
+            buffer: Vec::new(),
+            readers: 1,
+            writers: 1,
+        };
+        let index = match self.pipes.iter().position(Option::is_none) {
+            Some(index) => {
+                self.pipes[index] = Some(pipe);
+                index
+            }
+            None => {
+                self.pipes.push(Some(pipe));
+                self.pipes.len() - 1
+            }
+        };
+        let read = self.descriptors.insert(
+            Stream::Pipe {
+                index,
+                end: PipeEnd::Read,
+            },
+            3,
+        )?;
+        let write = self.descriptors.insert(
+            Stream::Pipe {
+                index,
+                end: PipeEnd::Write,
+            },
+            3,
+        )?;
+        Some((read, write))
+    }
+
+    /// The pipe a descriptor names, if it is still open.
+    fn pipe_mut(&mut self, index: usize) -> Option<&mut Pipe> {
+        self.pipes.get_mut(index).and_then(Option::as_mut)
+    }
+
     /// The open directory a descriptor names, if it is still open.
     fn dir_mut(&mut self, index: usize) -> Option<&mut OpenDir> {
         self.dirs.get_mut(index).and_then(Option::as_mut)
@@ -481,6 +570,18 @@ impl Process {
             Stream::Dir(index) => {
                 if let Some(slot) = self.dirs.get_mut(index) {
                     *slot = None;
+                }
+            }
+            Stream::Pipe { index, end } => {
+                if let Some(Some(pipe)) = self.pipes.get_mut(index) {
+                    match end {
+                        PipeEnd::Read => pipe.readers = pipe.readers.saturating_sub(1),
+                        PipeEnd::Write => pipe.writers = pipe.writers.saturating_sub(1),
+                    }
+                    // The last end closed takes the buffer with it.
+                    if pipe.readers == 0 && pipe.writers == 0 {
+                        self.pipes[index] = None;
+                    }
                 }
             }
             Stream::Input | Stream::Output | Stream::Error | Stream::Null => {}
@@ -620,6 +721,7 @@ pub fn answer(
         35 => Ok(Answer::Return(unlinkat(arguments, memory, process))),
         38 => Ok(Answer::Return(renameat(arguments, memory, process))),
         49 => Ok(Answer::Return(chdir(arguments, memory, process))),
+        59 => Ok(Answer::Return(pipe2(arguments, memory, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -899,6 +1001,28 @@ fn write(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u
         return negated(EFAULT);
     };
     let bytes = bytes.to_vec();
+    if let Stream::Pipe { index, end } = stream {
+        if end == PipeEnd::Read {
+            return negated(EBADF);
+        }
+        let Some(pipe) = process.pipe_mut(index) else {
+            return negated(EBADF);
+        };
+        if pipe.readers == 0 {
+            // Nobody can read it: a kernel raises SIGPIPE here and returns EPIPE
+            // when that signal is ignored. This emulator delivers no signals, so
+            // the errno is the whole answer.
+            return negated(EPIPE);
+        }
+        if pipe.buffer.len() + bytes.len() > PIPE_CAPACITY {
+            // A kernel waits for a reader. There is no other thread here to be
+            // the reader, so waiting would hang the run; EAGAIN is the only
+            // answer that is neither a lie about the bytes nor about the end.
+            return negated(EAGAIN);
+        }
+        pipe.buffer.extend_from_slice(&bytes);
+        return bytes.len() as u64;
+    }
     if let Stream::File(index) = stream {
         use std::io::{Seek, SeekFrom, Write};
         let Some(open) = process.file_mut(index) else {
@@ -957,6 +1081,22 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
         assembled.extend_from_slice(bytes);
     }
     let written = assembled.len() as u64;
+    if let Stream::Pipe { index, end } = stream {
+        if end == PipeEnd::Read {
+            return negated(EBADF);
+        }
+        let Some(pipe) = process.pipe_mut(index) else {
+            return negated(EBADF);
+        };
+        if pipe.readers == 0 {
+            return negated(EPIPE);
+        }
+        if pipe.buffer.len() + assembled.len() > PIPE_CAPACITY {
+            return negated(EAGAIN);
+        }
+        pipe.buffer.extend_from_slice(&assembled);
+        return written;
+    }
     if let Stream::File(index) = stream {
         use std::io::Write;
         let Some(open) = process.file_mut(index) else {
@@ -1024,6 +1164,22 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
             Some(Stream::File(_)) => asked & (POLLIN | POLLOUT),
             // And a directory always has its next entry ready, or its end.
             Some(Stream::Dir(_)) => asked & POLLIN,
+            // A pipe is ready for what it can do now: readable when it holds
+            // bytes or has no writer left, writable when it has room and a reader.
+            Some(Stream::Pipe { index, end }) => {
+                match process.pipes.get(index).and_then(Option::as_ref) {
+                    Some(pipe) => match end {
+                        PipeEnd::Read if !pipe.buffer.is_empty() || pipe.writers == 0 => {
+                            asked & POLLIN
+                        }
+                        PipeEnd::Write if pipe.readers > 0 && pipe.buffer.len() < PIPE_CAPACITY => {
+                            asked & POLLOUT
+                        }
+                        _ => 0,
+                    },
+                    None => POLLNVAL,
+                }
+            }
             None => POLLNVAL,
         };
         memory.write_width(base + revents_at, 2, revents).ok()?;
@@ -1202,7 +1358,7 @@ fn lseek(arguments: &[u64; 6], process: &mut Process) -> u64 {
                 Err(error) => errno_of(&error),
             }
         }
-        Some(_) => negated(ESPIPE),
+        Some(Stream::Pipe { .. }) | Some(_) => negated(ESPIPE),
         None => negated(EBADF),
     }
 }
@@ -1366,6 +1522,30 @@ fn read(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
             open.offset += read as u64;
             read as u64
         }
+        Some(Stream::Pipe { index, end }) => {
+            if end == PipeEnd::Write {
+                return negated(EBADF);
+            }
+            let Some(pipe) = process.pipe_mut(index) else {
+                return negated(EBADF);
+            };
+            if pipe.buffer.is_empty() {
+                // End of file only when every writer has closed; otherwise the
+                // read would have waited, and this emulator has no one to wait
+                // for.
+                return if pipe.writers == 0 {
+                    0
+                } else {
+                    negated(EAGAIN)
+                };
+            }
+            let take = (count as usize).min(pipe.buffer.len());
+            let bytes: Vec<u8> = pipe.buffer.drain(..take).collect();
+            if !write_guest(memory, buffer, &bytes) {
+                return negated(EFAULT);
+            }
+            take as u64
+        }
         // Nothing is ever readable, so a read is end of file on both.
         Some(Stream::Input | Stream::Null) => {
             if guest_bytes(memory, buffer, count).is_none() {
@@ -1440,6 +1620,10 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> u64 {
                 None => negated(EBADF),
             },
             Stream::Dir(_) => O_RDONLY,
+            Stream::Pipe { end, .. } => match end {
+                PipeEnd::Read => O_RDONLY,
+                PipeEnd::Write => O_WRONLY,
+            },
         },
         F_DUPFD => process
             .descriptors
@@ -1472,6 +1656,12 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
         },
         Stream::Dir(index) => match process.dirs.get(index).and_then(Option::as_ref) {
             Some(dir) => (dir.entries.len() as u64, StatKind::Dir),
+            None => return negated(EBADF),
+        },
+        // A pipe is not a file and has no size a guest may rely on: a kernel
+        // reports the bytes waiting, which is what this reports.
+        Stream::Pipe { index, .. } => match process.pipes.get(index).and_then(Option::as_ref) {
+            Some(pipe) => (pipe.buffer.len() as u64, StatKind::Char),
             None => return negated(EBADF),
         },
     };
@@ -1709,6 +1899,42 @@ fn guest_form(root: &std::path::Path, path: &std::path::Path) -> String {
     } else {
         format!("/{text}")
     }
+}
+
+/// `pipe2(fds, flags)`: 0, with the read end and the write end written into the
+/// guest's array in that order, or a negative errno.
+///
+/// The flags are `O_CLOEXEC` and `O_NONBLOCK`, and both are accepted and ignored:
+/// nothing is inherited across an `exec` here, and every read that would block
+/// answers `EAGAIN` anyway, which is what non-blocking means.
+fn pipe2(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    const O_CLOEXEC: u64 = 0x8_0000;
+    const O_NONBLOCK: u64 = 0x800;
+    let (array, flags) = (arguments[0], arguments[1]);
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return negated(EINVAL);
+    }
+    let Some((read, write)) = process.make_pipe() else {
+        return negated(ENOMEM);
+    };
+    if !write_guest(memory, array, &read.to_le_bytes())
+        || !write_guest(memory, array + 4, &write.to_le_bytes())
+    {
+        // The descriptors are already made; closing them is what a kernel does
+        // when the array cannot be written.
+        let read_stream = process.descriptors.stream(read);
+        let write_stream = process.descriptors.stream(write);
+        process.descriptors.close(read);
+        process.descriptors.close(write);
+        if let Some(stream) = read_stream {
+            process.release(stream);
+        }
+        if let Some(stream) = write_stream {
+            process.release(stream);
+        }
+        return negated(EFAULT);
+    }
+    0
 }
 
 /// A path out of the guest's memory, up to its terminator.
@@ -2672,6 +2898,119 @@ mod tests {
         assert!(
             !text.contains("later.txt"),
             "and the one that appeared afterwards is not: this is the snapshot, and it is a divergence"
+        );
+    }
+
+    #[test]
+    fn a_pipe_carries_bytes_between_two_descriptors_on_one_object() {
+        let (mut memory, mut process) = page();
+        // pipe2(array, 0): two descriptors, the read end first.
+        assert_eq!(
+            answer(59, &[0x1100, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let read_end = memory.read_width(0x1100, 4).expect("read end");
+        let write_end = memory.read_width(0x1104, 4).expect("write end");
+        assert_eq!((read_end, write_end), (3, 4), "the lowest two free slots");
+        assert_eq!(process.pipes.len(), 1, "one pipe, two descriptors");
+
+        // Nothing has been written yet, and a writer is open: the read would have
+        // waited, and this emulator does not wait.
+        assert_eq!(
+            answer(
+                63,
+                &[read_end, 0x1200, 8, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EAGAIN)))
+        );
+
+        // write(write_end, "hi", 2), then read it back.
+        assert!(write_guest(&mut memory, 0x1300, b"hi"));
+        assert_eq!(
+            answer(
+                64,
+                &[write_end, 0x1300, 2, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(2))
+        );
+        assert_eq!(
+            answer(
+                63,
+                &[read_end, 0x1200, 8, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(2))
+        );
+        assert_eq!(
+            memory.read_width(0x1200, 2).expect("the bytes"),
+            u64::from(u16::from_le_bytes(*b"hi"))
+        );
+
+        // Closing the last writer turns an empty pipe into end of file.
+        assert_eq!(
+            answer(57, &[write_end, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        assert_eq!(
+            answer(
+                63,
+                &[read_end, 0x1200, 8, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "end of file, because no writer is left"
+        );
+
+        // And closing the last read end takes the pipe with it.
+        assert_eq!(
+            answer(57, &[read_end, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        assert!(
+            process.pipes.iter().all(Option::is_none),
+            "no ends left, no pipe"
+        );
+    }
+
+    #[test]
+    fn a_write_to_a_pipe_nobody_can_read_is_epipe() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(59, &[0x1100, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let read_end = memory.read_width(0x1100, 4).expect("read end");
+        let write_end = memory.read_width(0x1104, 4).expect("write end");
+        assert_eq!(
+            answer(57, &[read_end, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        assert!(write_guest(&mut memory, 0x1300, b"x"));
+        assert_eq!(
+            answer(
+                64,
+                &[write_end, 0x1300, 1, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EPIPE))),
+            "no reader, and no signal delivery to raise SIGPIPE"
+        );
+        // And the wrong end is EBADF, which is a different answer from EPIPE.
+        assert_eq!(
+            answer(
+                63,
+                &[write_end, 0x1200, 1, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EBADF)))
         );
     }
 

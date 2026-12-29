@@ -1,0 +1,69 @@
+# Milestone 12: pipes, and what a descriptor names
+
+**Decided and built 29 December 2026, engine `ab148b0`.**
+
+A pipe is the first object in this emulator that is not a host handle, and the first that two
+descriptors can name at once. That makes it the place where the descriptor model shows what it
+assumed, so the assumption is written down before the code.
+
+## The decision
+
+**A descriptor is a tag; the object lives in a table the process owns.**
+
+`Stream` is a small `Copy` value - `Input`, `Output`, `Error`, `Null`, `File(index)`, `Dir(index)`,
+`Pipe { index, end }` - and the things it names live in vectors on `Process`: `files`, `dirs`,
+`pipes`. The descriptor table is a `Vec<Option<Stream>>`.
+
+The file model already worked this way, and it is why a pipe costs almost nothing: one pipe is one
+`Pipe` with a buffer and two counters, and the two descriptors are two tags that name it with
+different ends. The alternative - a descriptor that owns its object - would have made `Stream`
+neither `Copy` nor cheap to compare, and would have made "two descriptors on one object" a special
+case instead of the ordinary one it has to be for pipes, sockets and the terminal.
+
+The end belongs to the descriptor and not to the pipe, because that is what makes `read` and `write`
+on the two ends different calls on the same bytes.
+
+## What follows from it, and what it costs
+
+- **A pipe has two ends and one life.** Closing a descriptor decrements the end it named. The last
+  writer closed turns an empty read into end of file; the last reader closed makes a write `EPIPE`;
+  the last end closed anywhere takes the buffer with it.
+- **`EPIPE` is not a signal.** A kernel raises `SIGPIPE` and returns `EPIPE` when it is ignored. This
+  emulator delivers no signals, so the errno is the whole answer, and that is stated rather than
+  implied.
+- **A read that would wait answers `EAGAIN`.** This emulator runs one thread; there is nobody to wake
+  it, so blocking would hang the run. `EAGAIN` is the only answer that is not a lie about the bytes
+  (a zero-length read) or about the end (a false end of file). A program that polls gets progress; a
+  program that blocks forever on a pipe read is a program this emulator cannot serve, and it says so
+  instead of pretending.
+- **A write past 64 KiB answers `EAGAIN` for the same reason.** A kernel waits for a reader; there is
+  no other reader to wait for here.
+
+## What it forecloses, and what it opens
+
+It forecloses nothing that matters: a socket is another object in the same table with a different
+kind of state, and a terminal is the same. What it opens is the pattern for both - an object with
+two ends, a counter of who holds each, and answers that say what the emulator can and cannot do
+rather than what a kernel would do if it had more than one thread.
+
+## What is built
+
+`pipe2(fds, flags)` makes a pipe and writes its read end and write end into the guest's array;
+`read`, `write`, `writev`, `close`, `fstat`, `fcntl` and `ppoll` answer for both ends. `O_CLOEXEC`
+and `O_NONBLOCK` are accepted and ignored, the first because nothing is inherited, the second because
+every read that would block already answers `EAGAIN`.
+
+The unit tests are the ones that matter here, because they can say what a run cannot: a pipe carries
+two bytes from one descriptor to the other and they arrive as written; a read on an empty pipe with a
+writer open is `EAGAIN`; closing the writer turns it into end of file; closing the reader turns a
+write into `EPIPE`; the wrong end is `EBADF`, which is a different answer; and the last end closed
+takes the pipe with it.
+
+## Not claimed
+
+- No `fcntl(F_SETPIPE_SZ)`, and the capacity is the constant `PIPE_CAPACITY`, not something a guest
+  can change.
+- No `splice`, `tee` or `vmsplice`.
+- No blocking semantics of any kind: every call that a kernel would wait in answers `EAGAIN` here,
+  and there is no wake-up, because there is no second thread to do the waking.
+- A pipe cannot cross an `exec`, because nothing here can.

@@ -71,6 +71,15 @@ with a test that asserts it, not a sentence in a document.
 
 The real image's record is unchanged by all of it: 3552 steps, `hello 55`, exit 3.
 
+## Milestone 12: pipes, and what a descriptor names
+
+`pipe2` makes a pipe and writes its two ends into the guest's array; `read`, `write`, `writev`,
+`close`, `fstat`, `fcntl` and `ppoll` answer for both. The design decision is written down before
+the code in `docs/MILESTONE-12.md`: a descriptor is a tag and the object lives in a table the process
+owns, so one pipe is one buffer with two tags on it and the end is part of the tag. A read that would
+wait answers `EAGAIN` - one thread, nobody to wake it - and a write to a pipe nobody can read answers
+`EPIPE` rather than raising a signal this emulator does not deliver.
+
 ## Still open
 
 - The reference interpreter cannot compile the image (`0x9e660008`, an FP move, at code offset 12),
