@@ -267,6 +267,12 @@ pub struct OpenFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDescriptors {
     slots: Vec<Option<Stream>>,
+    /// Descriptors opened with `O_CLOEXEC`, or marked with `fcntl(F_SETFD)`.
+    ///
+    /// Kept beside the table rather than in it because it is not part of what a
+    /// descriptor names: it is a rule about the next exec, and an exec is the only
+    /// thing that reads it.
+    close_on_exec: Vec<u64>,
 }
 
 impl FileDescriptors {
@@ -279,6 +285,7 @@ impl FileDescriptors {
                 Some(Stream::Output),
                 Some(Stream::Error),
             ],
+            close_on_exec: Vec::new(),
         }
     }
 
@@ -292,6 +299,7 @@ impl FileDescriptors {
 
     /// Close a descriptor. `true` when a slot was open there.
     pub fn close(&mut self, descriptor: u64) -> bool {
+        self.close_on_exec.retain(|marked| *marked != descriptor);
         let Some(slot) = usize::try_from(descriptor)
             .ok()
             .and_then(|index| self.slots.get_mut(index))
@@ -299,6 +307,24 @@ impl FileDescriptors {
             return false;
         };
         slot.take().is_some()
+    }
+
+    /// Mark a descriptor to be closed by the next exec.
+    pub fn mark_close_on_exec(&mut self, descriptor: u64) {
+        if !self.close_on_exec.contains(&descriptor) {
+            self.close_on_exec.push(descriptor);
+        }
+    }
+
+    /// Take the mark off a descriptor, which is `fcntl(F_SETFD)` with no flag.
+    pub fn clear_close_on_exec(&mut self, descriptor: u64) {
+        self.close_on_exec.retain(|marked| *marked != descriptor);
+    }
+
+    /// Whether the descriptor would be closed by an exec.
+    #[must_use]
+    pub fn is_close_on_exec(&self, descriptor: u64) -> bool {
+        self.close_on_exec.contains(&descriptor)
     }
 
     /// Put `stream` in the lowest free slot at or above `minimum`.
@@ -474,6 +500,25 @@ impl Process {
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
             sigprocmask: 0,
         }
+    }
+
+    /// Close every descriptor marked close-on-exec, the way an exec does.
+    ///
+    /// Returns the descriptors that were open and are now closed. A mark on a
+    /// descriptor that was already closed is dropped without a word, because a
+    /// descriptor number carries nothing once it is closed.
+    pub fn close_on_exec(&mut self) -> Vec<u64> {
+        let marked = std::mem::take(&mut self.descriptors.close_on_exec);
+        let mut closed = Vec::new();
+        for descriptor in marked {
+            let Some(stream) = self.descriptors.stream(descriptor) else {
+                continue;
+            };
+            self.descriptors.close(descriptor);
+            self.release(stream);
+            closed.push(descriptor);
+        }
+        closed
     }
 
     /// Point the process at a new image: the heap starts after its last byte and
@@ -917,6 +962,9 @@ fn openat(
                 detail: Some("openat: no descriptor slot".to_owned()),
             });
         };
+        if flags & O_CLOEXEC != 0 {
+            process.descriptors.mark_close_on_exec(descriptor);
+        }
         return Ok(descriptor);
     }
     let supported = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -968,6 +1016,9 @@ fn openat(
                         detail: Some("openat: no descriptor slot".to_owned()),
                     });
                 };
+                if flags & O_CLOEXEC != 0 {
+                    process.descriptors.mark_close_on_exec(descriptor);
+                }
                 Ok(descriptor)
             }
             Err(error) => Ok(errno_of(&error)),
@@ -1017,6 +1068,9 @@ fn openat(
                     detail: Some("openat: no descriptor slot".to_owned()),
                 });
             };
+            if flags & O_CLOEXEC != 0 {
+                process.descriptors.mark_close_on_exec(descriptor);
+            }
             Ok(descriptor)
         }
         // The host's answer is a true answer about the guest's file, so it is
@@ -1049,7 +1103,7 @@ fn openat(
 fn execve(
     arguments: &[u64; 6],
     memory: &GuestMemory,
-    process: &Process,
+    process: &mut Process,
 ) -> Result<Answer, Unanswered> {
     let (path_pointer, argv_pointer, envp_pointer) = (arguments[0], arguments[1], arguments[2]);
     let Some(bytes) = guest_string(memory, path_pointer) else {
@@ -1088,6 +1142,10 @@ fn execve(
     let Some(envp) = string_vector(memory, envp_pointer) else {
         return Ok(Answer::Return(negated(EFAULT)));
     };
+    // The exec closes what the process was told not to pass on, and only after
+    // everything else has succeeded: a refused exec closes nothing, which is what a
+    // kernel does when `execve` returns an error.
+    process.close_on_exec();
     Ok(Answer::Exec(ExecRequest {
         guest_path: text,
         host_path: host,
@@ -1775,6 +1833,9 @@ fn dup3(arguments: &[u64; 6], process: &mut Process) -> u64 {
         return negated(EBADF);
     };
     if process.descriptors.install(new, stream) {
+        if flags & O_CLOEXEC != 0 {
+            process.descriptors.mark_close_on_exec(new);
+        }
         new
     } else {
         negated(EBADF)
@@ -1784,9 +1845,9 @@ fn dup3(arguments: &[u64; 6], process: &mut Process) -> u64 {
 /// `fcntl(fd, command, argument)`: the descriptor commands this process keeps.
 ///
 /// The flags a descriptor can carry here are the ones the emulator has a state
-/// for, which is none of them: there is no `FD_CLOEXEC` because there is no exec,
-/// and no file-status flags because the streams have no state to change. A
-/// command that would have to invent an answer is `EINVAL`.
+/// for: `FD_CLOEXEC`, which the next exec reads, and nothing else. There are no
+/// file-status flags because the streams have no state to change, and a command
+/// that would have to invent an answer is `EINVAL`.
 fn fcntl(arguments: &[u64; 6], process: &mut Process) -> Result<u64, Unanswered> {
     const F_DUPFD: u64 = 0;
     const F_GETFD: u64 = 1;
@@ -1802,7 +1863,19 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> Result<u64, Unanswered>
         return Ok(negated(EBADF));
     };
     Ok(match command {
-        F_GETFD | F_SETFD | F_SETFL => 0,
+        F_GETFD => u64::from(process.descriptors.is_close_on_exec(descriptor)),
+        // `FD_CLOEXEC` is bit zero of the descriptor flags, and it is the only one
+        // this emulator has a state for.
+        F_SETFD => {
+            const FD_CLOEXEC: u64 = 1;
+            if argument & FD_CLOEXEC != 0 {
+                process.descriptors.mark_close_on_exec(descriptor);
+            } else {
+                process.descriptors.clear_close_on_exec(descriptor);
+            }
+            0
+        }
+        F_SETFL => 0,
         // The pipe's size is a constant here, and reporting it is a true answer.
         // Resizing it is not: answering with a size the buffer does not have would
         // be a lie the guest would act on, so the run stops and says which command
@@ -2152,6 +2225,10 @@ fn pipe2(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) 
             process.release(stream);
         }
         return negated(EFAULT);
+    }
+    if flags & O_CLOEXEC != 0 {
+        process.descriptors.mark_close_on_exec(read);
+        process.descriptors.mark_close_on_exec(write);
     }
     0
 }

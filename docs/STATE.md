@@ -30,8 +30,8 @@ The slices, in the order they landed:
 - execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
   outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
 
-156 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present. `scripts/test-census.sh` prints `156 test(s), all in the census`.
+158 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present. `scripts/test-census.sh` prints `158 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -162,8 +162,13 @@ and it does not get rewritten to accommodate a change that had no business touch
 both cases - one string when the bytes are equal, two when they are not - and fails when the sharing
 is removed.
 
-Not done, and named in `docs/MILESTONE-13.md`: `O_CLOEXEC`, which is accepted and ignored today and
-now has something to be honoured across (step 5).
+Step 5 is in: `O_CLOEXEC` is a state now. `openat`, `pipe2` and `dup3` mark a descriptor opened with it,
+`fcntl(F_GETFD)` reports it and `F_SETFD` sets or clears it, and a successful exec closes every marked
+descriptor before the new image starts; a refused exec closes nothing. The test is the one that had to
+be written first: open with `O_CLOEXEC`, exec, and the second image's `read` on that descriptor has to
+fail - with a control one flag apart, where the same open without the flag leaves the descriptor
+readable. Removing the close fails the first and leaves the control green, which is what says the test
+is about the flag and not about a descriptor table that was never reached.
 
 ## Still open
 

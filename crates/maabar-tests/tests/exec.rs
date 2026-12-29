@@ -116,6 +116,61 @@ fn the_new_image_keeps_the_working_directory() {
 }
 
 #[test]
+fn a_descriptor_kept_across_an_exec_is_still_readable() {
+    // The control for the close-on-exec test below: the same two images, the same
+    // file, and an `openat` without the flag. The second image reads descriptor 3 and
+    // prints what it read, so a run that prints the file has shown the descriptor
+    // survived the exec.
+    let directory = root(
+        "keep",
+        &[
+            ("hello.txt", b"kept across the exec\n"),
+            ("second", &guest("read_fd3")),
+        ],
+    );
+    let image = Image::parse(&guest("exec_after_open_keep")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory))
+        .expect("the run reaches the second image's own exit");
+    assert_eq!(run.stdout, b"kept across the exec\n");
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "the second image read and wrote the file"
+    );
+}
+
+#[test]
+fn a_descriptor_opened_close_on_exec_is_closed_by_the_exec() {
+    // One flag apart from the test above. The file is there and the open succeeds;
+    // what the second image finds is descriptor 3 gone, which it reports by exiting 7
+    // and writing nothing.
+    let directory = root(
+        "cloexec",
+        &[
+            ("hello.txt", b"kept across the exec\n"),
+            ("second", &guest("read_fd3")),
+        ],
+    );
+    let image = Image::parse(&guest("exec_after_open_cloexec")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory))
+        .expect("the run reaches the second image's own exit");
+    assert_eq!(run.stdout, b"", "there was nothing to read");
+    assert_eq!(
+        run.exit,
+        Some(7),
+        "the read was refused, so the descriptor the exec was told to close is closed"
+    );
+    assert_eq!(
+        run.syscall_log
+            .iter()
+            .filter(|call| call.number == 56)
+            .count(),
+        1,
+        "the open itself succeeded: the exec is what closed the descriptor"
+    );
+}
+
+#[test]
 fn a_path_that_is_not_there_returns_enoent() {
     let directory = root("enoent", &[("hello.txt", b"nothing named second\n")]);
     let run = run_image_with_root(&exec_fixture(), None, [0; 6], Some(&directory))

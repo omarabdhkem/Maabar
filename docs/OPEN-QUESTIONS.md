@@ -52,9 +52,9 @@ to the guest with `EACCES` for a path that leaves the root, `ENOENT` for a path 
 `ENOEXEC` for a file that is not an AArch64 ELF, and `EFAULT` for a pointer the guest does not have,
 so the program fails in a way it can act on rather than in a way that looks like its own bug.
 
-What is still open: descriptors marked `O_CLOEXEC` do not close. `O_CLOEXEC` is accepted and ignored,
-and until now nothing was inherited across an exec, so there was nothing for it to mean; now there is.
-That is step 5, and it is a bug until it lands rather than a question about policy.
+What was open, and is closed: descriptors marked `O_CLOEXEC` did not close. They do now - `openat`,
+`pipe2` and `dup3` mark them, `fcntl(F_GETFD)` and `F_SETFD` report and set the flag, and a successful
+exec closes every marked descriptor before the new image starts, while a refused exec closes nothing.
 
 The rest of this section is the question as it was asked.
 

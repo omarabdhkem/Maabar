@@ -1,11 +1,11 @@
 # Milestone 13: execve, built as far as step 3
 
-**Planned 29 December 2026. Steps 1 to 4 are in the tree and green; step 5 is not.**
+**Planned 29 December 2026. All five steps are in the tree and green.**
 
 The decision is made (`docs/OPEN-QUESTIONS.md`): a guest may exec an AArch64 ELF under its own root,
 anything outside is refused by name, the new image inherits the root and the working directory, and
 the guest's `argv` and `envp` are what the new image sees. This document is the plan: steps 1 to 3
-are built, steps 4 and 5 are named here and not built.
+are built.
 
 ## Why it is not a small call
 
@@ -44,7 +44,7 @@ is a function boundary and not a copy of the loop's state in and out of the cont
 4. **The entry block for the new image.** Done: `build_entry_block` takes the guest's vectors and lays them out the way a kernel does, and `AddressSpace::from_image_with_arguments` is the constructor that carries them. `build_entry_block` writes `argc = 1` and `argv[0] =
    "maabar"` today. It needs a variant that takes the guest's own `argv` and `envp` and lays them out
    above the new stack the way a kernel does.
-5. **`O_CLOEXEC`.** Not done. It is accepted and ignored today because nothing was inherited across an exec.
+5. **`O_CLOEXEC`.** Done: `openat`, `pipe2` and `dup3` mark a descriptor opened with it, `fcntl(F_GETFD)`/`F_SETFD` report and set it, and a successful exec closes every marked descriptor before the new image starts. A refused exec closes nothing. It is accepted and ignored today because nothing was inherited across an exec.
    Now something is, so a descriptor opened with it has to close, and a test has to say so.
 
 ## What would make this the wrong plan
