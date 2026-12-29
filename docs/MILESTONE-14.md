@@ -1,21 +1,20 @@
-# Milestone 14: fork and wait, planned
+# Milestone 14: fork and wait
 
-**Planned 29 December 2026. No code for it is in the tree.**
+**Planned 29 December 2026. Steps 1 and 2 are built; steps 3 to 5 are not.**
+
+## Read this first: there is one thread
+
+A child cannot run while its parent does. It runs when the parent waits for it, or after the parent
+exits. That is the shape of almost every program that forks - fork, work, wait - but a program that
+expects its child to make progress alongside it will behave differently here, and that difference is
+the one thing in this milestone that a working program can trip over. It is the first thing in this
+document on purpose.
 
 The decision is made (`docs/OPEN-QUESTIONS.md`, section 4): a guest may fork. The child gets a copy of
 the address space, the descriptor table, the root and the working directory; the parent gets the
 child's pid and the child gets 0; `wait` goes with `fork`, because a fork nobody waits for leaves a
 zombie and that is not a state this emulator should be able to reach. Signals stay as they are -
 accepted and ignored - and are a documented limit rather than part of this.
-
-## What a fork means in an emulator with one thread
-
-A kernel's `fork` makes two processes that run at once. This emulator has one thread of execution, so
-a child cannot run while its parent does. It runs when the parent waits for it, or after the parent
-exits, which is the shape of almost every program that forks: fork, work, wait. That is worth stating
-in the code and in the state document rather than leaving it to be discovered, because a program that
-expects its child to run alongside it will behave differently here, and the difference should be
-readable rather than mysterious.
 
 ## The two questions the plan settles
 
@@ -36,12 +35,12 @@ read and write them, and it is its own step so it can be green on its own.
 
 ## The steps, in the order I would take them
 
-1. **`AddressSpace::duplicate`.** Every region's bytes copied into a new `GuestMemory`, the layout
+1. **`AddressSpace::duplicate`.** Done, in `8872c71`. Every region's bytes copied into a new `GuestMemory`, the layout
    copied with it, and the stack's own bytes written over the fresh stack the engine allocates. A pure
    addition: every existing test and the golden record must stay green, and that is what says it
    changed nothing. The test: the copy reads the same bytes at the same addresses, and a write to one
    of them is not visible in the other.
-2. **Objects that can be two.** Files, directories and pipes behind `Rc<RefCell<..>>`, so a copied
+2. **Objects that can be two.** Done, in `eb55ee1`. Files, directories and pipes behind `Rc<RefCell<..>>`, so a copied
    descriptor table points at the same objects. Still no new call: the proof is a unit test with two
    `Process` values made by `Process::forked()`, one pipe between them, a write through one and a read
    through the other, and a file offset that moves for both.
