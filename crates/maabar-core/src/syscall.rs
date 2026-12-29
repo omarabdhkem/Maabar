@@ -62,7 +62,12 @@ pub struct Call {
 pub fn call(number: u64) -> Option<Call> {
     let name = match number {
         17 => "getcwd",
+        34 => "mkdirat",
+        35 => "unlinkat",
+        38 => "renameat",
+        49 => "chdir",
         56 => "openat",
+        61 => "getdents64",
         62 => "lseek",
         73 => "ppoll",
         78 => "readlinkat",
