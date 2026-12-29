@@ -349,11 +349,11 @@ pub fn run_image_with_root(
     )
 }
 
-/// Run an image with a watch on one guest register.
+/// Run an image with a watch on one guest register, with a process of its own.
 ///
-/// The engine records every write to that register with the guest `pc` that made it,
-/// which is the difference between a value the guest put somewhere and one this
-/// emulator put there for it.
+/// The engine records every write to that register with the guest `pc` that made
+/// it, which is the difference between a value the guest put somewhere and one
+/// this emulator put there for it.
 ///
 /// # Errors
 ///
@@ -369,6 +369,47 @@ pub fn run_image_watching(
     watched_register: Option<u8>,
     diverge: bool,
     root: Option<&std::path::Path>,
+) -> Result<Run, MaabarError> {
+    let mut process = syscall::Process::new(0, 0);
+    process.set_root(root.map(std::path::Path::to_path_buf));
+    run_one_image(
+        image,
+        entry_symbol,
+        arguments,
+        slots,
+        trace,
+        peeks,
+        watched_register,
+        diverge,
+        &mut process,
+    )
+}
+
+/// One image's run, with a process that outlives it.
+///
+/// This is the body of a run: the code map, the loop, and the report, for one
+/// image. A run that execs calls it again with the next image and the same
+/// process, which is why the process is a parameter and not something this
+/// function builds.
+///
+/// The engine records every write to a watched register with the guest `pc` that made it,
+/// which is the difference between a value the guest put somewhere and one this
+/// emulator put there for it.
+///
+/// # Errors
+///
+/// As [`run_image`].
+#[allow(clippy::too_many_arguments)]
+fn run_one_image(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+    watched_register: Option<u8>,
+    diverge: bool,
+    process: &mut syscall::Process,
 ) -> Result<Run, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
@@ -423,8 +464,7 @@ pub fn run_image_watching(
         .max()
         .unwrap_or(layout.stack_base);
     let mapping_top = layout.tls.map_or(layout.guard_base, |tls| tls.base);
-    let mut process = syscall::Process::new(image_end, mapping_top);
-    process.set_root(root.map(std::path::Path::to_path_buf));
+    process.reset_for_image(image_end, mapping_top);
     // Where the next entry happens: the image's entry point, then the
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
@@ -500,7 +540,7 @@ pub fn run_image_watching(
                     // the runtime call above has returned, so no translation is
                     // holding it.
                     let memory = unsafe { &mut *context.memory };
-                    syscall::answer(context.registers[8], &arguments, memory, &mut process)
+                    syscall::answer(context.registers[8], &arguments, memory, process)
                 };
                 match answer {
                     Ok(Answer::Exit(status)) => {
@@ -764,8 +804,8 @@ pub fn run_image_watching(
         chain_exit,
         exception,
         exit,
-        stdout: process.io.out,
-        stderr: process.io.err,
+        stdout: std::mem::take(&mut process.io.out),
+        stderr: std::mem::take(&mut process.io.err),
         syscalls,
         translations,
         steps,

@@ -448,6 +448,18 @@ impl Process {
         }
     }
 
+    /// Point the process at a new image: the heap starts after its last byte and
+    /// the mappings grow down from below its thread block.
+    ///
+    /// Everything a process keeps across an `exec` - the descriptors, the root,
+    /// the working directory and what it has written - is left alone. That is the
+    /// whole difference between a new process and a new image.
+    pub fn reset_for_image(&mut self, image_end: u64, mapping_top: u64) {
+        self.heap_start = image_end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        self.heap_end = self.heap_start;
+        self.mapping_top = mapping_top / PAGE_SIZE * PAGE_SIZE;
+    }
+
     /// Give the process a directory its guest paths resolve under.
     ///
     /// The root is canonicalised once, here, because every later check compares a
