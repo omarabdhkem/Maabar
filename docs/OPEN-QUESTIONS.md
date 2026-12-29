@@ -3,7 +3,18 @@
 Each of these is a decision this repository should not make by default. They are written so they can
 be answered in a line, and nothing is built toward an answer while they are open.
 
-## 1. Sockets: what a guest may reach
+## 1. Sockets: refused, and that is the answer for now
+
+**Answered by default on 29 December 2026: refused.** The question back was "what are they even for",
+and the honest answer is that nothing this emulator is being built to run needs them yet. A refusal
+that names itself is an honest sandbox; a network a guest can reach is a decision with consequences
+nobody has asked for. `socket`, `bind`, `listen`, `accept`, `connect`, `sendto` and `recvfrom` stay
+refused by name, and this is revisited when a program he wants to run actually needs one - not before.
+
+The rest of this section is kept as the question it was, because it is the shape the answer will take
+when it comes back.
+
+## 1a. Sockets: what a guest may reach
 
 The file model has a root, and the root is the answer to "which host paths may a guest see". A socket
 has no such answer, and the two obvious ones are very different:
@@ -27,7 +38,24 @@ refused program fails in a way a person can read or in a way that looks like its
 Until this is answered, `socket`, `bind`, `listen`, `accept`, `connect`, `sendto` and `recvfrom` are
 refused by name, and nothing in the tree is written to make the answer easier to implement later.
 
-## 2. execve: what a guest may run
+## 2. execve: answered conservatively on 29 December 2026
+
+**The decision: a guest may exec an AArch64 ELF that lives under its own root.** Anything outside the
+root is refused by name. The new image inherits the root and the working directory, and the `argv` and
+`envp` the guest passes are what the new image sees. That is what a chroot does, it is the smallest
+thing that makes a program able to run a program, and it is the version that cannot surprise anyone.
+It is written down as conservative rather than settled: if he wants something wider later, widening a
+rule that is written down is easy and narrowing one that was assumed is not.
+
+What it still leaves open, and what the code will answer when it is written: what a guest sees when
+an `exec` is refused (`EACCES` for a path outside the root, `ENOEXEC` for something that is not an
+AArch64 ELF), and whether descriptors marked `O_CLOEXEC` close. The second one is a bug today:
+`O_CLOEXEC` is accepted and ignored because nothing was inherited across an exec, and now something
+is.
+
+The rest of this section is the question as it was asked.
+
+## 2a. execve: what a guest may run
 
 `execve` is refused by name today. A program that runs a program is the next thing a user-mode
 emulator is asked for after files and pipes, and it is a decision for the same reason sockets are: the
