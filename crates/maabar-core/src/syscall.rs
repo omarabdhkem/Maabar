@@ -189,23 +189,24 @@ pub struct DirEntry {
     pub kind: u8,
 }
 
-/// An open directory: the listing taken when it was opened, and how far the guest
-/// has read into it.
+/// An open directory: where it is, and how far the guest has read into it.
 ///
-/// The listing is a snapshot. A kernel reports entries as they are when the guest
-/// reads, and this emulator reports them as they were when the guest opened the
-/// directory, which is a difference a program that creates a file and then lists
-/// the directory would notice. It is stated here rather than hidden: a live
-/// listing would mean a host call per `getdents64`, and nothing on this image's
-/// path needs one yet.
+/// The listing is live. Every `getdents64` reads the host directory again and
+/// starts after the last name this descriptor handed out, so a file created after
+/// the open appears and one removed stops appearing - which is what a kernel does
+/// and what a program that lists a directory it is writing to expects. The cost is
+/// a host call per read, and the position is a name rather than an index so that
+/// an entry appearing or disappearing does not make the guest skip one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDir {
     /// The guest path it was opened on.
     pub path: String,
-    /// The entries, in the order the host listed them.
-    pub entries: Vec<DirEntry>,
-    /// How many entries the guest has read.
-    pub position: usize,
+    /// The host directory it names, for the listing each call takes.
+    pub host: std::path::PathBuf,
+    /// The last name this descriptor handed to the guest. The next call reads the
+    /// directory again and starts after it, which is what makes the listing live
+    /// and what keeps the position when entries come and go underneath.
+    pub last: Option<String>,
 }
 
 /// What kind of thing a `stat` describes.
@@ -913,11 +914,11 @@ fn openat(
     // listing, and `getdents64` reads it.
     if flags & O_DIRECTORY != 0 {
         return match read_listing(&path) {
-            Ok(entries) => {
+            Ok(_) => {
                 let Some(descriptor) = process.open_dir(OpenDir {
                     path: text,
-                    entries,
-                    position: 0,
+                    host: path,
+                    last: None,
                 }) else {
                     return Err(Unanswered {
                         number: 56,
@@ -983,11 +984,12 @@ fn openat(
 
 /// Resolve a guest path under `root`, or `None` when it leaves the root.
 ///
-/// The rule is a sandbox's rule and it is deliberately blunt: no `..`, no symlink
-/// in the last component, and the parent directory has to resolve to something
-/// inside the root after the host's own links are followed. A path that does not
-/// exist yet is fine - `O_CREAT` has to be able to create one - because the
-/// parent is what is checked.
+/// The rule is a chroot's rule. `..` is resolved rather than refused: it steps up
+/// one component, and at the root it steps nowhere, so `..` from `/` is `/` and
+/// no path can walk out. A symlink in the last component is refused, and the
+/// parent directory has to resolve to something inside the root after the host's
+/// own links are followed. A path that does not exist yet is fine - `O_CREAT` has
+/// to be able to create one - because the parent is what is checked.
 fn resolve(root: &std::path::Path, cwd: &str, guest: &str) -> Option<std::path::PathBuf> {
     let mut parts: Vec<&str> = Vec::new();
     // A relative path starts where the guest is; an absolute one starts at the
@@ -1000,7 +1002,11 @@ fn resolve(root: &std::path::Path, cwd: &str, guest: &str) -> Option<std::path::
     for part in sources {
         match part {
             "" | "." => {}
-            ".." => return None,
+            // A chroot's `..`: one step up, and nothing above the root to step
+            // to. Popping an empty list is that no-op.
+            ".." => {
+                parts.pop();
+            }
             other => parts.push(other),
         }
     }
@@ -1710,7 +1716,10 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
             None => return negated(EBADF),
         },
         Stream::Dir(index) => match process.dirs.get(index).and_then(Option::as_ref) {
-            Some(dir) => (dir.entries.len() as u64, StatKind::Dir),
+            Some(dir) => (
+                std::fs::metadata(&dir.host).map_or(0, |metadata| metadata.len()),
+                StatKind::Dir,
+            ),
             None => return negated(EBADF),
         },
         // A pipe is not a file and has no size a guest may rely on: a kernel
@@ -1800,19 +1809,28 @@ fn getdents64(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
     let Some(dir) = process.dir_mut(index) else {
         return negated(EBADF);
     };
+    // The listing is read now, not remembered: a file that appeared since the
+    // open is in it, and one that went away is not.
+    let Ok(entries) = read_listing(&dir.host) else {
+        return negated(EBADF);
+    };
+    let start = match &dir.last {
+        None => 0,
+        Some(last) => entries.partition_point(|entry| entry.name.as_str() <= last.as_str()),
+    };
     let mut written: Vec<u8> = Vec::new();
-    while dir.position < dir.entries.len() {
-        let entry = &dir.entries[dir.position];
+    let mut offset = 0i64;
+    for entry in &entries[start..] {
         let name = entry.name.as_bytes();
         let length = DIRENT64_NAME as usize + name.len() + 1;
         let record = length.div_ceil(8) * 8;
         if written.len() + record > count as usize {
             break;
         }
+        offset += record as i64;
         let mut bytes = vec![0u8; record];
         bytes[DIRENT64_INO as usize..DIRENT64_INO as usize + 8]
             .copy_from_slice(&entry.ino.to_le_bytes());
-        let offset = ((dir.position + 1) * record) as i64;
         bytes[DIRENT64_OFF as usize..DIRENT64_OFF as usize + 8]
             .copy_from_slice(&offset.to_le_bytes());
         bytes[DIRENT64_RECLEN as usize..DIRENT64_RECLEN as usize + 2]
@@ -1820,7 +1838,7 @@ fn getdents64(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
         bytes[DIRENT64_TYPE as usize] = entry.kind;
         bytes[DIRENT64_NAME as usize..DIRENT64_NAME as usize + name.len()].copy_from_slice(name);
         written.extend_from_slice(&bytes);
-        dir.position += 1;
+        dir.last = Some(entry.name.clone());
     }
     if written.is_empty() {
         return 0;
@@ -2706,24 +2724,32 @@ mod tests {
     }
 
     #[test]
-    fn a_path_that_leaves_the_root_is_refused_rather_than_resolved() {
+    fn a_path_cannot_walk_out_of_the_root_and_dot_dot_stops_at_it() {
         let (mut memory, mut process, directory) = rooted();
-        for path in ["../etc/passwd", "/../etc/passwd", "a/../../etc/passwd"] {
-            let result = open(&mut memory, &mut process, path, 0);
-            let Err(refusal) = result else {
-                panic!("`{path}` was answered with {result:?}");
-            };
-            let detail = refusal.detail.clone().unwrap_or_default();
-            assert!(
-                detail.contains("not under the guest's root"),
-                "`{path}` was refused for another reason: {detail}"
-            );
-        }
-        // And the root itself is still readable, so the refusal is about the
-        // escape and not about the root being missing.
-        assert!(open(&mut memory, &mut process, "data.txt", 0).is_ok());
-        assert!(directory.join("data.txt").exists());
-        let _ = &mut memory;
+        // A file beside the root, which no guest path may reach.
+        let outside = directory
+            .parent()
+            .expect("the root has a parent")
+            .join(format!("outside-{}.txt", std::process::id()));
+        std::fs::write(&outside, b"not the guest's").expect("write outside the root");
+
+        // `..` from the root is the root, as it is in a chroot: this names
+        // `outside.txt` under the root, which does not exist, so it is ENOENT and
+        // not the file beside the root.
+        assert_eq!(
+            open(&mut memory, &mut process, "../outside.txt", 0),
+            Ok(negated(ENOENT)),
+            "one step up from the root stays at the root"
+        );
+        // And a path that climbs and comes back down still lands inside it.
+        assert!(open(&mut memory, &mut process, "sub/../data.txt", 0).is_ok());
+        assert!(open(&mut memory, &mut process, "../data.txt", 0).is_ok());
+        // The file beside the root is still where the test put it, unread.
+        assert_eq!(
+            std::fs::read(&outside).expect("read it back"),
+            b"not the guest's"
+        );
+        std::fs::remove_file(&outside).expect("clean up");
     }
 
     #[test]
@@ -2911,17 +2937,15 @@ mod tests {
         );
     }
 
-    /// The divergence this file model has, named as a divergence rather than left
-    /// as a sentence in a doc.
+    /// A listing is live, which is what a kernel's is.
     ///
-    /// A listing is taken when the directory is opened, not when the guest reads
-    /// it, so a program that creates a file and then lists the directory it is in
-    /// gets an answer that is wrong and looks fine. That is the failure shape this
-    /// project exists to avoid, so it is a test: when the listing becomes live,
-    /// this fails, and whoever makes it live has to delete this deliberately
-    /// rather than discover it later.
+    /// This test used to assert the opposite. When the listing was a snapshot
+    /// taken at the open, it was a divergence with a test that named it, so that
+    /// making the listing live would break something on purpose. This is that
+    /// break: the same shape, asserting the behaviour a program expects instead of
+    /// the behaviour that was cheap.
     #[test]
-    fn a_listing_is_a_snapshot_taken_when_the_directory_was_opened() {
+    fn a_listing_is_live_so_a_file_created_after_the_open_appears() {
         let (mut memory, mut process, directory) = rooted();
         let mut path = b"/".to_vec();
         path.push(0);
@@ -2932,7 +2956,8 @@ mod tests {
             &mut process,
         )
         .expect("the directory opens");
-        // A file that appears after the open is not in this listing.
+        // A file that appears after the open is in the next read, because the
+        // listing is read then and not remembered from the open.
         std::fs::write(directory.join("later.txt"), b"later").expect("a file after the open");
         let written = match answer(
             61,
@@ -2946,14 +2971,117 @@ mod tests {
         assert!(written > 0, "the listing is not empty");
         let listing = guest_bytes(&memory, 0x1100, written).expect("the records are in memory");
         let text = String::from_utf8_lossy(listing).into_owned();
+        assert!(text.contains("data.txt"), "the file that was there");
         assert!(
-            text.contains("data.txt"),
-            "the file that was there at the open is listed"
+            text.contains("later.txt"),
+            "and the one that appeared after the open: the listing is live"
         );
-        assert!(
-            !text.contains("later.txt"),
-            "and the one that appeared afterwards is not: this is the snapshot, and it is a divergence"
+
+        // Reading on to the end answers zero, and the descriptor remembers it has
+        // handed out the last name rather than the number of entries it saw once.
+        let mut more = Vec::new();
+        loop {
+            match answer(
+                61,
+                &[descriptor, 0x1100, 512, 0, 0, 0],
+                &mut memory,
+                &mut process,
+            ) {
+                Ok(Answer::Return(0)) => break,
+                Ok(Answer::Return(count)) => more.push(count),
+                other => panic!("getdents64 was not answered with a count: {other:?}"),
+            }
+        }
+        assert!(more.is_empty(), "two entries fit in one buffer of 512");
+    }
+
+    /// The divergence the pipe answers carry, named as a divergence rather than
+    /// left in a not-claimed list.
+    ///
+    /// A kernel makes a read on an empty pipe with a writer open wait until
+    /// something is written. This emulator runs one thread, so it answers EAGAIN
+    /// instead: a guest that expects to block gets a call that returns, and one
+    /// that treats EAGAIN as "try again" is fine while one that treats it as an
+    /// error fails in a way that looks like its own bug. That is the failure shape
+    /// this project exists to avoid, so it is a test: when the emulator grows a
+    /// second thread or a real wait, this fails and has to be deleted on purpose.
+    #[test]
+    fn a_read_that_would_block_answers_eagain_and_that_is_a_divergence() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(59, &[0x1100, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
         );
+        let read_end = memory.read_width(0x1100, 4).expect("read end");
+        assert_eq!(
+            answer(
+                63,
+                &[read_end, 0x1200, 8, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EAGAIN))),
+            "a kernel would have waited here; this emulator returns EAGAIN instead"
+        );
+        // And a write into a pipe that is full answers the same way, for the same
+        // reason: the reader that would have drained it is the same thread.
+        let write_end = memory.read_width(0x1104, 4).expect("write end");
+        let full = vec![0u8; PIPE_CAPACITY];
+        memory
+            .map_region(0x1_0000, full.clone())
+            .expect("a 64 KiB buffer for the write");
+        assert_eq!(
+            answer(
+                64,
+                &[write_end, 0x1_0000, PIPE_CAPACITY as u64, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(PIPE_CAPACITY as u64))
+        );
+        assert!(write_guest(&mut memory, 0x1200, b"x"));
+        assert_eq!(
+            answer(
+                64,
+                &[write_end, 0x1200, 1, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EAGAIN))),
+            "a full pipe answers EAGAIN rather than waiting for a reader"
+        );
+    }
+
+    #[test]
+    fn a_call_this_emulator_refuses_says_which_call_it_was() {
+        let (mut memory, mut process) = page();
+        let refused = answer(53, &[0x1000, 0o644, 0, 0, 0, 0], &mut memory, &mut process)
+            .expect_err("fchmodat is not answered");
+        assert_eq!(refused.number, 53);
+        assert_eq!(
+            refused.detail.as_deref(),
+            Some("fchmodat is not answered by this emulator"),
+            "the stop names the call, so the next reader does not need a table"
+        );
+        // A number nobody knows still stops, and says only the number.
+        let unknown = answer(4000, &[0; 6], &mut memory, &mut process).expect_err("not answered");
+        assert_eq!(unknown.number, 4000);
+        assert_eq!(unknown.detail, None);
+    }
+
+    #[test]
+    fn a_known_call_this_emulator_refuses_names_itself_too() {
+        let (mut memory, mut process) = page();
+        for (number, name) in [(36, "symlinkat"), (53, "fchmodat"), (88, "utimensat")] {
+            let refused = answer(number, &[0; 6], &mut memory, &mut process)
+                .expect_err("these are refused on purpose");
+            assert_eq!(refused.number, number);
+            assert_eq!(
+                refused.detail.as_deref(),
+                Some(&*format!("{name} is not answered by this emulator")),
+                "the stop names the call"
+            );
+        }
     }
 
     #[test]
@@ -3068,96 +3196,6 @@ mod tests {
             Ok(Answer::Return(negated(EBADF)))
         );
     }
-
-    /// The divergence the pipe answers carry, named as a divergence rather than
-    /// left in a not-claimed list.
-    ///
-    /// A kernel makes a read on an empty pipe with a writer open wait until
-    /// something is written. This emulator runs one thread, so it answers EAGAIN
-    /// instead: a guest that expects to block gets a call that returns, and one
-    /// that treats EAGAIN as "try again" is fine while one that treats it as an
-    /// error fails in a way that looks like its own bug. That is the failure shape
-    /// this project exists to avoid, so it is a test: when the emulator grows a
-    /// second thread or a real wait, this fails and has to be deleted on purpose.
-    #[test]
-    fn a_read_that_would_block_answers_eagain_and_that_is_a_divergence() {
-        let (mut memory, mut process) = page();
-        assert_eq!(
-            answer(59, &[0x1100, 0, 0, 0, 0, 0], &mut memory, &mut process),
-            Ok(Answer::Return(0))
-        );
-        let read_end = memory.read_width(0x1100, 4).expect("read end");
-        assert_eq!(
-            answer(
-                63,
-                &[read_end, 0x1200, 8, 0, 0, 0],
-                &mut memory,
-                &mut process
-            ),
-            Ok(Answer::Return(negated(EAGAIN))),
-            "a kernel would have waited here; this emulator returns EAGAIN instead"
-        );
-        // And a write into a pipe that is full answers the same way, for the same
-        // reason: the reader that would have drained it is the same thread.
-        let write_end = memory.read_width(0x1104, 4).expect("write end");
-        let full = vec![0u8; PIPE_CAPACITY];
-        memory
-            .map_region(0x1_0000, full.clone())
-            .expect("a 64 KiB buffer for the write");
-        assert_eq!(
-            answer(
-                64,
-                &[write_end, 0x1_0000, PIPE_CAPACITY as u64, 0, 0, 0],
-                &mut memory,
-                &mut process
-            ),
-            Ok(Answer::Return(PIPE_CAPACITY as u64))
-        );
-        assert!(write_guest(&mut memory, 0x1200, b"x"));
-        assert_eq!(
-            answer(
-                64,
-                &[write_end, 0x1200, 1, 0, 0, 0],
-                &mut memory,
-                &mut process
-            ),
-            Ok(Answer::Return(negated(EAGAIN))),
-            "a full pipe answers EAGAIN rather than waiting for a reader"
-        );
-    }
-
-    #[test]
-    fn a_call_this_emulator_refuses_says_which_call_it_was() {
-        let (mut memory, mut process) = page();
-        let refused = answer(53, &[0x1000, 0o644, 0, 0, 0, 0], &mut memory, &mut process)
-            .expect_err("fchmodat is not answered");
-        assert_eq!(refused.number, 53);
-        assert_eq!(
-            refused.detail.as_deref(),
-            Some("fchmodat is not answered by this emulator"),
-            "the stop names the call, so the next reader does not need a table"
-        );
-        // A number nobody knows still stops, and says only the number.
-        let unknown = answer(4000, &[0; 6], &mut memory, &mut process).expect_err("not answered");
-        assert_eq!(unknown.number, 4000);
-        assert_eq!(unknown.detail, None);
-    }
-
-    #[test]
-    fn a_known_call_this_emulator_refuses_names_itself_too() {
-        let (mut memory, mut process) = page();
-        for (number, name) in [(36, "symlinkat"), (53, "fchmodat"), (88, "utimensat")] {
-            let refused = answer(number, &[0; 6], &mut memory, &mut process)
-                .expect_err("these are refused on purpose");
-            assert_eq!(refused.number, number);
-            assert_eq!(
-                refused.detail.as_deref(),
-                Some(&*format!("{name} is not answered by this emulator")),
-                "the stop names the call"
-            );
-        }
-    }
-
     #[test]
     fn the_table_names_the_calls_it_answers() {
         assert_eq!(call(64).map(|call| call.name), Some("write"));

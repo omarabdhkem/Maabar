@@ -33,10 +33,10 @@ everything.
 
 Two things this does not do, said plainly:
 
-- **The listing is a snapshot.** Entries are read when the directory is opened, not when the guest
-  calls `getdents64`, so a program that creates a file and then lists the directory it is in will
-  not see it. A live listing would mean a host call per read, and nothing on the image's path needs
-  one yet.
+- **The listing is live, at the cost of a host call per read.** Every `getdents64` reads the
+  directory again and starts after the last name this descriptor handed out, so a file created after
+  the open appears and one removed stops appearing. The position is a name rather than an index, so
+  an entry coming or going does not make the guest skip one.
 - **Entries are sorted by name.** A host's own order is a fact about its hash table and would make a
   recorded run unrepeatable for a reason that has nothing to do with the guest.
 
@@ -48,8 +48,8 @@ emulator's record prints garbage rather than passing.
 ## Making a mess and cleaning it up
 
 `mkdirat`, `unlinkat` (with `AT_REMOVEDIR` for `rmdir`), `renameat` and `chdir`, and `getcwd` reports
-where the guest actually is. A relative path starts at the working directory; `..` is refused there
-as it is everywhere else, so a guest cannot walk out of its root by changing into it and back out.
+where the guest actually is. A relative path starts at the working directory, and `..` is resolved
+the way a chroot resolves it: one component up, and nothing above the root to step to.
 Both paths of a rename resolve under the root, so a rename cannot move something out of it.
 
 `guest/file_lifecycle.rs` runs the whole sequence - mkdir, chdir, getcwd, create with a relative
@@ -57,19 +57,23 @@ path, write, close, rename, reopen, read the byte back, unlink, chdir to the roo
 with the number of the first step that did not work: 106 steps, 13 calls, exit 0, and the root empty
 of everything it made afterwards.
 
-## The snapshot listing is a divergence, and it is a test
+## The listing was a divergence, and the test that named it was deleted on purpose
 
-The listing is taken when the directory is opened, not when the guest reads it, so a program that
-creates a file and then lists the directory it is in gets a wrong answer that looks fine. A sentence
-in a document is not where that belongs: `a_listing_is_a_snapshot_taken_when_the_directory_was_opened`
-in `maabar_core::syscall` asserts the snapshot, so making the listing live breaks a test and has to be
-a deliberate change rather than a discovery.
+The listing used to be a snapshot taken when the directory was opened, so a program that created a
+file and then listed the directory it was in got a wrong answer that looked fine. That was recorded as
+a divergence with a test that asserted it - `a_listing_is_a_snapshot_taken_when_the_directory_was_opened`
+- so that making it live would break something on purpose rather than be discovered later.
+
+This is that break. The test is gone and `a_listing_is_live_so_a_file_created_after_the_open_appears`
+stands in its place, asserting the behaviour a program expects instead of the behaviour that was
+cheap. The old name is written here so the deletion is a record and not a silence.
 
 ## What is refused, and why it is refused rather than answered
 
-- **A path outside the root.** `..` is refused rather than normalised, and a path whose parent
-  resolves through a host symlink to somewhere outside the root, or whose last component is a
-  symlink, is refused too. A root that can be walked out of is not a root.
+- **A path outside the root.** `..` is resolved, not refused: it steps up one component and stops at
+  the root, so `..` from `/` is `/` and no path climbs out - which is what a chroot does. A path whose
+  parent resolves through a host symlink to somewhere outside the root, or whose last component is a
+  symlink, is refused.
 - **No root at all.** Without one the guest has its three streams and `/dev/null`, and every other
   path is refused by name. That is the conservative default: a file model with no root is a guest
   that can read the host's disk.
@@ -118,13 +122,15 @@ the bytes in the host file, which are two places a wrong answer would show.
 ## What this milestone does not claim
 
 - No `symlinkat`, `linkat`, `fchmodat` or `utimensat`: they are refused by number as before.
-- `..` is refused rather than normalised, in a relative path as in an absolute one, so a guest cannot
-  walk up out of a subdirectory by name. That is a limitation a program that uses `../` will meet.
+- `..` resolves but is not checked against the host's own links above the root: a directory inside
+  the root that is a symlink to a directory outside it is refused when it is the last component, and
+  a path through one is refused by the parent check, but the two together are the whole of what a
+  single check can promise.
 - No pipes, sockets, or devices beyond `/dev/null`. `ioctl` still answers `ENOTTY` for everything.
 - No permissions or ownership: `fstat` reports `-1` for user and group, as it did for the streams,
   and the host's own permissions are what decide an open.
 - No `readlinkat`, `statx`, `renameat`, `unlinkat` or `newfstatat` of a real path: they are refused
   by number as before.
-- The root is not a jail. It refuses the escapes it knows - `..`, a symlinked last component, a
-  parent that canonicalises outside - and a host filesystem that changes under the run is not
-  something a single check can promise anything about.
+- The root is not a jail. It refuses the escapes it knows - a symlinked last component, a parent that
+  canonicalises outside - and a host filesystem that changes under the run is not something a single
+  check can promise anything about.

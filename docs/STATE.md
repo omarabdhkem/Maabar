@@ -87,15 +87,15 @@ will write. That needs a permission check on every access, which is the engine's
 ## Milestone 11: the file model
 
 `--root DIR` gives the guest a directory. A path under it opens the real host file; `read`, `write`,
-`writev`, `lseek`, `fstat` and `close` act on it; `..` and a symlink out of the root are refused, and
-so is every path when no root was given. A directory opens with `O_DIRECTORY` and is read with
+`writev`, `lseek`, `fstat` and `close` act on it; `..` resolves and stops at the root, a symlink out
+of it is refused, and so is every path when no root was given. A directory opens with `O_DIRECTORY` and is read with
 `getdents64`; `mkdirat`, `unlinkat`, `renameat` and `chdir` make, remove, move and walk them, and
 `newfstatat` reports a real path. `guest/file_read.rs` reads a
 file and writes its bytes to standard output (30 steps, 4 calls, exit 0), and `guest/dir_walk.rs`
 lists a directory (163 steps, 10 calls, exit 0). `docs/MILESTONE-11.md` has the refusals, the tests
-and what it does not claim: no pipes, no sockets, no permissions, no `symlinkat`/`linkat`, `..`
-refused rather than normalised, and a root that is not a jail. The snapshot listing is a divergence
-with a test that asserts it, not a sentence in a document.
+and what it does not claim: no sockets, no permissions, no `symlinkat`/`linkat`, and a root that is
+not a jail. The listing is live; the snapshot it used to be was a divergence with a test, and that
+test was deleted on purpose when the listing became live.
 
 The real image's record is unchanged by all of it: 3552 steps, `hello 55`, exit 3.
 
