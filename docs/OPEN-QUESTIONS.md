@@ -84,3 +84,35 @@ built, and `docs/MILESTONE-13.md` carries what is left of it.
 `main` names one engine commit and the branch names another. Moving the pin is a change that makes
 every number in this repository belong to a different engine, so it is not a decision to take in a
 commit message. It is asked here rather than assumed.
+
+## 4. fork, wait and signals: not asked, and refused in the meantime
+
+`clone`, `wait4`, `kill` and `tgkill` are refused by name, and `rt_sigaction`, `rt_sigprocmask` and
+`sigaltstack` are accepted and do nothing. That combination was honest while a run was one process with
+one image. It is no longer obviously honest: a process that can exec can plausibly ask to be two, and
+this repository should not decide that on its own.
+
+Nothing here is designed, and nothing in the tree is written to make an answer easier to implement.
+
+The questions that settle it, each answerable in a line:
+
+1. **May a guest fork at all?** A second process is a second address space, a second descriptor table
+   and a second working directory, and the run loop that runs one image at a time has nowhere to put
+   it. If the answer is no, `clone` stays refused by name and the question below closes with it.
+2. **If yes, what does a child inherit?** The same root, the same open descriptors (shared offsets or
+   copies?), the same working directory, the same image. The root is the one that matters: a child that
+   can name a path its parent could not would be a hole in the file model rather than a new process.
+3. **Is `wait` in scope before `fork`?** They are one decision in practice. `wait` without `fork` has
+   nothing to wait for and would answer `ECHILD` for ever; `fork` without `wait` leaves a child whose
+   exit nobody reads and an emulator that cannot say when a run is over.
+4. **What does a guest see when these are refused?** The same question as for `execve`, and it deserves
+   the same answer rather than an assumed one: an errno the guest can act on (`EAGAIN` for `fork`,
+   `ECHILD` for `wait`), or a stop that names the call. The first is a program that fails in a way that
+   looks like its own bug; the second is a program that fails legibly.
+5. **Are signals in scope at all?** Today nothing delivers one: `write` to a pipe nobody reads answers
+   `EPIPE` instead of raising `SIGPIPE`, and `kill` is refused. If signals arrive, they arrive with a
+   decision about who may send one to whom - a guest killing its host's processes is the same class of
+   question as a guest reaching the host's network.
+
+The third and the fifth are the ones that decide how big this is. A fork that nobody waits for and a
+signal that nothing delivers are both halves of a process model, and half of one is worse than none.
