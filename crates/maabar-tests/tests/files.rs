@@ -123,3 +123,41 @@ fn the_root_holds_files_the_test_writes_between_runs() {
         "and the test's own root is where it thinks it is"
     );
 }
+
+#[test]
+fn a_guest_lists_the_directory_it_opened() {
+    // The fixture walks the whole listing with a 512-byte buffer, printing each
+    // record's name from the record's own length field, so a wrong offset in the
+    // record makes it print garbage rather than pass.
+    let directory = root("walk", "a.txt", b"a\n");
+    std::fs::write(directory.join("b.txt"), b"b\n").expect("second file");
+    std::fs::create_dir(directory.join("sub")).expect("a subdirectory");
+    let image = Image::parse(&guest("dir_walk")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("run");
+    assert_eq!(run.exit, Some(0), "the listing was walked to its end");
+    let text = std::str::from_utf8(&run.stdout).expect("names are UTF-8");
+    let mut names: Vec<&str> = text.lines().collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["a.txt", "b.txt", "sub"],
+        "every entry, and nothing that is not one"
+    );
+}
+
+#[test]
+fn a_directory_is_not_readable_with_read() {
+    // `read` on a directory is EISDIR, as a kernel answers it: the listing is what
+    // `getdents64` is for. The fixture that reads a file is pointed at a root whose
+    // `hello.txt` is a directory, so its `openat` succeeds and its `read` is the
+    // call that fails.
+    let directory = root("dironly", "placeholder", b"");
+    std::fs::create_dir(directory.join("hello.txt")).expect("a directory in the file's place");
+    let image = Image::parse(&guest("file_read")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("run");
+    assert_eq!(
+        run.exit,
+        Some(4),
+        "the fixture's status for a read that returned nothing"
+    );
+}

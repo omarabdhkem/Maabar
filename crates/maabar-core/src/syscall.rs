@@ -36,6 +36,11 @@ pub const EACCES: u64 = 13;
 pub const EEXIST: u64 = 17;
 /// Linux's `EISDIR`: the path names a directory and the call wanted a file.
 pub const EISDIR: u64 = 21;
+/// Linux's `ENOTDIR`: the path names a file and the call wanted a directory.
+pub const ENOTDIR: u64 = 20;
+
+/// `AT_FDCWD`, the working directory as a descriptor.
+pub const AT_FDCWD: u64 = (-100i64) as u64;
 
 /// The protection bits `mmap` and `mprotect` take.
 pub const PROT_NONE: u64 = 0;
@@ -118,7 +123,67 @@ pub enum Stream {
     /// table stays a table of small values and the file it names lives in one
     /// place, where closing it is the only thing that removes it.
     File(usize),
+    /// A descriptor on an open directory, by index into the process's open
+    /// directories.
+    Dir(usize),
 }
+
+/// One entry of a directory, as the listing had it when the directory was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// The name, without a path and without a trailing slash.
+    pub name: String,
+    /// The inode the host reports for it.
+    pub ino: u64,
+    /// The `d_type` a `getdents64` record carries: a file, a directory, or
+    /// "unknown" when the host would not say.
+    pub kind: u8,
+}
+
+/// An open directory: the listing taken when it was opened, and how far the guest
+/// has read into it.
+///
+/// The listing is a snapshot. A kernel reports entries as they are when the guest
+/// reads, and this emulator reports them as they were when the guest opened the
+/// directory, which is a difference a program that creates a file and then lists
+/// the directory would notice. It is stated here rather than hidden: a live
+/// listing would mean a host call per `getdents64`, and nothing on this image's
+/// path needs one yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenDir {
+    /// The guest path it was opened on.
+    pub path: String,
+    /// The entries, in the order the host listed them.
+    pub entries: Vec<DirEntry>,
+    /// How many entries the guest has read.
+    pub position: usize,
+}
+
+/// What kind of thing a `stat` describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatKind {
+    /// A stream this process collects, which a kernel would call a character
+    /// device.
+    Char,
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+}
+
+/// The `d_type` values a `getdents64` record carries.
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+
+/// The fixed part of a `linux_dirent64` record: `d_ino`, `d_off`, `d_reclen`,
+/// `d_type`, and then the name, NUL-terminated and padded so the record's length
+/// is a multiple of eight.
+pub const DIRENT64_INO: u64 = 0;
+pub const DIRENT64_OFF: u64 = 8;
+pub const DIRENT64_RECLEN: u64 = 16;
+pub const DIRENT64_TYPE: u64 = 18;
+pub const DIRENT64_NAME: u64 = 19;
 
 /// One file the guest has open.
 ///
@@ -249,7 +314,7 @@ impl StandardIo {
             Stream::Error => self.err.extend_from_slice(bytes),
             // Nothing reads a null descriptor and nothing is kept from one.
             // A file's bytes went to the file, not here.
-            Stream::Input | Stream::Null | Stream::File(_) => {}
+            Stream::Input | Stream::Null | Stream::File(_) | Stream::Dir(_) => {}
         }
     }
 }
@@ -290,6 +355,8 @@ pub struct Process {
     pub inaccessible: Inaccessible,
     /// The files this process has open, indexed by `Stream::File`.
     files: Vec<Option<OpenFile>>,
+    /// The directories this process has open, indexed by `Stream::Dir`.
+    dirs: Vec<Option<OpenDir>>,
     /// The directory the guest's paths resolve under, canonical, when one was given.
     root: Option<std::path::PathBuf>,
     /// First address of the heap.
@@ -313,6 +380,7 @@ impl Process {
             io: StandardIo::default(),
             inaccessible: Inaccessible::default(),
             files: Vec::new(),
+            dirs: Vec::new(),
             root: None,
             heap_start,
             heap_end: heap_start,
@@ -352,6 +420,26 @@ impl Process {
         self.descriptors.insert(Stream::File(index), 3)
     }
 
+    /// Put an open directory in a descriptor slot, and answer with the descriptor.
+    fn open_dir(&mut self, dir: OpenDir) -> Option<u64> {
+        let index = match self.dirs.iter().position(Option::is_none) {
+            Some(index) => {
+                self.dirs[index] = Some(dir);
+                index
+            }
+            None => {
+                self.dirs.push(Some(dir));
+                self.dirs.len() - 1
+            }
+        };
+        self.descriptors.insert(Stream::Dir(index), 3)
+    }
+
+    /// The open directory a descriptor names, if it is still open.
+    fn dir_mut(&mut self, index: usize) -> Option<&mut OpenDir> {
+        self.dirs.get_mut(index).and_then(Option::as_mut)
+    }
+
     /// The open file a descriptor names, if it is still open.
     fn file_mut(&mut self, index: usize) -> Option<&mut OpenFile> {
         self.files.get_mut(index).and_then(Option::as_mut)
@@ -362,12 +450,20 @@ impl Process {
         self.files.get(index).and_then(Option::as_ref)
     }
 
-    /// Drop the file behind a stream, which is what closing a descriptor does.
+    /// Drop what a stream held, which is what closing a descriptor does.
     fn release(&mut self, stream: Stream) {
-        if let Stream::File(index) = stream
-            && let Some(slot) = self.files.get_mut(index)
-        {
-            *slot = None;
+        match stream {
+            Stream::File(index) => {
+                if let Some(slot) = self.files.get_mut(index) {
+                    *slot = None;
+                }
+            }
+            Stream::Dir(index) => {
+                if let Some(slot) = self.dirs.get_mut(index) {
+                    *slot = None;
+                }
+            }
+            Stream::Input | Stream::Output | Stream::Error | Stream::Null => {}
         }
     }
 
@@ -493,12 +589,14 @@ pub fn answer(
         25 => Ok(Answer::Return(fcntl(arguments, process))),
         57 => Ok(Answer::Return(close(arguments, process))),
         63 => Ok(Answer::Return(read(arguments, memory, process))),
-        79 => Ok(Answer::Return(newfstatat(arguments, process))),
+        79 => Ok(Answer::Return(newfstatat(arguments, memory, process))),
         80 => Ok(Answer::Return(fstat(arguments, memory, process))),
         113 => Ok(Answer::Return(clock_gettime(arguments, memory))),
         135 => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
         56 => openat(arguments, memory, process).map(Answer::Return),
         62 => Ok(Answer::Return(lseek(arguments, process))),
+        61 => Ok(Answer::Return(getdents64(arguments, memory, process))),
+        34 => Ok(Answer::Return(mkdirat(arguments, memory, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -548,8 +646,6 @@ fn openat(
     memory: &GuestMemory,
     process: &mut Process,
 ) -> Result<u64, Unanswered> {
-    /// `AT_FDCWD`, the working directory as a descriptor.
-    const AT_FDCWD: u64 = (-100i64) as u64;
     /// The longest path this emulator will read, so a guest pointer that runs off
     /// the end of a mapping stops here rather than walking memory.
     const PATH_LIMIT: usize = 4096;
@@ -558,6 +654,7 @@ fn openat(
     const O_CREAT: u64 = 0x40;
     const O_TRUNC: u64 = 0x200;
     const O_APPEND: u64 = 0x400;
+    const O_DIRECTORY: u64 = 0x1_0000;
     const O_NOFOLLOW: u64 = 0x2_0000;
     const O_CLOEXEC: u64 = 0x8_0000;
     let (dirfd, path, flags) = (arguments[0], arguments[1], arguments[2]);
@@ -598,7 +695,7 @@ fn openat(
         };
         return Ok(descriptor);
     }
-    let supported = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_NOFOLLOW | O_CLOEXEC;
+    let supported = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     if flags & !supported != 0 {
         return Err(Unanswered {
             number: 56,
@@ -632,6 +729,26 @@ fn openat(
             )),
         });
     };
+    // A directory is not opened as a file: the guest gets a descriptor on a
+    // listing, and `getdents64` reads it.
+    if flags & O_DIRECTORY != 0 {
+        return match read_listing(&path) {
+            Ok(entries) => {
+                let Some(descriptor) = process.open_dir(OpenDir {
+                    path: text,
+                    entries,
+                    position: 0,
+                }) else {
+                    return Err(Unanswered {
+                        number: 56,
+                        detail: Some("openat: no descriptor slot".to_owned()),
+                    });
+                };
+                Ok(descriptor)
+            }
+            Err(error) => Ok(errno_of(&error)),
+        };
+    }
     let access = flags & O_ACCMODE;
     let mut options = std::fs::OpenOptions::new();
     match access {
@@ -875,6 +992,8 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
             // A regular file is always ready to be read and written, which is
             // what a kernel reports for one.
             Some(Stream::File(_)) => asked & (POLLIN | POLLOUT),
+            // And a directory always has its next entry ready, or its end.
+            Some(Stream::Dir(_)) => asked & POLLIN,
             None => POLLNVAL,
         };
         memory.write_width(base + revents_at, 2, revents).ok()?;
@@ -1224,6 +1343,9 @@ fn read(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
             }
             0
         }
+        // A directory is read with `getdents64`, not `read`: a kernel answers
+        // EISDIR here, and so does this.
+        Some(Stream::Dir(_)) => negated(EISDIR),
         Some(Stream::Output | Stream::Error) | None => negated(EBADF),
     }
 }
@@ -1287,6 +1409,7 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> u64 {
                 Some(_) => O_RDONLY,
                 None => negated(EBADF),
             },
+            Stream::Dir(_) => O_RDONLY,
         },
         F_DUPFD => process
             .descriptors
@@ -1306,34 +1429,179 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
     let Some(stream) = process.descriptors.stream(arguments[0]) else {
         return negated(EBADF);
     };
-    let (size, regular) = match stream {
-        Stream::Input | Stream::Null => (0, false),
-        Stream::Output => (process.io.out.len() as u64, false),
-        Stream::Error => (process.io.err.len() as u64, false),
+    let (size, kind) = match stream {
+        Stream::Input | Stream::Null => (0, StatKind::Char),
+        Stream::Output => (process.io.out.len() as u64, StatKind::Char),
+        Stream::Error => (process.io.err.len() as u64, StatKind::Char),
         Stream::File(index) => match process.file(index) {
             Some(open) => (
                 open.file.metadata().map_or(0, |metadata| metadata.len()),
-                true,
+                StatKind::File,
             ),
             None => return negated(EBADF),
         },
+        Stream::Dir(index) => match process.dirs.get(index).and_then(Option::as_ref) {
+            Some(dir) => (dir.entries.len() as u64, StatKind::Dir),
+            None => return negated(EBADF),
+        },
     };
-    match fill_stat(memory, arguments[1], size, regular) {
+    match fill_stat(memory, arguments[1], size, kind) {
         Ok(()) => 0,
         Err(errno) => errno,
     }
 }
 
 /// `newfstatat(dirfd, path, statbuf, flags)`: there is no filesystem here.
-fn newfstatat(_arguments: &[u64; 6], _process: &Process) -> u64 {
-    negated(ENOENT)
+fn newfstatat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    let (dirfd, path) = (arguments[0], arguments[1]);
+    let Some(shown) = guest_path(memory, path) else {
+        return negated(EFAULT);
+    };
+    if dirfd as u32 != AT_FDCWD as u32 {
+        return negated(EINVAL);
+    }
+    let Some(root) = process.root.clone() else {
+        // No root, no files: a path that names one is not there.
+        return negated(ENOENT);
+    };
+    let Some(path) = resolve(&root, &shown) else {
+        return negated(EACCES);
+    };
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return negated(ENOENT);
+    };
+    let kind = if metadata.is_dir() {
+        StatKind::Dir
+    } else {
+        StatKind::File
+    };
+    match fill_stat(memory, arguments[2], metadata.len(), kind) {
+        Ok(()) => 0,
+        Err(errno) => errno,
+    }
+}
+
+/// The directory listing, as `d_type` values and inodes.
+///
+/// The entries are sorted by name, so a listing is the same between runs of the
+/// same directory: a host that hands them back in hash order would make a
+/// recorded run unrepeatable for a reason that has nothing to do with the guest.
+fn read_listing(path: &std::path::Path) -> std::io::Result<Vec<DirEntry>> {
+    use std::os::unix::fs::DirEntryExt;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => DT_DIR,
+            Ok(kind) if kind.is_file() => DT_REG,
+            _ => DT_UNKNOWN,
+        };
+        entries.push(DirEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            ino: entry.ino(),
+            kind,
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+/// `getdents64(fd, buffer, count)`: the bytes written, 0 at the end, or a
+/// negative errno.
+///
+/// Each record is `d_ino`, `d_off`, `d_reclen`, `d_type` and the name with a NUL,
+/// padded to eight bytes. The records are built whole and written at once, so a
+/// buffer too small for the next record ends the call rather than filling it with
+/// half a record: that is what a kernel does, and it is why a guest can read a
+/// directory with any buffer at all.
+fn getdents64(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    let (descriptor, buffer, count) = (arguments[0], arguments[1], arguments[2]);
+    let Some(stream) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    let Stream::Dir(index) = stream else {
+        return negated(ENOTDIR);
+    };
+    let Some(dir) = process.dir_mut(index) else {
+        return negated(EBADF);
+    };
+    let mut written: Vec<u8> = Vec::new();
+    while dir.position < dir.entries.len() {
+        let entry = &dir.entries[dir.position];
+        let name = entry.name.as_bytes();
+        let length = DIRENT64_NAME as usize + name.len() + 1;
+        let record = length.div_ceil(8) * 8;
+        if written.len() + record > count as usize {
+            break;
+        }
+        let mut bytes = vec![0u8; record];
+        bytes[DIRENT64_INO as usize..DIRENT64_INO as usize + 8]
+            .copy_from_slice(&entry.ino.to_le_bytes());
+        let offset = ((dir.position + 1) * record) as i64;
+        bytes[DIRENT64_OFF as usize..DIRENT64_OFF as usize + 8]
+            .copy_from_slice(&offset.to_le_bytes());
+        bytes[DIRENT64_RECLEN as usize..DIRENT64_RECLEN as usize + 2]
+            .copy_from_slice(&(record as u16).to_le_bytes());
+        bytes[DIRENT64_TYPE as usize] = entry.kind;
+        bytes[DIRENT64_NAME as usize..DIRENT64_NAME as usize + name.len()].copy_from_slice(name);
+        written.extend_from_slice(&bytes);
+        dir.position += 1;
+    }
+    if written.is_empty() {
+        return 0;
+    }
+    if !write_guest(memory, buffer, &written) {
+        return negated(EFAULT);
+    }
+    written.len() as u64
+}
+
+/// `mkdirat(dirfd, path, mode)`: 0, or a negative errno.
+///
+/// The mode is accepted and not applied: this emulator has no permissions of its
+/// own, and the host's `umask` decides what a directory gets. Saying that here is
+/// better than pretending the guest's mode was honoured.
+fn mkdirat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    let (dirfd, path) = (arguments[0], arguments[1]);
+    let Some(shown) = guest_path(memory, path) else {
+        return negated(EFAULT);
+    };
+    if dirfd as u32 != AT_FDCWD as u32 {
+        return negated(EINVAL);
+    }
+    let Some(root) = process.root.clone() else {
+        return negated(EACCES);
+    };
+    let Some(path) = resolve(&root, &shown) else {
+        return negated(EACCES);
+    };
+    match std::fs::create_dir(&path) {
+        Ok(()) => 0,
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// A path out of the guest's memory, up to its terminator.
+fn guest_path(memory: &GuestMemory, address: u64) -> Option<String> {
+    /// The longest path this emulator will read.
+    const PATH_LIMIT: usize = 4096;
+    let mut bytes = Vec::new();
+    for offset in 0..PATH_LIMIT {
+        let byte = guest_bytes(memory, address + offset as u64, 1)?;
+        if byte[0] == 0 {
+            return String::from_utf8(bytes).ok();
+        }
+        bytes.push(byte[0]);
+    }
+    None
 }
 
 /// Write a `struct stat` into guest memory from the offsets in [`crate::layout`].
-fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64, regular: bool) -> Result<(), u64> {
+fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64, kind: StatKind) -> Result<(), u64> {
     use crate::layout::{STAT, STAT_SIZE, field};
     const S_IFCHR: u64 = 0o020000;
     const S_IFREG: u64 = 0o100000;
+    const S_IFDIR: u64 = 0o040000;
     const PERMISSIONS: u64 = 0o666;
     for byte in 0..STAT_SIZE as u64 {
         memory
@@ -1343,7 +1611,11 @@ fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64, regular: bool) -
     let fields = [
         (
             "st_mode",
-            if regular { S_IFREG } else { S_IFCHR } | PERMISSIONS,
+            match kind {
+                StatKind::Char => S_IFCHR,
+                StatKind::File => S_IFREG,
+                StatKind::Dir => S_IFDIR,
+            } | PERMISSIONS,
             4,
         ),
         ("st_nlink", 1, 4),
@@ -2131,16 +2403,93 @@ mod tests {
     #[test]
     fn an_open_mode_this_emulator_does_not_implement_is_refused_by_name() {
         let (mut memory, mut process, _directory) = rooted();
-        // O_DIRECTORY is not something a file model without directories can
-        // promise, so it is refused rather than ignored.
-        let result = open(&mut memory, &mut process, "data.txt", 0x1_0000);
+        // O_PATH is a descriptor that is not open for anything, which is not a
+        // thing this emulator has, so it is refused rather than ignored.
+        let result = open(&mut memory, &mut process, "data.txt", 0x20_0000);
         let Err(refusal) = result else {
-            panic!("O_DIRECTORY was answered with {result:?}");
+            panic!("O_PATH was answered with {result:?}");
         };
         let detail = refusal.detail.clone().unwrap_or_default();
         assert!(
             detail.contains("does not implement"),
             "the refusal names the flags: {detail}"
+        );
+    }
+
+    #[test]
+    fn a_directory_listing_is_refused_on_a_file_and_a_directory_can_be_made() {
+        let (mut memory, mut process, directory) = rooted();
+        // A file descriptor is not a directory descriptor.
+        let descriptor = open(&mut memory, &mut process, "data.txt", 0).expect("the open");
+        assert_eq!(
+            answer(
+                61,
+                &[descriptor, 0x1100, 512, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ENOTDIR))),
+            "getdents64 on a file"
+        );
+
+        // mkdirat makes a directory, and the host has it afterwards.
+        let mut path = b"made".to_vec();
+        path.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &path));
+        assert_eq!(
+            answer(
+                34,
+                &[(-100i64) as u64, 0x1000, 0o755, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0))
+        );
+        assert!(directory.join("made").is_dir());
+
+        // newfstatat of it says directory, and of a file says regular file.
+        assert!(write_guest(&mut memory, 0x1000, &path));
+        assert_eq!(
+            answer(
+                79,
+                &[(-100i64) as u64, 0x1000, 0x1300, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0))
+        );
+        let mode = memory.read_width(0x1300 + 16, 4).expect("st_mode");
+        assert_eq!(mode & 0o170000, 0o040000, "S_IFDIR");
+
+        let mut path = b"data.txt".to_vec();
+        path.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &path));
+        assert_eq!(
+            answer(
+                79,
+                &[(-100i64) as u64, 0x1000, 0x1300, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0))
+        );
+        let mode = memory.read_width(0x1300 + 16, 4).expect("st_mode");
+        assert_eq!(mode & 0o170000, 0o100000, "S_IFREG");
+        let size = memory.read_width(0x1300 + 48, 8).expect("st_size");
+        assert_eq!(size, 6, "the six bytes the file holds");
+
+        // And a path that is not there is ENOENT rather than a refusal.
+        let mut path = b"absent".to_vec();
+        path.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &path));
+        assert_eq!(
+            answer(
+                79,
+                &[(-100i64) as u64, 0x1000, 0x1300, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ENOENT)))
         );
     }
 

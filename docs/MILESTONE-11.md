@@ -21,6 +21,30 @@ under that directory:
 - `close` drops the host handle, so a descriptor that was closed and reopened does not hold two.
 - `ppoll` reports a regular file as always ready, which is what a kernel reports for one.
 
+## Directories
+
+`openat` with `O_DIRECTORY` gives a descriptor on a listing, and `getdents64` reads it a buffer at a
+time: `d_ino`, `d_off`, `d_reclen`, `d_type` and the name with its NUL, padded to eight bytes. A
+buffer too small for the next record ends the call rather than splitting a record, which is what a
+kernel does and why a guest can read a directory with any buffer at all. `read` on a directory is
+`EISDIR`, as a kernel answers it. `mkdirat` creates a directory under the root, and `newfstatat`
+reports a real path - `S_IFREG` or `S_IFDIR` and its size - where it used to answer `ENOENT` for
+everything.
+
+Two things this does not do, said plainly:
+
+- **The listing is a snapshot.** Entries are read when the directory is opened, not when the guest
+  calls `getdents64`, so a program that creates a file and then lists the directory it is in will
+  not see it. A live listing would mean a host call per read, and nothing on the image's path needs
+  one yet.
+- **Entries are sorted by name.** A host's own order is a fact about its hash table and would make a
+  recorded run unrepeatable for a reason that has nothing to do with the guest.
+
+`guest/dir_walk.rs` opens `/` with `O_DIRECTORY` and prints every name it finds, reading each one at
+the offset its own record says: 163 steps, 10 calls, exit 0, sixteen bytes out for a directory of two
+files and one subdirectory. The fixture parses the record itself, so a wrong offset in this
+emulator's record prints garbage rather than passing.
+
 ## What is refused, and why it is refused rather than answered
 
 - **A path outside the root.** `..` is refused rather than normalised, and a path whose parent
@@ -30,9 +54,9 @@ under that directory:
   path is refused by name. That is the conservative default: a file model with no root is a guest
   that can read the host's disk.
 - **A directory descriptor other than `AT_FDCWD`.** There are no directory descriptors to name yet.
-- **An open mode this emulator does not implement**, named by its bits: `O_DIRECTORY` and the rest
-  of the `O_*` space are refused rather than silently ignored, because a guest that asked for a
-  directory and got a file has been lied to.
+- **An open mode this emulator does not implement**, named by its bits: `O_PATH` and the rest of the
+  `O_*` space are refused rather than silently ignored, because a guest that asked for one thing and
+  got another has been lied to.
 
 A path that is inside the root and does not exist is a different thing: that is a true `ENOENT`,
 answered as a kernel answers it, and the host's own refusals (`EACCES`, `EISDIR`) come back as the
@@ -73,8 +97,9 @@ the bytes in the host file, which are two places a wrong answer would show.
 
 ## What this milestone does not claim
 
-- No directories: no `mkdirat`, no `getdents64`, no `chdir`, and `fstat` of a directory is not
-  reached because a directory cannot be opened.
+- No `chdir`: a guest's working directory is the root, and a path is resolved against the root
+  whether or not it starts with `/`.
+- No `unlinkat`, `renameat`, `rmdir` or `symlinkat`: they are refused by number as before.
 - No pipes, sockets, or devices beyond `/dev/null`. `ioctl` still answers `ENOTTY` for everything.
 - No permissions or ownership: `fstat` reports `-1` for user and group, as it did for the streams,
   and the host's own permissions are what decide an open.

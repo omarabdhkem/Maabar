@@ -31,9 +31,10 @@ image's first svc.
 --diverge replays the last body the run entered on both the translated path and
 the reference interpreter and reports the first instruction where they differ.
 --root gives the guest a directory: an openat of a path under it opens the host
-file, and a path that would leave it - through .., or through a link - is refused
-by name. Without --root the guest has no files at all: its three streams and
-/dev/null, and a refusal for everything else.";
+file, O_DIRECTORY opens a listing for getdents64, and a path that would leave the
+root - through .., or through a link - is refused by name. Without --root the
+guest has no files at all: its three streams and /dev/null, and a refusal for
+everything else.";
 
 enum Argument {
     Value(u64),
