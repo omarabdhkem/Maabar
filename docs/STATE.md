@@ -1,3 +1,69 @@
+# State, 29 December 2026, 03:30 EET
+
+Where the repository is, what closed, and what is open. Read this section before the rest: the
+document below it is the history of one night and several of its sections are superseded - the ones
+that say the image does not print, that there is no `qemu-aarch64` here, that `openat` is `ENOENT`
+for every path, and that the third gate line is read by hand. Each of those is now false, and the
+section that says otherwise is kept for its evidence rather than its conclusion.
+
+## Where the work is
+
+`main` is still `2cf1b27`. The night's work is on the branch that was `map-interior-entries` at
+`880d926`, with two commits on top; nothing merged, nothing tagged.
+
+- `268fe0f` golden: the third gate line is a test. `the_record_is_what_a_kernel_still_does` runs the
+  kernel implementation the ground truth names and compares what it does with what the record
+  claims, so a record that has drifted from a kernel is red there and nowhere else. The ground truth
+  now carries the image's SHA-256 and the kernel's own `--version` line, and both are checked.
+- `724b4ee` syscall: `PROT_NONE` is enforced. The page is taken out of the engine's memory, which is
+  the only way to make an access fault at the guest's own address, and its bytes are kept so a page
+  protected and protected back still holds what the guest wrote.
+
+117 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present.
+
+## The gate, as it stands
+
+All three lines are automated and they answer different questions:
+
+1. our run against our record - consistency, `the_real_image_still_does_what_its_record_says`;
+2. our run against the kernel's recorded answer - correctness as far as a file can carry it,
+   `the_real_image_matches_what_a_kernel_does`;
+3. the record against a kernel that is running - `the_record_is_what_a_kernel_still_does`.
+
+Each was shown to fail before it was believed. Line 3, against a stand-in kernel that writes
+`hello 27`: red, while lines 1 and 2 stayed green - which is the state this tree was in for hours.
+Against a kernel reporting 7.1.0: red, naming both versions. With the image present and no kernel
+found: red, rather than a skip, because a check that quietly stops happening is the failure this
+line exists to catch.
+
+## The image, and the recipe that reproduces it
+
+`docs/IMAGE.md` carried a recipe that builds a different image (5,130,672 bytes, `hello from
+aarch64`). It now carries the one that reproduces the recorded image: 5,130,736 bytes, SHA-256
+`6e0d1975b8304e80e39b5e2c3991090225f1bb290ec27b4b540138e0bf0f400d`, `hello 55`, exit 3 from
+`qemu-aarch64` 7.2.0. A number belongs to the head it was measured on, and for this image that
+includes the bytes of the image itself.
+
+## `PROT_NONE`, and what is still not enforced
+
+A guest that maps a page no-access and stores into it now faults at the store's address. At
+`880d926` the same fixture ran to its own exit, status 7, with the store landing: the silent
+corruption the guard-page case is made of. `mmap` with `PROT_NONE` reserves without mapping,
+`mprotect` moves a range either way, and `munmap` frees a reserved page.
+
+Not enforced: read against write against execute. The engine's guest memory is one byte region per
+mapping with no page protection, so a page that may be read but not written is a page the engine
+will write. That needs a permission check on every access, which is the engine's to add.
+
+## Still open
+
+- The reference interpreter cannot compile the image (`0x9e660008`, an FP move, at code offset 12),
+  so the backend differential stays closed and `qemu-aarch64` is the oracle.
+- `mapping_top` only moves down, so an address freed by `munmap` is not reused.
+- The `map-interior-entries` work and this branch are unmerged; the pin is still the engine commit
+  `main` names, and moving it is the owner's call.
+
 # State, 28 December 2026, 13:48 EET
 
 Where this repository is, what is waiting, and what the next person should do first. Written during
