@@ -544,21 +544,9 @@ fn run_one_image(
         runtime.arm_snapshots();
     }
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
+    let sp = space.stack_pointer();
     let mut registers = [0u64; 31];
     registers[..arguments.len()].copy_from_slice(&arguments);
-    let mut context = GuestContext {
-        registers,
-        sp: space.stack_pointer(),
-        flags: 0,
-        fault: 0,
-        memory: space.memory_mut(),
-        steps: MAX_EXECUTION_STEPS as u64,
-        thread_pointer,
-        exception: 0,
-        exception_pc: 0,
-        fault_address: 0,
-        fault_address_valid: 0,
-    };
     let layout = space.layout();
     let image_end = layout
         .regions
@@ -569,6 +557,71 @@ fn run_one_image(
         .unwrap_or(layout.stack_base);
     let mapping_top = layout.tls.map_or(layout.guard_base, |tls| tls.base);
     process.reset_for_image(image_end, mapping_top);
+    run_loop(
+        image,
+        &bodies,
+        entry,
+        entry_address,
+        arguments,
+        &mut space,
+        process,
+        &mut runtime,
+        registers,
+        sp,
+        0,
+        thread_pointer,
+        diverge,
+        peeks,
+        &segments,
+        trace.is_some(),
+    )
+}
+
+/// The loop itself: enter the engine, answer what it stops on, and repeat until
+/// the image ends or asks for another one.
+///
+/// It is a function of its own because more than one process runs through it: a
+/// forked child's address space and process are not built from an image the way
+/// the first one is, and they still run this loop. Everything here is the state the
+/// loop carries - the entry point, the counters, the log, the last fault - and the
+/// only things it needs from outside are the image it attributes calls against, the
+/// code it names, and the memory and process it runs on.
+///
+/// # Errors
+///
+/// As [`run_image`].
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    image: &Image,
+    bodies: &[FunctionBody],
+    entry: String,
+    entry_address: u64,
+    arguments: [u64; 6],
+    space: &mut AddressSpace,
+    process: &mut syscall::Process,
+    runtime: &mut TranslationRuntime,
+    registers: [u64; 31],
+    sp: u64,
+    flags: u64,
+    thread_pointer: u64,
+    diverge: bool,
+    peeks: &[u64],
+    segments: &[Segment],
+    traced: bool,
+) -> Result<Step, MaabarError> {
+    let mut context = GuestContext {
+        registers,
+        sp,
+        flags,
+        fault: 0,
+        memory: space.memory_mut(),
+        steps: MAX_EXECUTION_STEPS as u64,
+        thread_pointer,
+        exception: 0,
+        exception_pc: 0,
+        fault_address: 0,
+        fault_address_valid: 0,
+    };
     // Where the next entry happens: the image's entry point, then the
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
@@ -621,7 +674,7 @@ fn run_one_image(
                     None
                 };
                 let site =
-                    attribute_exception(&bodies, ExceptionKind::SupervisorCall, immediate, located);
+                    attribute_exception(bodies, ExceptionKind::SupervisorCall, immediate, located);
                 let arguments = arguments_of(&context);
                 let registers_before = context.registers;
                 // The watched register's writes since the last supervisor call, kept
@@ -753,7 +806,7 @@ fn run_one_image(
             Fault::Breakpoint | Fault::Halt => {
                 let kind = exception_kind(fault).expect("the two exception faults");
                 exception = Some(attribute_exception(
-                    &bodies,
+                    bodies,
                     kind,
                     context.exception as u16,
                     None,
@@ -771,7 +824,7 @@ fn run_one_image(
                         if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
                             eprintln!("refusal during the chain entered at 0x{entry_point:x}");
                         }
-                        let refusal = attribute(&segments, &bodies, entry_point, &error);
+                        let refusal = attribute(segments, bodies, entry_point, &error);
                         MaabarError::Refused {
                             refusal: Box::new(refusal),
                             bodies: bodies.len(),
@@ -815,7 +868,7 @@ fn run_one_image(
             let mut entry = snapshot.clone();
             let mut found = None;
             for _ in 0..DIVERGENCE_HOPS {
-                let Some(code) = code_at(&bodies, entry.pc) else {
+                let Some(code) = code_at(bodies, entry.pc) else {
                     break;
                 };
                 found = runtime
@@ -907,7 +960,7 @@ fn run_one_image(
         .iter()
         .map(|&address| (address, space.memory().read_u64(address).ok()))
         .collect();
-    let trace = if trace.is_some() {
+    let trace = if traced {
         runtime.trace_entries()
     } else {
         Vec::new()
