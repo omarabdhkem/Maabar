@@ -30,8 +30,8 @@ The slices, in the order they landed:
 - execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
   outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
 
-155 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present. `scripts/test-census.sh` prints `155 test(s), all in the census`.
+156 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present. `scripts/test-census.sh` prints `156 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -153,6 +153,14 @@ with `argc`, so a run that execs it reads back both the word the guest passed an
 by a relative path, so the directory the process carries is checked rather than assumed. Red runs:
 ignoring the vectors fails the `argv` test and leaves the directory test green; resetting the
 directory on the exchange fails the directory test and leaves the `argv` one green.
+
+The exec path shares `argv[0]`'s string when the two are the same bytes, which is what a kernel does
+with those two pointers and which is why the golden record did not move: the block of an image the
+emulator starts is byte for byte what it was, and the first draft, which gave the path a string of its
+own, moved the guest's stack block by eight bytes and turned the record red. The record is the oracle
+and it does not get rewritten to accommodate a change that had no business touching it. A test pins
+both cases - one string when the bytes are equal, two when they are not - and fails when the sharing
+is removed.
 
 Not done, and named in `docs/MILESTONE-13.md`: `O_CLOEXEC`, which is accepted and ignored today and
 now has something to be honoured across (step 5).

@@ -77,8 +77,8 @@ fn the_stack_is_mapped_where_the_layout_says_and_the_page_below_it_is_not() {
     );
     assert_eq!(
         block.end,
-        block.address + 0x100,
-        "the block's own end, which the auxiliary vector sized"
+        block.address + 0xf8,
+        "the block's own end: four words, twelve auxiliary pairs, the name the vector points at, and the random bytes, with the strings on eight-byte boundaries"
     );
     assert!(
         layout.is_mapped(block.end),
@@ -410,6 +410,108 @@ fn a_target_only_a_branch_from_another_body_reaches_is_emitted() {
     let run = run_image(&image, None, [0; 6]).expect("run");
     assert_eq!(run.exit, Some(5), "the branch reached its target");
     assert_eq!(run.syscalls, 1, "the exit, and nothing before it");
+}
+
+/// One byte of the guest's memory, as the loader wrote it.
+fn byte(space: &AddressSpace, address: u64) -> u8 {
+    space
+        .memory()
+        .regions()
+        .find(|(base, bytes)| address >= *base && address < base + bytes.len() as u64)
+        .map(|(base, bytes)| bytes[(address - base) as usize])
+        .unwrap_or_else(|| panic!("0x{address:x} is not mapped"))
+}
+
+/// Eight bytes of the guest's memory, little-endian.
+fn word(space: &AddressSpace, address: u64) -> u64 {
+    let mut bytes = [0u8; 8];
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        *slot = byte(space, address + index as u64);
+    }
+    u64::from_le_bytes(bytes)
+}
+
+/// The string at `address`, up to its NUL.
+fn text(space: &AddressSpace, address: u64) -> String {
+    let mut bytes = Vec::new();
+    for offset in 0..256u64 {
+        let value = byte(space, address + offset);
+        if value == 0 {
+            break;
+        }
+        bytes.push(value);
+    }
+    String::from_utf8(bytes).expect("utf8")
+}
+
+/// The value of one auxiliary vector entry, or zero when it is not there.
+fn auxv_value(space: &AddressSpace, auxv: u64, kind: u64) -> u64 {
+    for index in 0..32u64 {
+        let at = auxv + index * 16;
+        let entry = word(space, at);
+        if entry == 0 {
+            break;
+        }
+        if entry == kind {
+            return word(space, at + 8);
+        }
+    }
+    0
+}
+
+#[test]
+fn the_exec_path_shares_argv0s_string_only_when_the_bytes_are_the_same() {
+    // A kernel points `AT_EXECFN` and `argv[0]` at one string when they are the
+    // same bytes, and this does too. The first case is the one that matters for the
+    // record: the block of an image the emulator starts must not move because a
+    // second image now carries a path of its own.
+    let image = image("exit_status");
+    let space_with = |execfn: &str| {
+        AddressSpace::from_image_with_arguments(
+            &image,
+            &[b"/second".to_vec(), b"carried".to_vec()],
+            &[b"K=V".to_vec()],
+            execfn,
+        )
+        .expect("space")
+    };
+
+    let space = space_with("/second");
+    let block = space.layout().entry_block.as_ref().expect("a block");
+    assert_eq!(
+        word(&space, block.address),
+        2,
+        "argc is how many words came"
+    );
+    let argv0 = word(&space, block.address + 8);
+    let argv1 = word(&space, block.address + 16);
+    assert_eq!(word(&space, block.address + 24), 0, "the argv terminator");
+    let envp0 = word(&space, block.address + 32);
+    assert_eq!(word(&space, block.address + 40), 0, "the envp terminator");
+    assert_eq!(text(&space, argv0), "/second");
+    assert_eq!(text(&space, argv1), "carried");
+    assert_eq!(text(&space, envp0), "K=V");
+    assert_eq!(
+        auxv_value(&space, block.auxv, 31),
+        argv0,
+        "AT_EXECFN is the same string as argv[0], not a copy of it"
+    );
+    assert_eq!(block.argv0, argv0);
+
+    // A path the guest did not repeat in `argv[0]` gets a string of its own, and the
+    // guest's own word is left as it was.
+    let space = space_with("/other");
+    let block = space.layout().entry_block.as_ref().expect("a block");
+    let argv0 = word(&space, block.address + 8);
+    let execfn = auxv_value(&space, block.auxv, 31);
+    assert_ne!(execfn, argv0, "two strings, two pointers");
+    assert_eq!(
+        text(&space, argv0),
+        "/second",
+        "the guest's word is untouched"
+    );
+    assert_eq!(text(&space, execfn), "/other");
+    assert_eq!(block.name, "/other", "and the block is named by the path");
 }
 
 #[test]

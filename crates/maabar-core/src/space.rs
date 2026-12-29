@@ -456,8 +456,19 @@ fn build_entry_block(
         envp_pointers.push(cursor);
         cursor = aligned(cursor + string.len() as u64 + 1);
     }
-    let name = cursor;
-    cursor = aligned(cursor + execfn.len() as u64 + 1);
+    // The exec path and `argv[0]` are the same bytes for an image the emulator
+    // starts, and for a guest that execs its own name. A kernel shares one string
+    // between the two pointers when they are equal, and this does too: it keeps the
+    // block of the image the emulator starts byte for byte what it was, so the
+    // record of the real image does not move for a change made for a second image.
+    let name = match argv.first() {
+        Some(first) if first.as_slice() == execfn.as_bytes() => argv_pointers[0],
+        _ => {
+            let at = cursor;
+            cursor = aligned(cursor + execfn.len() as u64 + 1);
+            at
+        }
+    };
     let random = cursor;
     let end = random + ENTRY_RANDOM_SIZE;
     if end > address + ENTRY_REGION_SIZE {
