@@ -1,0 +1,71 @@
+# Milestone 14: fork and wait, planned
+
+**Planned 29 December 2026. No code for it is in the tree.**
+
+The decision is made (`docs/OPEN-QUESTIONS.md`, section 4): a guest may fork. The child gets a copy of
+the address space, the descriptor table, the root and the working directory; the parent gets the
+child's pid and the child gets 0; `wait` goes with `fork`, because a fork nobody waits for leaves a
+zombie and that is not a state this emulator should be able to reach. Signals stay as they are -
+accepted and ignored - and are a documented limit rather than part of this.
+
+## What a fork means in an emulator with one thread
+
+A kernel's `fork` makes two processes that run at once. This emulator has one thread of execution, so
+a child cannot run while its parent does. It runs when the parent waits for it, or after the parent
+exits, which is the shape of almost every program that forks: fork, work, wait. That is worth stating
+in the code and in the state document rather than leaving it to be discovered, because a program that
+expects its child to run alongside it will behave differently here, and the difference should be
+readable rather than mysterious.
+
+## The two questions the plan settles
+
+**Memory: a copy, not copy-on-write.** Each fork copies every mapped region - the image's segments, the
+heap, the stack, the argument block, the anonymous mappings - into a fresh address space. It is honest
+and simple and it can be measured: for the real image in `probe/` that is a few megabytes per fork,
+which is nothing at this scale. Copy-on-write would be a claim about the address space this emulator
+has not made yet, and the engine's memory is a list of regions rather than pages with a shared
+reference count, so the claim would have to be built first.
+
+**Descriptors: the table is copied and the objects are shared.** A kernel copies the descriptor table
+and shares the *file descriptions* behind it, so a parent and child writing to one pipe write to one
+pipe, and a read in the child moves the offset the parent sees. Copying the objects too would be
+simpler by one refactor and wrong in the way that matters most: a pipe that does not connect is not a
+fork a program can use. So the files, directories and pipes move behind `Rc<RefCell<..>>`, and a
+descriptor is a tag into a table of shared objects. That is a mechanical change to the places that
+read and write them, and it is its own step so it can be green on its own.
+
+## The steps, in the order I would take them
+
+1. **`AddressSpace::duplicate`.** Every region's bytes copied into a new `GuestMemory`, the layout
+   copied with it, and the stack's own bytes written over the fresh stack the engine allocates. A pure
+   addition: every existing test and the golden record must stay green, and that is what says it
+   changed nothing. The test: the copy reads the same bytes at the same addresses, and a write to one
+   of them is not visible in the other.
+2. **Objects that can be two.** Files, directories and pipes behind `Rc<RefCell<..>>`, so a copied
+   descriptor table points at the same objects. Still no new call: the proof is a unit test with two
+   `Process` values made by `Process::forked()`, one pipe between them, a write through one and a read
+   through the other, and a file offset that moves for both.
+3. **`Answer::Fork`.** `clone` (220, which is also where `fork` lands in the asm-generic table) copies
+   the address space, the descriptors, the root and the working directory, queues the child, and
+   answers the parent with the child's pid while the child's own copy starts with 0. The run loop holds
+   a process list now rather than one process. First runnable proof: a fixture that forks, the child
+   exits 7, the parent exits 9, and the run reports 9 with the child's 7 reaped and visible.
+4. **`wait4`.** The parent blocks, the child runs to its exit, and the status lands in the guest's own
+   buffer; a child that has already exited waits as a zombie until it is reaped; a wait with no
+   children answers `ECHILD` and does not stop the run. The run ends when the last process has exited,
+   and the report says which one it was.
+5. **The edges, named.** A child that faults; a parent that exits before its child; a `fork` that
+   cannot allocate; `kill` and `tgkill` still refused by name; and the divergence test for anything
+   this model does not do that a kernel does.
+
+## What would make this the wrong plan
+
+If the engine grows threads, step 1's copy becomes a decision about sharing pages rather than a
+decision about regions, and step 3's single-threaded scheduling stops being the model. Nothing suggests
+it will: the engine is a translator with a code cache and no scheduler.
+
+## What is not in question
+
+The scope above is the owner's: a copy of the address space, the descriptor table, the root and the
+working directory, the pid to the parent and zero to the child, and `wait` with it. Signals stay
+accepted and ignored until they are asked about separately.

@@ -85,14 +85,21 @@ built, and `docs/MILESTONE-13.md` carries what is left of it.
 every number in this repository belong to a different engine, so it is not a decision to take in a
 commit message. It is asked here rather than assumed.
 
-## 4. fork, wait and signals: not asked, and refused in the meantime
+## 4. fork and wait: answered on 29 December 2026
 
-`clone`, `wait4`, `kill` and `tgkill` are refused by name, and `rt_sigaction`, `rt_sigprocmask` and
-`sigaltstack` are accepted and do nothing. That combination was honest while a run was one process with
-one image. It is no longer obviously honest: a process that can exec can plausibly ask to be two, and
-this repository should not decide that on its own.
+**The decision: a guest may fork, and wait goes with it.** The child gets a copy of the address space,
+the descriptor table, the root and the working directory; the parent gets the child's pid and the child
+gets 0; `wait` is part of the same decision, because a fork nobody waits for leaves a zombie and that is
+not a state this emulator should be able to reach. It is written down as a plan rather than as code:
+`docs/MILESTONE-14.md` carries the steps, the copy-not-copy-on-write choice and the descriptor
+question.
 
-Nothing here is designed, and nothing in the tree is written to make an answer easier to implement.
+**Signals are not part of it, and stay as they are:** `rt_sigaction`, `rt_sigprocmask` and
+`sigaltstack` are accepted and do nothing, `kill` and `tgkill` stay refused by name, and a write to a
+pipe nobody reads answers `EPIPE` rather than raising `SIGPIPE`. That is a documented limit rather than
+a decision nobody has made.
+
+The rest of this section is kept as the question it was, because it is the shape the answer took.
 
 The questions that settle it, each answerable in a line:
 
