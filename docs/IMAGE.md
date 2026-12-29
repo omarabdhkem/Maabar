@@ -5,10 +5,19 @@ What the emulator is being measured against is a static AArch64 musl binary: `he
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
-printf 'fn main(){println!("hello from aarch64");}\n' > hello.rs
-rustc --target aarch64-unknown-linux-musl -C target-feature=+crt-static \
-      -C linker=rust-lld -C link-arg=-static hello.rs -o hello_aarch64
+cat > hello.rs <<'RS'
+fn main() { let v: u64 = (1..=10).sum(); println!("hello {v}"); std::process::exit(3); }
+RS
+rustc --target aarch64-unknown-linux-musl -C linker=rust-lld -C opt-level=1 hello.rs -o hello_aarch64
 ```
+
+SHA-256 `6e0d1975b8304e80e39b5e2c3991090225f1bb290ec27b4b540138e0bf0f400d`. That recipe is what
+reproduces the image every number in this document was measured on: the same size, the same hash,
+and `hello 55` from a kernel. An earlier version of this section gave a different program
+(`println!("hello from aarch64")`, no `opt-level`), which builds a 5,130,672-byte image that prints
+different bytes - it is recorded here because a recipe that does not reproduce the image is a
+number without a head. The `golden` test `the_record_is_what_a_kernel_still_does` checks the hash
+against the ground-truth record, so a rebuilt image is reported as a different image.
 
 It is not in this repository because it is five megabytes of somebody else's libc. Everything below
 is read out of the file itself - its symbol table, its words and the census - not from memory of what

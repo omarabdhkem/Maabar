@@ -29,6 +29,12 @@ pub const EINVAL: u64 = 22;
 pub const ENOTTY: u64 = 25;
 pub const ESPIPE: u64 = 29;
 
+/// The protection bits `mmap` and `mprotect` take.
+pub const PROT_NONE: u64 = 0;
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+
 /// One call the emulator knows by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Call {
@@ -245,6 +251,8 @@ pub struct Process {
     pub descriptors: FileDescriptors,
     /// What the guest has written so far.
     pub io: StandardIo,
+    /// Pages the guest made inaccessible, and the bytes they held.
+    pub inaccessible: Inaccessible,
     /// First address of the heap.
     heap_start: u64,
     /// The current program break: the first byte past the heap.
@@ -264,6 +272,7 @@ impl Process {
         Self {
             descriptors: FileDescriptors::standard(),
             io: StandardIo::default(),
+            inaccessible: Inaccessible::default(),
             heap_start,
             heap_end: heap_start,
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
@@ -281,6 +290,75 @@ impl Process {
     #[must_use]
     pub fn heap_end(&self) -> u64 {
         self.heap_end
+    }
+}
+
+/// Pages the guest has made inaccessible, and the bytes they held.
+///
+/// The engine's guest memory is a plain byte region with no page protection, so
+/// a page it holds cannot refuse a store. The only way to make an access fault
+/// is to take the page out of it: the address becomes a hole, and the engine
+/// faults at the guest's own load or store with the guest's own address, which
+/// is what a kernel does with a guard page.
+///
+/// The bytes are kept, because a page protected and unprotected again still
+/// holds what the guest wrote. They are the guest's memory, held out of the
+/// engine while the page is inaccessible, not a copy for the emulator's use.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Inaccessible {
+    pages: Vec<ReservedPage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReservedPage {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl Inaccessible {
+    /// Whether the page at `base` is one this process reserved.
+    #[must_use]
+    pub fn contains(&self, base: u64) -> bool {
+        self.pages.iter().any(|page| page.base == base)
+    }
+
+    /// How many pages are reserved.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Whether nothing is reserved.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Reserve `length` bytes from `base`, holding zeros: what an `mmap` with
+    /// `PROT_NONE` leaves behind, since a fresh anonymous page holds zeros.
+    fn reserve(&mut self, base: u64, length: u64) {
+        let mut page = base;
+        while page < base + length {
+            self.insert(page, vec![0; PAGE_SIZE as usize]);
+            page += PAGE_SIZE;
+        }
+    }
+
+    /// Reserve the page at `base`, holding `bytes`.
+    fn insert(&mut self, base: u64, bytes: Vec<u8>) {
+        match self.pages.binary_search_by_key(&base, |page| page.base) {
+            Ok(index) => self.pages[index].bytes = bytes,
+            Err(index) => self.pages.insert(index, ReservedPage { base, bytes }),
+        }
+    }
+
+    /// Forget the page at `base`, and hand back the bytes it held.
+    fn take(&mut self, base: u64) -> Option<Vec<u8>> {
+        let index = self
+            .pages
+            .binary_search_by_key(&base, |page| page.base)
+            .ok()?;
+        Some(self.pages.remove(index).bytes)
     }
 }
 
@@ -345,8 +423,8 @@ pub fn answer(
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         96 => Ok(Answer::Return(1)),
         222 => Ok(Answer::Return(mmap(arguments, memory, process))),
-        215 => Ok(Answer::Return(munmap(arguments, memory))),
-        226 => Ok(Answer::Return(0)),
+        215 => Ok(Answer::Return(munmap(arguments, memory, process))),
+        226 => Ok(Answer::Return(mprotect(arguments, memory, process))),
         132 | 134 => Ok(Answer::Return(0)),
         278 => Ok(Answer::Return(getrandom(arguments, memory))),
         _ => unanswered,
@@ -1074,10 +1152,18 @@ fn brk(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) ->
 /// Only `MAP_PRIVATE | MAP_ANONYMOUS` is answered, and it is answered by mapping
 /// zeroed pages below the thread block. A file-backed mapping is refused rather
 /// than faked, because a guest that maps a file expects its contents.
+///
+/// `PROT_NONE` is the one protection bit that is enforced, and it is enforced by
+/// not mapping the range at all. The engine's guest memory is a plain byte
+/// region, so a page it holds cannot refuse a store; the only way to make an
+/// access fault at the guest's own address is to leave a hole, and that is what
+/// a kernel does with a page nobody may touch. The range is remembered as a
+/// reservation, so a later `mprotect` or `munmap` sees what the guest asked for
+/// rather than a hole that was never anybody's.
 fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
     const MAP_ANONYMOUS: u64 = 0x20;
     const MAP_FIXED: u64 = 0x10;
-    let (hint, length, _protection, flags, _fd, offset) = (
+    let (hint, length, protection, flags, _fd, offset) = (
         arguments[0],
         arguments[1],
         arguments[2],
@@ -1105,30 +1191,42 @@ fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
     // is doing something a kernel allows. Without it the address is only a hint,
     // so a mapping that will not fit there falls back to an address that will.
     let fixed = flags & MAP_FIXED != 0;
-    let mut pages = vec![0u8; length as usize];
     if fixed {
         let mut page = address;
         while page < address + length {
             let _ = memory.unmap(page, PAGE_SIZE as usize);
+            process.inaccessible.take(page);
             page += PAGE_SIZE;
         }
-    } else if memory
-        .map_region(address, std::mem::take(&mut pages))
+    }
+    if protection & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+        process.inaccessible.reserve(address, length);
+        if address == process.mapping_top.saturating_sub(length) {
+            process.mapping_top = address;
+        }
+        return address;
+    }
+    if memory
+        .map_region(address, vec![0u8; length as usize])
         .is_err()
     {
+        if fixed {
+            return negated(ENOMEM);
+        }
         let Some(fallback) = process.mapping_top.checked_sub(length) else {
             return negated(ENOMEM);
         };
-        if fallback < process.heap_start || memory.map_region(fallback, pages).is_err() {
+        if fallback < process.heap_start
+            || memory
+                .map_region(fallback, vec![0u8; length as usize])
+                .is_err()
+        {
             return negated(ENOMEM);
         }
         if fallback == process.mapping_top.saturating_sub(length) {
             process.mapping_top = fallback;
         }
         return fallback;
-    }
-    if fixed && memory.map_region(address, pages).is_err() {
-        return negated(ENOMEM);
     }
     if address == process.mapping_top.saturating_sub(length) {
         process.mapping_top = address;
@@ -1148,7 +1246,11 @@ fn mmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
 /// Linux answers for both. A range that is not fully mapped is `EINVAL` as well:
 /// the engine refuses it with the memory unchanged, and answering anything else
 /// would tell the guest a hole exists where none does.
-fn munmap(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+///
+/// A page the guest reserved with `PROT_NONE` is one the engine never held, and
+/// freeing it still succeeds: a guard page has to be freeable, or a thread that
+/// reserved one could never tear its own stack down.
+fn munmap(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
     let (address, length) = (arguments[0], arguments[1]);
     if length == 0 || address % PAGE_SIZE != 0 {
         return negated(EINVAL);
@@ -1156,10 +1258,152 @@ fn munmap(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
     let Ok(length) = usize::try_from(length.div_ceil(PAGE_SIZE) * PAGE_SIZE) else {
         return negated(EINVAL);
     };
-    match memory.unmap(address, length) {
-        Ok(()) => 0,
-        Err(_) => negated(EINVAL),
+    let end = address + length as u64;
+    // Every page has to be one the process owns before anything is freed: a
+    // partial answer would leave the address space in a state the guest never
+    // asked for.
+    let mut page = address;
+    let mut reserved = false;
+    while page < end {
+        if process.inaccessible.contains(page) {
+            reserved = true;
+        } else if !mapped_page(memory, page) {
+            return negated(EINVAL);
+        }
+        page += PAGE_SIZE;
     }
+    if !reserved {
+        return match memory.unmap(address, length) {
+            Ok(()) => 0,
+            Err(_) => negated(EINVAL),
+        };
+    }
+    let mut page = address;
+    while page < end {
+        if process.inaccessible.take(page).is_none() {
+            let _ = memory.unmap(page, PAGE_SIZE as usize);
+        }
+        page += PAGE_SIZE;
+    }
+    0
+}
+
+/// `mprotect(address, length, protection)`: `PROT_NONE` is enforced, and the
+/// other bits are not.
+///
+/// A guest that protects a page no-access and expects a fault now gets one at
+/// the address of its own access, which is the case that bites: a guard page
+/// below a stack that overflows used to be scribbled on silently, and the damage
+/// showed up hours later as a corrupted value rather than as a fault in the
+/// right place.
+///
+/// What is not enforced is the difference between read, write and execute. The
+/// engine's guest memory is one byte region per mapping with no page
+/// protection, so a page that may be read but not written is a page the engine
+/// will write. Saying so is the honest thing: a guest that relies on a read-only
+/// page staying read-only is relying on something this emulator does not do.
+fn mprotect(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    let (address, length, protection) = (arguments[0], arguments[1], arguments[2]);
+    if address % PAGE_SIZE != 0 {
+        return negated(EINVAL);
+    }
+    if length == 0 {
+        return 0;
+    }
+    let Ok(length) = usize::try_from(length.div_ceil(PAGE_SIZE) * PAGE_SIZE) else {
+        return negated(EINVAL);
+    };
+    let length = length as u64;
+    let result = if protection & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+        make_inaccessible(memory, process, address, length)
+    } else {
+        make_accessible(memory, process, address, length)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(errno) => negated(errno),
+    }
+}
+
+/// Whether the engine holds the whole page at `base`.
+fn mapped_page(memory: &GuestMemory, base: u64) -> bool {
+    read_page(memory, base).is_some()
+}
+
+/// The bytes of one page, when the engine holds all of them.
+fn read_page(memory: &GuestMemory, base: u64) -> Option<Vec<u8>> {
+    let mut page = vec![0u8; PAGE_SIZE as usize];
+    let mut covered = 0u64;
+    for (region_base, region) in memory.regions() {
+        let region_end = region_base + region.len() as u64;
+        if region_end <= base || region_base >= base + PAGE_SIZE {
+            continue;
+        }
+        let from = region_base.max(base);
+        let to = region_end.min(base + PAGE_SIZE);
+        let at = (from - base) as usize;
+        let start = (from - region_base) as usize;
+        let count = (to - from) as usize;
+        page[at..at + count].copy_from_slice(&region[start..start + count]);
+        covered += count as u64;
+    }
+    (covered == PAGE_SIZE).then_some(page)
+}
+
+/// Take the pages of `[base, base + length)` out of the guest's address space,
+/// keeping what they held.
+fn make_inaccessible(
+    memory: &mut GuestMemory,
+    process: &mut Process,
+    base: u64,
+    length: u64,
+) -> Result<(), u64> {
+    // Every page has to be one the process owns before anything moves: a
+    // partial answer would leave the address space in a state the guest never
+    // asked for.
+    let mut page = base;
+    while page < base + length {
+        if !process.inaccessible.contains(page) && read_page(memory, page).is_none() {
+            return Err(ENOMEM);
+        }
+        page += PAGE_SIZE;
+    }
+    let mut page = base;
+    while page < base + length {
+        if !process.inaccessible.contains(page) {
+            let bytes = read_page(memory, page).expect("checked above");
+            let _ = memory.unmap(page, PAGE_SIZE as usize);
+            process.inaccessible.insert(page, bytes);
+        }
+        page += PAGE_SIZE;
+    }
+    Ok(())
+}
+
+/// Put the pages of `[base, base + length)` back, holding what they held.
+fn make_accessible(
+    memory: &mut GuestMemory,
+    process: &mut Process,
+    base: u64,
+    length: u64,
+) -> Result<(), u64> {
+    let mut page = base;
+    while page < base + length {
+        if !process.inaccessible.contains(page) && read_page(memory, page).is_none() {
+            return Err(ENOMEM);
+        }
+        page += PAGE_SIZE;
+    }
+    let mut page = base;
+    while page < base + length {
+        if let Some(bytes) = process.inaccessible.take(page)
+            && memory.map_region(page, bytes).is_err()
+        {
+            return Err(ENOMEM);
+        }
+        page += PAGE_SIZE;
+    }
+    Ok(())
 }
 
 /// The seed `getrandom` starts its stream from.
@@ -1256,6 +1500,140 @@ mod tests {
         // The image ends one byte into the region, so the heap starts at the
         // next page, and an anonymous mapping grows down from 0x8000.
         (memory, Process::new(0x1001, 0x8000))
+    }
+
+    /// A memory with one whole page at `0x1000`, so a protection change has a
+    /// page to work on rather than a region that ends in the middle of one.
+    fn page() -> (GuestMemory, Process) {
+        let mut memory = GuestMemory::new().expect("memory");
+        memory
+            .map_region(0x1000, vec![0x11; PAGE_SIZE as usize])
+            .expect("region");
+        (memory, Process::new(0x2000, 0x8000))
+    }
+
+    #[test]
+    fn a_page_protected_none_leaves_the_address_space_and_takes_its_bytes_with_it() {
+        let (mut memory, mut process) = page();
+        // Something the guest wrote, so the round trip has a value to lose.
+        assert_eq!(
+            answer(64, &[1, 0x1000, 2, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(2))
+        );
+        assert_eq!(process.io.out, &[0x11, 0x11]);
+
+        assert_eq!(
+            answer(
+                226,
+                &[0x1000, PAGE_SIZE, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "mprotect(PROT_NONE) succeeded"
+        );
+        assert_eq!(process.inaccessible.len(), 1, "one page is reserved");
+        assert!(
+            read_page(&memory, 0x1000).is_none(),
+            "the engine no longer holds the page"
+        );
+        // A call that reads the guest's memory sees the hole, which is EFAULT.
+        assert_eq!(
+            answer(64, &[1, 0x1000, 2, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EFAULT))),
+            "a buffer in a protected page is not readable"
+        );
+        assert_eq!(process.io.out, &[0x11, 0x11], "and nothing was written");
+
+        assert_eq!(
+            answer(
+                226,
+                &[0x1000, PAGE_SIZE, 3, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "mprotect(PROT_READ|PROT_WRITE) succeeded"
+        );
+        assert!(process.inaccessible.is_empty());
+        assert_eq!(
+            answer(64, &[1, 0x1000, 2, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(2))
+        );
+        assert_eq!(
+            process.io.out,
+            &[0x11, 0x11, 0x11, 0x11],
+            "the bytes the page held came back with it"
+        );
+    }
+
+    #[test]
+    fn a_protection_change_on_a_range_the_process_does_not_have_is_enomem() {
+        let (mut memory, mut process) = page();
+        for (address, length, protection) in [(0x5000, PAGE_SIZE, 0), (0x5000, PAGE_SIZE, 3)] {
+            assert_eq!(
+                answer(
+                    226,
+                    &[address, length, protection, 0, 0, 0],
+                    &mut memory,
+                    &mut process
+                ),
+                Ok(Answer::Return(negated(ENOMEM))),
+                "0x{address:x} with protection {protection} is not the process's to change"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unmapped_range_is_not_a_protection_change_either() {
+        let (mut memory, mut process) = page();
+        // 0x1000 is the process's, 0x2000 is the heap and holds nothing yet.
+        assert_eq!(
+            answer(
+                226,
+                &[0x2000, PAGE_SIZE, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ENOMEM)))
+        );
+    }
+
+    #[test]
+    fn an_mmap_protected_none_is_reserved_rather_than_mapped() {
+        let (mut memory, mut process) = page();
+        // mmap(NULL, 0x1000, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, 0, 0)
+        let mapped = answer(
+            222,
+            &[0, PAGE_SIZE, 0, 0x22, 0, 0],
+            &mut memory,
+            &mut process,
+        );
+        let Ok(Answer::Return(address)) = mapped else {
+            panic!("the mmap was not answered with an address: {mapped:?}");
+        };
+        assert!(
+            read_page(&memory, address).is_none(),
+            "a PROT_NONE mapping is not in the engine"
+        );
+        assert!(process.inaccessible.contains(address));
+        // Writing through it is EFAULT rather than a store, and the guest can
+        // still free it: a guard page has to be freeable.
+        assert_eq!(
+            answer(64, &[1, address, 1, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EFAULT)))
+        );
+        assert_eq!(
+            answer(
+                215,
+                &[address, PAGE_SIZE, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "munmap of a reserved page succeeds"
+        );
+        assert!(process.inaccessible.is_empty());
     }
 
     #[test]

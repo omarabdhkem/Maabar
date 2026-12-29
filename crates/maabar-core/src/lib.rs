@@ -35,4 +35,4 @@ pub use space::{
     AddressSpace, ENGINE_REGION_LIMIT, Layout, PAGE_SIZE, Region, RegionKind, STACK_SIZE, TlsBlock,
 };
 pub use state::GuestState;
-pub use syscall::{Answer, Call, FileDescriptors, StandardIo, Stream};
+pub use syscall::{Answer, Call, FileDescriptors, Inaccessible, StandardIo, Stream};
