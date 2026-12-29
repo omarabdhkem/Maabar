@@ -44,7 +44,11 @@ read and write them, and it is its own step so it can be green on its own.
    descriptor table points at the same objects. Still no new call: the proof is a unit test with two
    `Process` values made by `Process::forked()`, one pipe between them, a write through one and a read
    through the other, and a file offset that moves for both.
-3. **`Answer::Fork`.** `clone` (220, which is also where `fork` lands in the asm-generic table) copies
+3. **`Answer::Fork`.** Its first move is an extraction, the same shape as execve's step 1: the loop
+   body leaves `run_one_image` as `run_loop(image, bodies, entry, space, process, registers, runtime,
+   ...)`, so a child's duplicated address space and forked process can be run by the same code with its
+   own runtime over the same bodies. Nothing else changes in that move, and every test and the golden
+   record must stay green through it. Then `clone` (220, which is also where `fork` lands in the asm-generic table) copies
    the address space, the descriptors, the root and the working directory, queues the child, and
    answers the parent with the child's pid while the child's own copy starts with 0. The run loop holds
    a process list now rather than one process. First runnable proof: a fixture that forks, the child
