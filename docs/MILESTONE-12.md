@@ -64,11 +64,24 @@ writer open is `EAGAIN`; closing the writer turns it into end of file; closing t
 write into `EPIPE`; the wrong end is `EBADF`, which is a different answer; and the last end closed
 takes the pipe with it.
 
+## Blocking is a divergence, and it is a test
+
+"No blocking semantics" is not a line in a list of things not built: it is a difference in behaviour a
+program will meet. A kernel makes a read on an empty pipe with a writer open wait; this emulator
+returns `EAGAIN`, so a guest that expects to block gets a call that returns, and one that treats
+`EAGAIN` as an error fails in a way that looks like its own bug.
+
+That is the failure shape this project exists to avoid, so it is a test:
+`a_read_that_would_block_answers_eagain_and_that_is_a_divergence` in `maabar_core::syscall` asserts
+the `EAGAIN` on an empty pipe with a writer open and the `EAGAIN` on a write into a full one. When the
+emulator grows a second thread or a real wait, that test fails and has to be deleted on purpose,
+which is the same shape as the snapshot listing's test.
+
 ## Not claimed
 
 - No `fcntl(F_SETPIPE_SZ)`, and the capacity is the constant `PIPE_CAPACITY`, not something a guest
   can change.
 - No `splice`, `tee` or `vmsplice`.
-- No blocking semantics of any kind: every call that a kernel would wait in answers `EAGAIN` here,
-  and there is no wake-up, because there is no second thread to do the waking.
+- No blocking semantics of any kind, which is a divergence with a test rather than a line here: see
+  the section above. There is no wake-up, because there is no second thread to do the waking.
 - A pipe cannot cross an `exec`, because nothing here can.

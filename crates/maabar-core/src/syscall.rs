@@ -741,8 +741,63 @@ pub fn answer(
         226 => Ok(Answer::Return(mprotect(arguments, memory, process))),
         132 | 134 => Ok(Answer::Return(0)),
         278 => Ok(Answer::Return(getrandom(arguments, memory))),
-        _ => unanswered,
+        // Everything else is refused, and the refusal names the call when this
+        // emulator knows the name: a stop that says "fchmodat is not answered"
+        // sends the next reader to the right place, and one that says "unanswered
+        // syscall 53" sends them to a table.
+        _ => Err(Unanswered {
+            number,
+            detail: refusal_name(number)
+                .map(|name| format!("{name} is not answered by this emulator")),
+        }),
     }
+}
+
+/// The names of the calls this emulator refuses on purpose, so a stop can say
+/// which one it was.
+///
+/// A name here is not an answer: nothing in this list is implemented, and the
+/// numbers are the asm-generic table's. They are the calls a program on a file
+/// model asks for next - the link, permission and timestamp calls it would use to
+/// finish the model - plus the process calls that would need things this
+/// emulator does not have.
+fn refusal_name(number: u64) -> Option<&'static str> {
+    let name = match number {
+        36 => "symlinkat",
+        37 => "linkat",
+        53 => "fchmodat",
+        88 => "utimensat",
+        45 => "truncate",
+        52 => "fchmod",
+        54 => "fchownat",
+        55 => "fchown",
+        82 => "rename",
+        87 => "unlink",
+        43 => "statfs",
+        44 => "fstatfs",
+        67 => "pread64",
+        68 => "pwrite64",
+        69 => "preadv",
+        70 => "pwritev",
+        72 => "pselect6",
+        98 => "futex",
+        129 => "kill",
+        130 => "tgkill",
+        131 => "sigaltstack is answered, sigqueue is not",
+        139 => "rt_sigreturn",
+        220 => "clone",
+        221 => "execve",
+        260 => "wait4",
+        281 => "socket",
+        282 => "bind",
+        283 => "listen",
+        284 => "accept",
+        285 => "connect",
+        289 => "sendto",
+        291 => "recvfrom",
+        _ => return None,
+    };
+    Some(name)
 }
 
 /// The stream a descriptor writes to, or a negative errno.
@@ -3014,6 +3069,95 @@ mod tests {
         );
     }
 
+    /// The divergence the pipe answers carry, named as a divergence rather than
+    /// left in a not-claimed list.
+    ///
+    /// A kernel makes a read on an empty pipe with a writer open wait until
+    /// something is written. This emulator runs one thread, so it answers EAGAIN
+    /// instead: a guest that expects to block gets a call that returns, and one
+    /// that treats EAGAIN as "try again" is fine while one that treats it as an
+    /// error fails in a way that looks like its own bug. That is the failure shape
+    /// this project exists to avoid, so it is a test: when the emulator grows a
+    /// second thread or a real wait, this fails and has to be deleted on purpose.
+    #[test]
+    fn a_read_that_would_block_answers_eagain_and_that_is_a_divergence() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(59, &[0x1100, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let read_end = memory.read_width(0x1100, 4).expect("read end");
+        assert_eq!(
+            answer(
+                63,
+                &[read_end, 0x1200, 8, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EAGAIN))),
+            "a kernel would have waited here; this emulator returns EAGAIN instead"
+        );
+        // And a write into a pipe that is full answers the same way, for the same
+        // reason: the reader that would have drained it is the same thread.
+        let write_end = memory.read_width(0x1104, 4).expect("write end");
+        let full = vec![0u8; PIPE_CAPACITY];
+        memory
+            .map_region(0x1_0000, full.clone())
+            .expect("a 64 KiB buffer for the write");
+        assert_eq!(
+            answer(
+                64,
+                &[write_end, 0x1_0000, PIPE_CAPACITY as u64, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(PIPE_CAPACITY as u64))
+        );
+        assert!(write_guest(&mut memory, 0x1200, b"x"));
+        assert_eq!(
+            answer(
+                64,
+                &[write_end, 0x1200, 1, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EAGAIN))),
+            "a full pipe answers EAGAIN rather than waiting for a reader"
+        );
+    }
+
+    #[test]
+    fn a_call_this_emulator_refuses_says_which_call_it_was() {
+        let (mut memory, mut process) = page();
+        let refused = answer(53, &[0x1000, 0o644, 0, 0, 0, 0], &mut memory, &mut process)
+            .expect_err("fchmodat is not answered");
+        assert_eq!(refused.number, 53);
+        assert_eq!(
+            refused.detail.as_deref(),
+            Some("fchmodat is not answered by this emulator"),
+            "the stop names the call, so the next reader does not need a table"
+        );
+        // A number nobody knows still stops, and says only the number.
+        let unknown = answer(4000, &[0; 6], &mut memory, &mut process).expect_err("not answered");
+        assert_eq!(unknown.number, 4000);
+        assert_eq!(unknown.detail, None);
+    }
+
+    #[test]
+    fn a_known_call_this_emulator_refuses_names_itself_too() {
+        let (mut memory, mut process) = page();
+        for (number, name) in [(36, "symlinkat"), (53, "fchmodat"), (88, "utimensat")] {
+            let refused = answer(number, &[0; 6], &mut memory, &mut process)
+                .expect_err("these are refused on purpose");
+            assert_eq!(refused.number, number);
+            assert_eq!(
+                refused.detail.as_deref(),
+                Some(&*format!("{name} is not answered by this emulator")),
+                "the stop names the call"
+            );
+        }
+    }
+
     #[test]
     fn the_table_names_the_calls_it_answers() {
         assert_eq!(call(64).map(|call| call.name), Some("write"));
@@ -3327,9 +3471,9 @@ mod tests {
             answer(98, &[0; 6], &mut memory, &mut process),
             Err(Unanswered {
                 number: 98,
-                detail: None
+                detail: Some("futex is not answered by this emulator".to_owned())
             }),
-            "futex has no honest answer in a process with one thread"
+            "futex has no honest answer in a process with one thread, and the stop says which call it was"
         );
     }
     #[test]

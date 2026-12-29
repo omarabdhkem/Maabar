@@ -78,7 +78,12 @@ The real image's record is unchanged by all of it: 3552 steps, `hello 55`, exit 
 the code in `docs/MILESTONE-12.md`: a descriptor is a tag and the object lives in a table the process
 owns, so one pipe is one buffer with two tags on it and the end is part of the tag. A read that would
 wait answers `EAGAIN` - one thread, nobody to wake it - and a write to a pipe nobody can read answers
-`EPIPE` rather than raising a signal this emulator does not deliver.
+`EPIPE` rather than raising a signal this emulator does not deliver. Blocking is a divergence with a
+test that asserts it, the same shape as the snapshot listing's: `EAGAIN` is what a read that a kernel
+would wait in returns here.
+
+Calls this emulator refuses on purpose now name themselves in the stop: `fchmodat is not answered by
+this emulator` rather than `unanswered syscall 53`.
 
 ## Still open
 
