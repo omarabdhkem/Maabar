@@ -190,3 +190,36 @@ fn a_guest_makes_and_cleans_up_after_itself() {
         "the guest removed what it made and left what it did not"
     );
 }
+
+#[test]
+fn a_guest_sends_bytes_through_a_pipe_and_out_the_other_side() {
+    // pipe2, write, close the writer, read, write to standard output, close the
+    // reader. The close before the read is what makes this the shape a real
+    // program uses: an empty pipe with a writer still open answers EAGAIN here,
+    // because there is no other thread to wait for.
+    let image = Image::parse(&guest("pipe_round_trip")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.stdout, b"piped\n", "the bytes made the round trip");
+    assert_eq!(run.exit, Some(0));
+    assert_eq!(
+        run.syscalls, 7,
+        "pipe2, write, close, read, write, close, exit"
+    );
+    let descriptor = |run: &maabar_core::Run, call: u64| {
+        run.syscall_log
+            .iter()
+            .find(|record| record.number == call)
+            .map(|record| record.result)
+            .expect("the call was answered")
+    };
+    assert_eq!(descriptor(&run, 59), 0, "pipe2 answered 0");
+    // The two ends are the lowest two free slots, and the write went to the
+    // second of them: a pipe is two descriptors on one object.
+    let write_end = run
+        .syscall_log
+        .iter()
+        .find(|record| record.number == 64)
+        .map(|record| record.arguments[0])
+        .expect("the write was answered");
+    assert_eq!(write_end, 4, "the write end is the second slot");
+}

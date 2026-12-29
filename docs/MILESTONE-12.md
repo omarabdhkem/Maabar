@@ -53,6 +53,11 @@ rather than what a kernel would do if it had more than one thread.
 and `O_NONBLOCK` are accepted and ignored, the first because nothing is inherited, the second because
 every read that would block already answers `EAGAIN`.
 
+`guest/pipe_round_trip.rs` is the end-to-end shape: pipe2, write six bytes, close the writer, read
+them back, write them to standard output, close the reader - 45 steps, 7 calls, exit 0, six bytes out.
+The close before the read is deliberate: with the writer still open an empty read answers `EAGAIN`,
+so a fixture that read first would be testing the wrong path.
+
 The unit tests are the ones that matter here, because they can say what a run cannot: a pipe carries
 two bytes from one descriptor to the other and they arrive as written; a read on an empty pipe with a
 writer open is `EAGAIN`; closing the writer turns it into end of file; closing the reader turns a
