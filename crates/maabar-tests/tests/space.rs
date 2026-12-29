@@ -460,6 +460,51 @@ fn auxv_value(space: &AddressSpace, auxv: u64, kind: u64) -> u64 {
 }
 
 #[test]
+fn a_duplicated_space_holds_the_same_bytes_and_does_not_share_them() {
+    // A fork's child gets its own memory. The copy has to carry what the parent
+    // wrote - a copy that dropped it would be a fresh address space rather than a
+    // fork - and a store in one of them must not be visible in the other, which is
+    // what makes it a copy rather than a shared region.
+    let image = image("store_data");
+    let mut space = AddressSpace::from_image(&image).expect("space");
+    let at = space
+        .layout()
+        .entry_block
+        .as_ref()
+        .expect("a block")
+        .address;
+    space
+        .memory_mut()
+        .write_u64(at, 0x1122_3344_5566_7788)
+        .expect("write");
+
+    let mut copy = space.duplicate().expect("a copy");
+    assert_eq!(
+        word(&copy, at),
+        0x1122_3344_5566_7788,
+        "the copy carries the bytes"
+    );
+    assert_eq!(
+        copy.stack_pointer(),
+        space.stack_pointer(),
+        "and the stack pointer the parent had"
+    );
+    assert_eq!(
+        copy.layout(),
+        space.layout(),
+        "and the layout it was running in"
+    );
+
+    copy.memory_mut().write_u64(at, 0xdead_beef).expect("write");
+    assert_eq!(
+        word(&space, at),
+        0x1122_3344_5566_7788,
+        "the parent's bytes are its own"
+    );
+    assert_eq!(word(&copy, at), 0xdead_beef);
+}
+
+#[test]
 fn the_exec_path_shares_argv0s_string_only_when_the_bytes_are_the_same() {
     // A kernel points `AT_EXECFN` and `argv[0]` at one string when they are the
     // same bytes, and this does too. The first case is the one that matters for the

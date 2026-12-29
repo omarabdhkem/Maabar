@@ -382,6 +382,51 @@ impl AddressSpace {
         })
     }
 
+    /// A copy of this address space: every region's bytes, and the layout.
+    ///
+    /// A forked child gets its own memory rather than a view of its parent's, so
+    /// this is a copy and not a reference: a store in the child is not visible in
+    /// the parent. That is what a fork does, and it is also the honest version of it
+    /// here - copy-on-write would be a claim about this address space, which is a
+    /// list of regions rather than pages with a shared reference count.
+    ///
+    /// The engine allocates the copy its own stack, so the parent's stack bytes are
+    /// written over that stack rather than mapped a second time at the same address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an engine error when a region cannot be mapped or a stack word cannot
+    /// be written.
+    pub fn duplicate(&self) -> Result<Self, MaabarError> {
+        let mut memory = GuestMemory::with_stack(STACK_SIZE)?;
+        let stack_base = self.layout.stack_base;
+        for (base, bytes) in self.memory.regions() {
+            if base != stack_base {
+                memory.map_region(base, bytes.to_vec())?;
+                continue;
+            }
+            // The stack is already mapped by `with_stack`: its contents go in a word
+            // at a time, with the tail written at its own width so the last word
+            // cannot reach past the region.
+            for (index, chunk) in bytes.chunks(8).enumerate() {
+                let at = base + index as u64 * 8;
+                let mut word = 0u64;
+                for (offset, byte) in chunk.iter().enumerate() {
+                    word |= u64::from(*byte) << (offset * 8);
+                }
+                memory.write_width(at, chunk.len() as u64, word)?;
+            }
+        }
+        memory.set_stack_pointer(self.memory.stack_pointer())?;
+        for index in 0..32 {
+            memory.set_vector_register(index, self.memory.vector_register(index));
+        }
+        Ok(Self {
+            memory,
+            layout: self.layout.clone(),
+        })
+    }
+
     /// The guest memory the engine executes against.
     #[must_use]
     pub fn memory(&self) -> &GuestMemory {
