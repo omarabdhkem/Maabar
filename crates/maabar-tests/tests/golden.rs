@@ -12,10 +12,25 @@
 //! To change the record, run with `MAABAR_GOLDEN_UPDATE=1`, read the diff, and
 //! say in the commit message what moved and why. A golden file regenerated to
 //! make a run pass is a rubber stamp and worth nothing.
+//!
+//! The gate has three lines, and they answer different questions:
+//!
+//! - `the_real_image_still_does_what_its_record_says`: our run against our
+//!   record. Consistency.
+//! - `the_real_image_matches_what_a_kernel_does`: our run against what the
+//!   ground truth says a kernel does. Correctness, as far as a file can carry
+//!   it.
+//! - `the_record_is_what_a_kernel_still_does`: the record against a kernel that
+//!   is actually running. Whether the record itself has drifted.
+//!
+//! The third line exists because the first two are green together in exactly
+//! the case that matters: when the run and the record move together, and when
+//! the file standing in for the kernel is stale.
 
 use std::path::{Path, PathBuf};
 
 use maabar_core::{Fault, Image, run_image};
+use sha2::{Digest, Sha256};
 
 fn image_path() -> PathBuf {
     std::env::var_os("MAABAR_IMAGE")
@@ -69,6 +84,55 @@ fn fault_name(fault: Fault) -> &'static str {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn ground_truth_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("golden")
+        .join("hello_aarch64.ground-truth.txt")
+}
+
+/// One `name=value` line out of the ground-truth file.
+fn truth_field(name: &str) -> String {
+    let path = ground_truth_path();
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("{} has no {name}= line", path.display()))
+        .to_owned()
+}
+
+/// Where a kernel implementation of AArch64 user mode might be.
+///
+/// `MAABAR_QEMU` first, then the two names the static builds carry, on `PATH`,
+/// then beside the image, which is where a person who downloads one tends to
+/// leave it.
+fn kernel(image: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("MAABAR_QEMU") {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&paths) {
+            for name in ["qemu-aarch64-static", "qemu-aarch64"] {
+                candidates.push(directory.join(name));
+            }
+        }
+    }
+    if let Some(directory) = image.parent() {
+        for name in ["qemu-aarch64-static", "qemu-aarch64"] {
+            candidates.push(directory.join(name));
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn compare(name: &str, path: &Path, required: bool) {
@@ -138,19 +202,8 @@ fn the_real_image_matches_what_a_kernel_does() {
     let image = Image::parse(&bytes).expect("the image parses");
     let run = run_image(&image, None, [0; 6]).expect("the image runs to its own exit");
 
-    let truth = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("golden")
-        .join("hello_aarch64.ground-truth.txt");
-    let text = std::fs::read_to_string(&truth)
-        .unwrap_or_else(|error| panic!("read {}: {error}", truth.display()));
-    let field = |name: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(&format!("{name}=")))
-            .unwrap_or_else(|| panic!("{} has no {name}= line", truth.display()))
-            .to_owned()
-    };
-    let expected_stdout = field("stdout");
-    let expected_exit = field("exit");
+    let expected_stdout = truth_field("stdout");
+    let expected_exit = truth_field("exit");
 
     assert_eq!(
         hex(&run.stdout),
@@ -184,4 +237,111 @@ fn the_minimal_image_still_does_what_its_record_says() {
 fn the_real_image_still_does_what_its_record_says() {
     let path = image_path();
     compare("hello_aarch64", &path, false);
+}
+
+/// The third gate line: the record itself, against a kernel that is running.
+///
+/// The two tests above answer different questions. One holds our run to our
+/// record; the other holds our run to a file that says what a kernel does. Both
+/// stay green when the run and the record move together, and both stay green
+/// when the file standing in for the kernel is stale - which is the state this
+/// tree was in for hours, with a record that said 27 where a kernel said 55.
+///
+/// So this line does not read the ground truth's answer, it runs the
+/// implementation the ground truth names and compares what that implementation
+/// does with what the record claims. A record that has drifted away from the
+/// kernel is red here and nowhere else.
+///
+/// The kernel is not in the repository either, so it is found rather than
+/// assumed: `MAABAR_QEMU`, then `qemu-aarch64-static` or `qemu-aarch64` on
+/// `PATH`, then either name beside the image. When the image is present and no
+/// kernel is, this fails rather than skipping: a check that quietly stops
+/// happening is the failure this line exists to catch.
+#[test]
+fn the_record_is_what_a_kernel_still_does() {
+    let path = image_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        eprintln!(
+            "no image at {}: the record was not compared with a kernel",
+            path.display()
+        );
+        return;
+    };
+    let Some(kernel) = kernel(&path) else {
+        panic!(
+            "the image at {} is present, so the record has to be compared with a kernel, and no \
+             kernel implementation was found. Set MAABAR_QEMU, or put qemu-aarch64-static on PATH \
+             (or beside the image). qemu-aarch64 7.2.0 is a download, not a package: \
+             https://github.com/multiarch/qemu-user-static/releases/download/v7.2.0-1/qemu-aarch64-static.tar.gz",
+            path.display()
+        );
+    };
+
+    // The image the record belongs to. A rebuilt image is a different image,
+    // and it says so here instead of arriving as a run that changed its mind.
+    assert_eq!(
+        sha256_hex(&bytes),
+        truth_field("image_sha256"),
+        "the image at {} is not the one the record was measured on",
+        path.display()
+    );
+
+    // The implementation the record names, asked what it is.
+    let version = std::process::Command::new(&kernel)
+        .arg("--version")
+        .output()
+        .expect("run the kernel's --version");
+    let mut reported = String::from_utf8_lossy(&version.stdout).into_owned();
+    reported.push_str(&String::from_utf8_lossy(&version.stderr));
+    let first = reported.lines().next().unwrap_or_default();
+    let named = truth_field("implementation");
+    assert!(
+        first.starts_with(&named),
+        "the kernel at {} reports {first:?}, and the record was measured against {named:?}",
+        kernel.display()
+    );
+
+    // What that kernel does with the same image.
+    let output = std::process::Command::new(&kernel)
+        .arg(&path)
+        .output()
+        .expect("run the image through the kernel");
+    let kernel_stdout = hex(&output.stdout);
+    let kernel_exit = output
+        .status
+        .code()
+        .map_or_else(|| "none".to_owned(), |code| code.to_string());
+
+    assert_eq!(
+        kernel_stdout,
+        truth_field("stdout"),
+        "the kernel's bytes are not what the ground truth records for this image"
+    );
+    assert_eq!(
+        kernel_exit,
+        truth_field("exit"),
+        "the kernel's exit status is not what the ground truth records"
+    );
+
+    // And the record itself, which is the line this test exists for.
+    let record_path = golden_path("hello_aarch64");
+    let record = std::fs::read_to_string(&record_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", record_path.display()));
+    let recorded = |name: &str| {
+        record
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("{} has no {name}= line", record_path.display()))
+            .to_owned()
+    };
+    assert_eq!(
+        kernel_stdout,
+        recorded("stdout"),
+        "the record's bytes are not what a kernel writes for the same image"
+    );
+    assert_eq!(
+        kernel_exit,
+        recorded("exit"),
+        "the record's exit status is not what a kernel gives for the same image"
+    );
 }

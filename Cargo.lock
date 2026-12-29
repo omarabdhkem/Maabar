@@ -132,6 +132,7 @@ name = "maabar-tests"
 version = "0.1.0"
 dependencies = [
  "maabar-core",
+ "sha2",
  "translation-core",
 ]
 

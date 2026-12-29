@@ -7,5 +7,16 @@
 # compared against this file and the corpus are judged by the same implementation.
 # Measured 29 December 2026; stable across repeated runs and unchanged by argv and
 # environment.
+#
+# `implementation` is the first line of the binary's own `--version`, and the
+# test that runs it checks the two against each other, so a different qemu is
+# reported as a different implementation rather than compared silently.
+#
+# `image_sha256` is the image these two answers belong to. The image is built by
+# the recipe in docs/IMAGE.md; a rebuild that differs is a different image, and
+# the record says so instead of reading as a run that changed its mind.
+implementation=qemu-aarch64 version 7.2.0
+image_sha256=6e0d1975b8304e80e39b5e2c3991090225f1bb290ec27b4b540138e0bf0f400d
+image_bytes=5130736
 stdout=68656c6c6f2035350a
 exit=3
