@@ -30,8 +30,8 @@ The slices, in the order they landed:
 - execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
   outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
 
-158 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present. `scripts/test-census.sh` prints `158 test(s), all in the census`.
+163 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present. `scripts/test-census.sh` prints `163 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -169,6 +169,26 @@ be written first: open with `O_CLOEXEC`, exec, and the second image's `read` on 
 fail - with a control one flag apart, where the same open without the flag leaves the descriptor
 readable. Removing the close fails the first and leaves the control green, which is what says the test
 is about the flag and not about a descriptor table that was never reached.
+
+## Milestone 14: fork, as far as step 3
+
+A guest may fork. `clone` (220) makes the child: a copy of the address space, a copy of the process's
+descriptor table with the objects behind it shared, the same root and working directory, and the same
+instruction to continue at with zero in `X0`. The parent is answered with the pid it was given. There
+is one thread, so the child runs at the fork point, to its exit, through the same loop the first image
+runs through; the parent then continues. The run reports what its children exited with, and the
+child's calls are in the run's log in the order they happened.
+
+What the fixture shows in one run: `guest/fork_child.rs` makes a pipe, forks, has the child write
+`child` into the pipe and set a word in its own data segment, and has the parent read the pipe, print
+what it read, and check that its own copy of that word is still zero. The run prints `child`, exits 9,
+and reports one child at pid 2 that exited 7 - so the child ran, the descriptors were shared, and the
+memory was not. Copying the child's objects instead of sharing them leaves the parent reading nothing;
+that is the red run this test was proved against.
+
+Steps 4 and 5 are not built: `wait4` (the status is recorded on the run, not yet reapable by the
+parent), the zombie state, and the edges. `kill` and `tgkill` stay refused by name and signals stay
+accepted and ignored, as `docs/OPEN-QUESTIONS.md` section 4 says.
 
 ## Still open
 

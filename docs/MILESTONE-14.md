@@ -1,6 +1,6 @@
 # Milestone 14: fork and wait
 
-**Planned 29 December 2026. Steps 1 and 2 are built; steps 3 to 5 are not.**
+**Planned 29 December 2026. Steps 1 to 3 are built; steps 4 and 5 are not.**
 
 ## Read this first: there is one thread
 
@@ -44,7 +44,7 @@ read and write them, and it is its own step so it can be green on its own.
    descriptor table points at the same objects. Still no new call: the proof is a unit test with two
    `Process` values made by `Process::forked()`, one pipe between them, a write through one and a read
    through the other, and a file offset that moves for both.
-3. **`Answer::Fork`.** Its first move is an extraction, the same shape as execve's step 1: the loop
+3. **`Answer::Fork`.** Done, in `fceaa88` (the extraction) and the commit after it. Its first move was an extraction, the same shape as execve's step 1: the loop
    body leaves `run_one_image` as `run_loop(image, bodies, entry, space, process, registers, runtime,
    ...)`, so a child's duplicated address space and forked process can be run by the same code with its
    own runtime over the same bodies. Nothing else changes in that move, and every test and the golden

@@ -104,6 +104,7 @@ pub fn call(number: u64) -> Option<Call> {
         134 => "rt_sigaction",
         167 => "prctl",
         214 => "brk",
+        220 => "clone",
         221 => "execve",
         // 96, not 218: this ABI is the asm-generic table, where 96 is
         // set_tid_address and 218 is request_key. 218 is the x86_64 number, and the
@@ -410,6 +411,13 @@ pub enum Answer {
     Exit(u8),
     /// The call returns this value in `X0` and the guest continues.
     Return(u64),
+    /// The call asks for a second process: the child the run has to make.
+    ///
+    /// `fork` returns twice in a kernel and once here. The emulator makes the child,
+    /// runs it, and answers the parent with the pid it chose; the child's own copy of
+    /// the registers starts with zero in `X0`, which is how a program tells which
+    /// side it is.
+    Fork,
     /// The call asks for another image to run in this process's place.
     ///
     /// A successful `execve` does not return, so there is no value to put in
@@ -932,6 +940,7 @@ pub fn answer(
         179 => Ok(Answer::Return(sysinfo(arguments, memory))),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
+        220 => Ok(Answer::Fork),
         221 => execve(arguments, memory, process),
         96 => Ok(Answer::Return(1)),
         222 => Ok(Answer::Return(mmap(arguments, memory, process))),
@@ -986,7 +995,6 @@ fn refusal_name(number: u64) -> Option<&'static str> {
         130 => "tgkill",
         131 => "sigaltstack is answered, sigqueue is not",
         139 => "rt_sigreturn",
-        220 => "clone",
         260 => "wait4",
         281 => "socket",
         282 => "bind",

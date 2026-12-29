@@ -243,6 +243,10 @@ pub struct Run {
     /// without returning to the emulator, and the engine reports no count for
     /// that - so it is the emulator's side of the traffic and nothing more.
     pub engine_entries: usize,
+    /// The processes this run forked, in the order it forked them, each with the
+    /// status it exited with when it did. A child that never exits has none, which is
+    /// a fact about the run rather than a zero.
+    pub children: Vec<(u64, Option<u8>)>,
     /// The last body the run entered and where the translated path and the
     /// reference interpreter first disagree in it, when divergence was asked for.
     pub divergence: Option<DivergenceReport>,
@@ -282,6 +286,7 @@ impl Run {
             register_windows,
             stdout,
             stderr,
+            mut children,
             ..
         } = earlier;
         self.steps += steps;
@@ -297,6 +302,8 @@ impl Run {
         let mut all_windows = register_windows;
         all_windows.extend(self.register_windows);
         self.register_windows = all_windows;
+        children.extend(self.children);
+        self.children = children;
         let mut all_out = stdout;
         all_out.extend(self.stdout);
         self.stdout = all_out;
@@ -573,6 +580,9 @@ fn run_one_image(
         diverge,
         peeks,
         &segments,
+        slots,
+        trace,
+        watched_register,
         trace.is_some(),
     )
 }
@@ -607,6 +617,9 @@ fn run_loop(
     diverge: bool,
     peeks: &[u64],
     segments: &[Segment],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    watched_register: Option<u8>,
     traced: bool,
 ) -> Result<Step, MaabarError> {
     let mut context = GuestContext {
@@ -634,6 +647,7 @@ fn run_loop(
     let mut exit = None;
     let mut exception = None;
     let mut exec_request = None;
+    let mut children: Vec<(u64, Option<u8>)> = Vec::new();
     let mut guest_fault = None;
     let mut chain_exit = None;
     let fault = loop {
@@ -735,6 +749,102 @@ fn run_loop(
                             after: context.registers,
                         });
                         context.registers[0] = value;
+                        entry_point = resume;
+                        continue;
+                    }
+                    Ok(Answer::Fork) => {
+                        // A fork: the child gets a copy of the address space and of the
+                        // process, the objects behind its descriptors shared with the
+                        // parent's, and the same instruction to continue at with zero in
+                        // `X0`. There is one thread, so the child runs here and now, to
+                        // its exit; the parent then continues with the pid in `X0`.
+                        let Some(address) = located else {
+                            return Err(MaabarError::UnlocatedSyscall {
+                                number: context.registers[8],
+                                site: site.to_string(),
+                            });
+                        };
+                        let resume = address + 4;
+                        if !bodies.iter().any(|body| body.address == resume) {
+                            return Err(MaabarError::CannotResume { address });
+                        }
+                        let pid = 2 + children.len() as u64;
+                        let mut child_process = process.forked();
+                        let mut child_space = space.duplicate()?;
+                        let (child_map, _) = code_map(bodies, slots)?;
+                        let mut child_runtime = TranslationRuntime::new(child_map);
+                        if let Some(capacity) = trace {
+                            child_runtime.enable_trace(capacity);
+                        }
+                        child_runtime.watch_register(watched_register);
+                        if diverge {
+                            child_runtime.arm_snapshots();
+                        }
+                        let mut child_registers = context.registers;
+                        child_registers[0] = 0;
+                        let mut child_step = run_loop(
+                            image,
+                            bodies,
+                            entry.clone(),
+                            resume,
+                            arguments,
+                            &mut child_space,
+                            &mut child_process,
+                            &mut child_runtime,
+                            child_registers,
+                            context.sp,
+                            context.flags,
+                            context.thread_pointer,
+                            diverge,
+                            peeks,
+                            segments,
+                            slots,
+                            trace,
+                            watched_register,
+                            traced,
+                        )?;
+                        // A child that execs runs the new image the way the top of a
+                        // run does, on its own process, until it exits.
+                        let child_run = loop {
+                            match child_step {
+                                Step::Ended(run) => break run,
+                                Step::Exec(_, request) => {
+                                    let next = Image::parse(&request.image)?;
+                                    child_step = run_one_image(
+                                        &next,
+                                        None,
+                                        [0; 6],
+                                        slots,
+                                        trace,
+                                        peeks,
+                                        watched_register,
+                                        diverge,
+                                        &mut child_process,
+                                        Some(&request),
+                                    )?;
+                                }
+                            }
+                        };
+
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: pid,
+                            before: registers_before,
+                            after: context.registers,
+                        });
+                        // The child's traffic is the run's traffic: a reader wants what
+                        // the run did, not what one of its processes did. Translations
+                        // are the exception, because they are the cache misses of one
+                        // runtime and a child has its own.
+                        steps += child_run.steps;
+                        syscalls += child_run.syscalls;
+                        engine_entries += child_run.engine_entries;
+                        syscall_log.extend(child_run.syscall_log);
+                        children.extend(child_run.children);
+                        children.push((pid, child_run.exit));
+
+                        context.registers[0] = pid;
                         entry_point = resume;
                         continue;
                     }
@@ -992,6 +1102,7 @@ fn run_loop(
         register_windows,
         syscall_log,
         engine_entries,
+        children,
         divergence,
     };
     Ok(match exec_request {
