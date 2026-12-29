@@ -40,6 +40,11 @@ Two things this does not do, said plainly:
 - **Entries are sorted by name.** A host's own order is a fact about its hash table and would make a
   recorded run unrepeatable for a reason that has nothing to do with the guest.
 
+`guest/relative_paths.rs` is the one that pins `..`: mkdir `/a` and `/a/b`, chdir into `/a/b`,
+create `../data.txt` (which is `/a/data.txt`), write to it, chdir to `/`, read `a/data.txt` and print
+it, then ask for `../data.txt` from the root and check that it does *not* open the file under `/a` -
+86 steps, 12 calls, exit 0, three bytes out, and the host tree afterwards is `/a/b` and `/a/data.txt`.
+
 `guest/dir_walk.rs` opens `/` with `O_DIRECTORY` and prints every name it finds, reading each one at
 the offset its own record says: 163 steps, 10 calls, exit 0, sixteen bytes out for a directory of two
 files and one subdirectory. The fixture parses the record itself, so a wrong offset in this

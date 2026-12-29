@@ -223,3 +223,23 @@ fn a_guest_sends_bytes_through_a_pipe_and_out_the_other_side() {
         .expect("the write was answered");
     assert_eq!(write_end, 4, "the write end is the second slot");
 }
+
+#[test]
+fn a_relative_path_steps_up_one_component_and_dot_dot_stops_at_the_root() {
+    // From /a/b, "../data.txt" is /a/data.txt: `..` steps up one component. From
+    // the root, "../data.txt" is /data.txt and nothing is there, so the file the
+    // guest made under /a must not be reachable that way.
+    let directory = root("relative", "keep.txt", b"keep\n");
+    let image = Image::parse(&guest("relative_paths")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("run");
+    assert_eq!(run.exit, Some(0), "every step of the fixture held");
+    assert_eq!(run.stdout, b"ok\n", "the bytes made it back out");
+    assert!(
+        directory.join("a/data.txt").is_file(),
+        "the file was made through .. from a subdirectory"
+    );
+    assert!(
+        !directory.join("data.txt").exists(),
+        "and .. from the root did not reach the file under /a"
+    );
+}
