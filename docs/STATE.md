@@ -1,4 +1,4 @@
-# State, 29 December 2026, 03:30 EET
+# State, 29 December 2026, 11:50 EET
 
 Where the repository is, what closed, and what is open. Read this section before the rest: the
 document below it is the history of one night and several of its sections are superseded - the ones
@@ -8,19 +8,30 @@ section that says otherwise is kept for its evidence rather than its conclusion.
 
 ## Where the work is
 
-`main` is still `2cf1b27`. The night's work is on the branch that was `map-interior-entries` at
-`880d926`, with two commits on top; nothing merged, nothing tagged.
+`main` is still `2cf1b27`. Everything since is on the branch `kernel-gate-prot-none`: the branch that
+was `map-interior-entries` at `880d926`, with a night and a day of slices on top of it. Nothing is
+merged, tagged or pushed, and `origin` still holds the older `kernel-gate-prot-none` at `ba2fb21`.
 
-- `268fe0f` golden: the third gate line is a test. `the_record_is_what_a_kernel_still_does` runs the
-  kernel implementation the ground truth names and compares what it does with what the record
-  claims, so a record that has drifted from a kernel is red there and nowhere else. The ground truth
-  now carries the image's SHA-256 and the kernel's own `--version` line, and both are checked.
-- `724b4ee` syscall: `PROT_NONE` is enforced. The page is taken out of the engine's memory, which is
-  the only way to make an access fault at the guest's own address, and its bytes are kept so a page
-  protected and protected back still holds what the guest wrote.
+The slices, in the order they landed:
 
-117 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present.
+- the third gate line as a test, `the_record_is_what_a_kernel_still_does`: it runs the kernel
+  implementation the ground truth names and compares what it does with what the record claims. The
+  ground truth carries the image's SHA-256 and the kernel's own `--version` line, and both are
+  checked;
+- `PROT_NONE` enforced: the page is taken out of the engine's memory, which is the only way to make
+  an access fault at the guest's own address, and its bytes are kept so a page protected and
+  protected back still holds what the guest wrote;
+- the file model (`docs/MILESTONE-11.md`), pipes (`docs/MILESTONE-12.md`), and the directory listing
+  made live rather than a snapshot;
+- refusals that name themselves in a stop, and a test that a call is not both answered and refused;
+- `scripts/test-census.sh`: the tree's test names against `crates/maabar-tests/census.txt`, so a
+  test that disappears is two visible lines in a diff rather than a suite that is quietly smaller.
+  It fails first when cargo lists nothing, because that arrived as 143 deletions once;
+- execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
+  outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
+
+153 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present. `scripts/test-census.sh` prints `153 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -112,6 +123,32 @@ would wait in returns here.
 
 Calls this emulator refuses on purpose now name themselves in the stop: `fchmodat is not answered by
 this emulator` rather than `unanswered syscall 53`.
+
+## Milestone 13: execve, as far as step 3
+
+A guest may run another program. `execve` reads the path and the guest's own `argv` and `envp` out of
+its memory, resolves the path with the same `resolve` the file model uses, checks the first twenty
+bytes for an AArch64 ELF header, and comes back as `Answer::Exec` with the request. The run loop makes
+the exchange: the process is kept - descriptors, root, working directory, what it has written - and
+the image is replaced.
+
+The refusals are a chroot's, and they return to the guest rather than stopping the run: `EACCES` for a
+path that leaves the root, `ENOENT` for a path that is not there, `ENOEXEC` for a file that is not an
+AArch64 ELF, `EFAULT` for a pointer the guest does not have. A guest with no root at all is refused by
+name, the way `openat` refuses one, because a guest with no files cannot exec.
+
+What a run shows: `guest/exec_second.rs` execs `/second` under its root and exits with the errno when
+it is refused. With `exit_status` as `/second` the run ends 42, which is the second image's status and
+not the first's; with `file_read` as `/second` it prints the file it read, so the root outlived the
+image; with nothing there, a text file, or an x86-64 header it ends 2, 8 or 8; with a symlink out of
+the root it ends 13. The calls of both images are in the log in the order they happened, and the steps
+add up. Each of those was made to fail on purpose: dropping the exec request fails the two runs that
+need it, and clearing the root on the exchange fails the one that reads a file afterwards.
+
+Not done yet, and named in `docs/MILESTONE-13.md`: the entry block that lays out the guest's own
+`argv` and `envp` for the new image (step 4; it still writes `argc = 1`, `argv[0] = "maabar"`), and
+`O_CLOEXEC`, which is accepted and ignored today and now has something to be honoured across (step 5).
+The working directory is carried by the process, but no test yet execs and then opens a relative path.
 
 ## Still open
 

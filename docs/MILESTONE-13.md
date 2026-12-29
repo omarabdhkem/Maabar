@@ -1,12 +1,11 @@
-# Milestone 13: execve, planned and not built
+# Milestone 13: execve, built as far as step 3
 
-**Planned 29 December 2026. No code for it is in the tree.**
+**Planned 29 December 2026. Steps 1 to 3 are in the tree and green; steps 4 and 5 are not.**
 
 The decision is made (`docs/OPEN-QUESTIONS.md`): a guest may exec an AArch64 ELF under its own root,
 anything outside is refused by name, the new image inherits the root and the working directory, and
-the guest's `argv` and `envp` are what the new image sees. This document is the plan, and the reason
-it is a plan rather than a commit: the run loop owns one image, and the borrow of the guest memory
-sits inside it.
+the guest's `argv` and `envp` are what the new image sees. This document is the plan: steps 1 to 3
+are built, steps 4 and 5 are named here and not built.
 
 ## Why it is not a small call
 
@@ -18,26 +17,34 @@ entries - registers, `SP`, the step allowance, the flags, the thread pointer, th
 has to live outside the context and be copied in and out of it on every entry. Thirty-one places in
 the loop touch the context today.
 
+What made it smaller than it looked: the image does not have to be swapped inside the loop. When a
+call asks for an exec, `run_one_image` returns, and its address space, its code map and the
+`GuestContext` that borrows them all go out of scope with it. The loop starts the next image with a
+fresh context and a process that was never rebuilt. The borrow problem above belongs to the plan of
+swapping images under one running loop; ending the image's run first sidesteps it, which is why step 1
+is a function boundary and not a copy of the loop's state in and out of the context.
+
 ## The steps, in the order I would take them
 
-1. **Extract the body into `run_once`.** Same parameters, plus `&mut Process`, and a
+1. **Extract the body into `run_once`.** Done, as `run_one_image` with
+   `Process::reset_for_image`, and the golden record and every test unchanged by it. Same parameters, plus `&mut Process`, and a
    `Process::reset_for_image(image_end, mapping_top)` that keeps the descriptors, the root, the
    working directory and the collected output, and resets the heap and the mapping top to the new
    image's. A pure refactor: every existing test and the golden record must stay green, and that is
    what says it changed nothing.
-2. **An outer loop over images.** `run_image_watching` becomes: build the process, then loop calling
+2. **An outer loop over images.** Done. `run_image_watching` becomes: build the process, then loop calling
    `run_once`, and when it comes back with an exec request, parse the new image and go round again.
    The counters (steps, translations, entries, syscalls, the syscall log) accumulate across images,
    because a person reading a run wants the whole of it.
-3. **`Answer::Exec`.** `execve` reads `argv` and `envp` out of guest memory (an array of pointers,
+3. **`Answer::Exec`.** Done, with the four errnos in place of a stop. `execve` reads `argv` and `envp` out of guest memory (an array of pointers,
    NUL-terminated), resolves the path under the root with the same `resolve` the file model uses,
    checks the first four bytes for `\x7fELF` and `e_machine` for AArch64, and answers with the path
    and the two vectors. `EACCES` for a path outside the root, `ENOEXEC` for something that is not an
    AArch64 ELF, `ENOENT` for a path that is not there.
-4. **The entry block for the new image.** `build_entry_block` writes `argc = 1` and `argv[0] =
+4. **The entry block for the new image.** Not done. `build_entry_block` writes `argc = 1` and `argv[0] =
    "maabar"` today. It needs a variant that takes the guest's own `argv` and `envp` and lays them out
    above the new stack the way a kernel does.
-5. **`O_CLOEXEC`.** It is accepted and ignored today because nothing was inherited across an exec.
+5. **`O_CLOEXEC`.** Not done. It is accepted and ignored today because nothing was inherited across an exec.
    Now something is, so a descriptor opened with it has to close, and a test has to say so.
 
 ## What would make this the wrong plan

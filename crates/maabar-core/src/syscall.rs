@@ -32,6 +32,8 @@ pub const ESPIPE: u64 = 29;
 pub const EIO: u64 = 5;
 /// Linux's `EACCES`: the host refused the operation.
 pub const EACCES: u64 = 13;
+/// Linux's `ENOEXEC`: the file is not an image this machine can run.
+pub const ENOEXEC: u64 = 8;
 /// Linux's `EEXIST`: the file is already there and was not to be replaced.
 pub const EEXIST: u64 = 17;
 /// Linux's `EISDIR`: the path names a directory and the call wanted a file.
@@ -99,6 +101,7 @@ pub fn call(number: u64) -> Option<Call> {
         134 => "rt_sigaction",
         167 => "prctl",
         214 => "brk",
+        221 => "execve",
         // 96, not 218: this ABI is the asm-generic table, where 96 is
         // set_tid_address and 218 is request_key. 218 is the x86_64 number, and the
         // fixture carried it too, so the two agreed with each other and not with the
@@ -372,12 +375,37 @@ impl StandardIo {
 }
 
 /// What answering a call produces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// The call ends the process with this status.
     Exit(u8),
     /// The call returns this value in `X0` and the guest continues.
     Return(u64),
+    /// The call asks for another image to run in this process's place.
+    ///
+    /// A successful `execve` does not return, so there is no value to put in
+    /// `X0`: what it does is replace what is running. The emulator cannot replace
+    /// it from inside the table that answers calls, so the call comes back as a
+    /// request and [`crate::exec`] makes the exchange. What the process keeps
+    /// across an exec - its descriptors, its root, its working directory, what it
+    /// has written - is not in the request, because the process is the thing that
+    /// keeps it.
+    Exec(ExecRequest),
+}
+
+/// What an `execve` asked for, once the emulator has checked it can be run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRequest {
+    /// The path as the guest wrote it.
+    pub guest_path: String,
+    /// Where that path is under the guest's root.
+    pub host_path: std::path::PathBuf,
+    /// The image's bytes, with an AArch64 ELF header checked for.
+    pub image: Vec<u8>,
+    /// The guest's `argv`, each string without its terminating NUL.
+    pub argv: Vec<Vec<u8>>,
+    /// The guest's `envp`, the same way.
+    pub envp: Vec<Vec<u8>>,
 }
 
 /// A call the emulator does not answer.
@@ -748,6 +776,7 @@ pub fn answer(
         179 => Ok(Answer::Return(sysinfo(arguments, memory))),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
+        221 => execve(arguments, memory, process),
         96 => Ok(Answer::Return(1)),
         222 => Ok(Answer::Return(mmap(arguments, memory, process))),
         215 => Ok(Answer::Return(munmap(arguments, memory, process))),
@@ -802,7 +831,6 @@ fn refusal_name(number: u64) -> Option<&'static str> {
         131 => "sigaltstack is answered, sigqueue is not",
         139 => "rt_sigreturn",
         220 => "clone",
-        221 => "execve",
         260 => "wait4",
         281 => "socket",
         282 => "bind",
@@ -995,6 +1023,93 @@ fn openat(
         // returned as the errno a kernel would return rather than as a refusal.
         Err(error) => Ok(errno_of(&error)),
     }
+}
+
+/// `execve(path, argv, envp)`: the image to run in this process's place, or an errno.
+///
+/// This is the conservative answer, and the code says so rather than presenting
+/// it as settled: a guest may run an AArch64 ELF that is under its own root. The
+/// path goes through the same [`resolve`] the file model uses, so the rule is a
+/// chroot's - `..` steps up and stops at the root, a symlink that leads outside it
+/// is not followed, and the file has to start with an AArch64 ELF header. Nothing
+/// else is runnable, and nothing outside the root is reachable.
+///
+/// What the new image inherits is the process's, not the image's: the descriptors,
+/// the root and the working directory are left as they are, and the guest's own
+/// `argv` and `envp` are read out of its memory and carried to the new image as it
+/// wrote them.
+///
+/// The answers are the ones a guest can act on for a path that is its own to name:
+/// `EACCES` for a path outside the root, `ENOENT` for a path that is not there,
+/// `ENOEXEC` for a file that is not an AArch64 ELF, `EFAULT` for a pointer the
+/// guest does not have or a string with no end in the first [`STRING_LIMIT`]
+/// bytes. None of them ends the run: the call returns and the guest decides what
+/// to do about it. A guest with no root at all is refused by name, the way
+/// `openat` refuses one, because a guest with no files cannot exec.
+fn execve(
+    arguments: &[u64; 6],
+    memory: &GuestMemory,
+    process: &Process,
+) -> Result<Answer, Unanswered> {
+    let (path_pointer, argv_pointer, envp_pointer) = (arguments[0], arguments[1], arguments[2]);
+    let Some(bytes) = guest_string(memory, path_pointer) else {
+        return Ok(Answer::Return(negated(EFAULT)));
+    };
+    let shown = String::from_utf8_lossy(&bytes).into_owned();
+    let Some(root) = process.root.clone() else {
+        return Err(Unanswered {
+            number: 221,
+            detail: Some(format!(
+                "execve refused for the path `{shown}`: no root was given, so the guest has no files"
+            )),
+        });
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Err(Unanswered {
+            number: 221,
+            detail: Some(format!(
+                "execve refused for the path `{shown}`: the path is not UTF-8"
+            )),
+        });
+    };
+    let Some(host) = resolve(&root, process.working_directory(), &text) else {
+        return Ok(Answer::Return(negated(EACCES)));
+    };
+    let image = match std::fs::read(&host) {
+        Ok(image) => image,
+        Err(error) => return Ok(Answer::Return(errno_of(&error))),
+    };
+    if !runs_here(&image) {
+        return Ok(Answer::Return(negated(ENOEXEC)));
+    }
+    let Some(argv) = string_vector(memory, argv_pointer) else {
+        return Ok(Answer::Return(negated(EFAULT)));
+    };
+    let Some(envp) = string_vector(memory, envp_pointer) else {
+        return Ok(Answer::Return(negated(EFAULT)));
+    };
+    Ok(Answer::Exec(ExecRequest {
+        guest_path: text,
+        host_path: host,
+        image,
+        argv,
+        envp,
+    }))
+}
+
+/// Whether these bytes are an AArch64 ELF executable.
+///
+/// The check is the header's own: the four magic bytes, the 64-bit class, the
+/// little-endian encoding and `e_machine` for AArch64. It says the file is an
+/// image this machine could run, not that this emulator can map it: a file that
+/// passes here and fails [`Image::parse`](crate::elf::Image::parse) is a stop with
+/// the parser's own complaint, not an `ENOEXEC` the guest could act on.
+fn runs_here(image: &[u8]) -> bool {
+    image.len() >= 20
+        && image[0..4] == [0x7f, b'E', b'L', b'F']
+        && image[4] == 2
+        && image[5] == 1
+        && u16::from_le_bytes([image[18], image[19]]) == 183
 }
 
 /// Resolve a guest path under `root`, or `None` when it leaves the root.
@@ -2566,6 +2681,53 @@ pub fn negated(errno: u64) -> u64 {
 /// that is deliberate: the emulator has no page table to walk, so a buffer that
 /// spans two regions would have to be stitched together, and stitching it would
 /// hide the day the regions become pages.
+/// The longest string this emulator will read out of guest memory, so a pointer
+/// that runs off the end of a mapping stops here rather than walking memory.
+const STRING_LIMIT: usize = 4096;
+
+/// A NUL-terminated string at `address`, without the NUL.
+///
+/// `None` when the pointer is not in guest memory or no NUL turns up within
+/// [`STRING_LIMIT`] bytes: neither is something this emulator can read, and the
+/// call that asked for it answers the guest with `EFAULT`.
+fn guest_string(memory: &GuestMemory, address: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for offset in 0..STRING_LIMIT {
+        let at = address.checked_add(offset as u64)?;
+        let byte = guest_bytes(memory, at, 1)?;
+        if byte[0] == 0 {
+            return Some(bytes);
+        }
+        bytes.push(byte[0]);
+    }
+    None
+}
+
+/// An array of string pointers, ended by a null pointer: a guest's `argv` or
+/// `envp`.
+///
+/// A null array is an empty one, which is what a kernel makes of `argv` given as
+/// `NULL`. `None` when the array or one of its strings is not in guest memory,
+/// or when it carries no null pointer in the first 1024 slots.
+fn string_vector(memory: &GuestMemory, address: u64) -> Option<Vec<Vec<u8>>> {
+    /// More arguments than any program is given, so a runaway array stops here.
+    const SLOTS: u64 = 1024;
+    let mut strings = Vec::new();
+    if address == 0 {
+        return Some(strings);
+    }
+    for index in 0..SLOTS {
+        let at = address.checked_add(index * 8)?;
+        let slot = guest_bytes(memory, at, 8)?;
+        let pointer = u64::from_le_bytes(slot.try_into().ok()?);
+        if pointer == 0 {
+            return Some(strings);
+        }
+        strings.push(guest_string(memory, pointer)?);
+    }
+    None
+}
+
 fn guest_bytes(memory: &GuestMemory, address: u64, count: u64) -> Option<&[u8]> {
     let end = address.checked_add(count)?;
     memory
@@ -2602,6 +2764,94 @@ mod tests {
             .map_region(0x1000, vec![0x11; PAGE_SIZE as usize])
             .expect("region");
         (memory, Process::new(0x2000, 0x8000))
+    }
+
+    /// A root of this test's own, holding a 64-byte AArch64 ELF header at `second`.
+    ///
+    /// Sixty-four bytes is as much of an image as the `execve` check reads: the
+    /// magic, the class, the encoding and `e_machine`. Parsing the rest is the run
+    /// loop's job, and `Image::parse` is what says whether it can be mapped.
+    fn exec_root(label: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("maabar-execve-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let mut header = vec![0u8; 64];
+        header[0..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
+        header[5] = 1;
+        header[18..20].copy_from_slice(&183u16.to_le_bytes());
+        std::fs::write(root.join("second"), &header).expect("the image");
+        root
+    }
+
+    #[test]
+    fn execve_carries_the_guest_argv_and_envp() {
+        // The vectors are the part of an exec no run can show yet: the new image's
+        // entry block lays out an argument vector of its own until step four of
+        // docs/MILESTONE-13.md. What is checked here is that the guest's own words
+        // are read out of its memory and carried, in its order, to the request.
+        let root = exec_root("argv");
+        let header = std::fs::read(root.join("second")).expect("the image");
+        let mut region = vec![0u8; 0x100];
+        let mut put = |at: usize, bytes: &[u8]| region[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x00, b"/second\0");
+        put(0x10, b"second\0");
+        put(0x20, b"K=V\0");
+        // argv = { "/second", "second", NULL }, envp = { "K=V", NULL }
+        region[0x30..0x38].copy_from_slice(&0x1000u64.to_le_bytes());
+        region[0x38..0x40].copy_from_slice(&0x1010u64.to_le_bytes());
+        region[0x40..0x48].copy_from_slice(&0u64.to_le_bytes());
+        region[0x50..0x58].copy_from_slice(&0x1020u64.to_le_bytes());
+        region[0x58..0x60].copy_from_slice(&0u64.to_le_bytes());
+        let mut memory = GuestMemory::new().expect("memory");
+        memory.map_region(0x1000, region).expect("region");
+        let mut process = Process::new(0x2000, 0x8000);
+        process.set_root(Some(root.clone()));
+
+        let answer = answer(
+            221,
+            &[0x1000, 0x1030, 0x1050, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        )
+        .expect("execve is answered");
+        let Answer::Exec(request) = answer else {
+            panic!("expected an exec request, got {answer:?}");
+        };
+        assert_eq!(request.guest_path, "/second");
+        assert_eq!(request.host_path, root.join("second"));
+        assert_eq!(request.image, header, "the image's own bytes");
+        assert_eq!(
+            request.argv,
+            vec![b"/second".to_vec(), b"second".to_vec()],
+            "the guest's argv, in the guest's order"
+        );
+        assert_eq!(request.envp, vec![b"K=V".to_vec()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execve_of_a_pointer_the_guest_does_not_have_returns_efault() {
+        // The array itself is in memory and its first pointer is not: the guest
+        // gets EFAULT and continues, because a pointer it cannot read is a fact
+        // about its own address space and not a reason to stop the run.
+        let root = exec_root("efault");
+        let (mut memory, mut process) = setup(b"/second\0");
+        process.set_root(Some(root.clone()));
+        let mut slot = vec![0u8; 8];
+        slot.copy_from_slice(&0x9000u64.to_le_bytes());
+        memory.map_region(0x1100, slot).expect("region");
+        assert_eq!(
+            answer(
+                221,
+                &[0x1000, 0x1100, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EFAULT)))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

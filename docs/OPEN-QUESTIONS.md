@@ -38,7 +38,7 @@ refused program fails in a way a person can read or in a way that looks like its
 Until this is answered, `socket`, `bind`, `listen`, `accept`, `connect`, `sendto` and `recvfrom` are
 refused by name, and nothing in the tree is written to make the answer easier to implement later.
 
-## 2. execve: answered conservatively on 29 December 2026
+## 2. execve: answered conservatively on 29 December 2026, and built the same day
 
 **The decision: a guest may exec an AArch64 ELF that lives under its own root.** Anything outside the
 root is refused by name. The new image inherits the root and the working directory, and the `argv` and
@@ -47,11 +47,14 @@ thing that makes a program able to run a program, and it is the version that can
 It is written down as conservative rather than settled: if he wants something wider later, widening a
 rule that is written down is easy and narrowing one that was assumed is not.
 
-What it still leaves open, and what the code will answer when it is written: what a guest sees when
-an `exec` is refused (`EACCES` for a path outside the root, `ENOEXEC` for something that is not an
-AArch64 ELF), and whether descriptors marked `O_CLOEXEC` close. The second one is a bug today:
-`O_CLOEXEC` is accepted and ignored because nothing was inherited across an exec, and now something
-is.
+What the code answers, since steps 1 to 3 of `docs/MILESTONE-13.md` are in: a refused `exec` returns
+to the guest with `EACCES` for a path that leaves the root, `ENOENT` for a path that is not there,
+`ENOEXEC` for a file that is not an AArch64 ELF, and `EFAULT` for a pointer the guest does not have,
+so the program fails in a way it can act on rather than in a way that looks like its own bug.
+
+What is still open: descriptors marked `O_CLOEXEC` do not close. `O_CLOEXEC` is accepted and ignored,
+and until now nothing was inherited across an exec, so there was nothing for it to mean; now there is.
+That is step 5, and it is a bug until it lands rather than a question about policy.
 
 The rest of this section is the question as it was asked.
 
@@ -73,9 +76,8 @@ The fourth is the same question as the socket one, and it has the same answer: a
 the run and says which call it was is a program that fails legibly, and an errno a guest acts on is a
 program that fails in a way that looks like its own bug.
 
-Until this is answered, `execve` stays in the refusal list and nothing in the tree is written to make
-an answer easier to implement. What is *not* blocked by it: the refusal list itself, the tests that
-hold it to the table, and anything that does not need a second process.
+This is answered above, and `execve` is no longer in the refusal list: the conservative version is
+built, and `docs/MILESTONE-13.md` carries what is left of it.
 
 ## 3. The engine pin
 

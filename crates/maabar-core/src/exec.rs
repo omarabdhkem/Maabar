@@ -32,7 +32,7 @@ use crate::error::MaabarError;
 use crate::report::{Exception, Refusal};
 use crate::space::{AddressSpace, Region};
 use crate::state::GuestState;
-use crate::syscall::{self, Answer, Unanswered};
+use crate::syscall::{self, Answer, ExecRequest, Unanswered};
 
 /// Fault code the engine stores for `SVC #imm`.
 ///
@@ -248,6 +248,65 @@ pub struct Run {
     pub divergence: Option<DivergenceReport>,
 }
 
+/// What one image's run did.
+///
+/// A run is one process, and a process can be more than one image: a guest that
+/// execs keeps its descriptors, its root and its working directory and runs
+/// something else. The two are kept apart here so the loop that runs a process
+/// cannot forget the second case: an `exec` request that is dropped would be a run
+/// that silently stopped where the guest asked it to continue.
+enum Step {
+    /// The image ran to its end.
+    Ended(Box<Run>),
+    /// The image asked to be replaced: what it did so far, and what it asked for.
+    Exec(Box<Run>, ExecRequest),
+}
+
+impl Run {
+    /// This run, with what an earlier image in the same process did added to it.
+    ///
+    /// A process that execs is one run to the person reading it: the steps, the
+    /// translations and the calls of every image add up, and the calls stay in the
+    /// order they happened. The output is the concatenation, because each image's
+    /// bytes were taken from the process as it wrote them. Everything else - the
+    /// entry, the final state, the exit - is the last image's, because that is the
+    /// image the run ended in.
+    fn preceded_by(mut self, earlier: Run) -> Run {
+        let Run {
+            steps,
+            translations,
+            syscalls,
+            engine_entries,
+            sp_by_entry,
+            syscall_log,
+            register_windows,
+            stdout,
+            stderr,
+            ..
+        } = earlier;
+        self.steps += steps;
+        self.translations += translations;
+        self.syscalls += syscalls;
+        self.engine_entries += engine_entries;
+        let mut all_sp = sp_by_entry;
+        all_sp.extend(self.sp_by_entry);
+        self.sp_by_entry = all_sp;
+        let mut all_calls = syscall_log;
+        all_calls.extend(self.syscall_log);
+        self.syscall_log = all_calls;
+        let mut all_windows = register_windows;
+        all_windows.extend(self.register_windows);
+        self.register_windows = all_windows;
+        let mut all_out = stdout;
+        all_out.extend(self.stdout);
+        self.stdout = all_out;
+        let mut all_err = stderr;
+        all_err.extend(self.stderr);
+        self.stderr = all_err;
+        self
+    }
+}
+
 /// Run an image, entered at `entry_symbol` or at the image's own entry point.
 ///
 /// # Errors
@@ -372,17 +431,43 @@ pub fn run_image_watching(
 ) -> Result<Run, MaabarError> {
     let mut process = syscall::Process::new(0, 0);
     process.set_root(root.map(std::path::Path::to_path_buf));
-    run_one_image(
-        image,
-        entry_symbol,
-        arguments,
-        slots,
-        trace,
-        peeks,
-        watched_register,
-        diverge,
-        &mut process,
-    )
+    // The image the process is running, which is a different one after an exec.
+    // The first is the caller's; every later one is parsed from the request that
+    // asked for it, so `held` owns what `current` borrows.
+    let mut held: Option<Image>;
+    let mut current = image;
+    let mut so_far: Option<Run> = None;
+    loop {
+        match run_one_image(
+            current,
+            entry_symbol,
+            arguments,
+            slots,
+            trace,
+            peeks,
+            watched_register,
+            diverge,
+            &mut process,
+        )? {
+            Step::Ended(run) => {
+                return Ok(match so_far {
+                    Some(earlier) => run.preceded_by(earlier),
+                    None => *run,
+                });
+            }
+            Step::Exec(run, request) => {
+                // The header was checked when the call was answered; this is the
+                // parse that reads the rest of the image, and its complaint is the
+                // stop a malformed one gets.
+                held = Some(Image::parse(&request.image)?);
+                current = held.as_ref().expect("the image just parsed");
+                so_far = Some(match so_far {
+                    Some(earlier) => run.preceded_by(earlier),
+                    None => *run,
+                });
+            }
+        }
+    }
 }
 
 /// One image's run, with a process that outlives it.
@@ -390,7 +475,8 @@ pub fn run_image_watching(
 /// This is the body of a run: the code map, the loop, and the report, for one
 /// image. A run that execs calls it again with the next image and the same
 /// process, which is why the process is a parameter and not something this
-/// function builds.
+/// function builds, and why an `exec` comes back as a [`Step::Exec`] rather than
+/// as a report: the run is not over, only this image is.
 ///
 /// The engine records every write to a watched register with the guest `pc` that made it,
 /// which is the difference between a value the guest put somewhere and one this
@@ -410,7 +496,7 @@ fn run_one_image(
     watched_register: Option<u8>,
     diverge: bool,
     process: &mut syscall::Process,
-) -> Result<Run, MaabarError> {
+) -> Result<Step, MaabarError> {
     let bodies = image.function_bodies()?;
     if bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
@@ -476,6 +562,7 @@ fn run_one_image(
     let mut engine_entries = 0usize;
     let mut exit = None;
     let mut exception = None;
+    let mut exec_request = None;
     let mut guest_fault = None;
     let mut chain_exit = None;
     let fault = loop {
@@ -579,6 +666,23 @@ fn run_one_image(
                         context.registers[0] = value;
                         entry_point = resume;
                         continue;
+                    }
+                    Ok(Answer::Exec(request)) => {
+                        // A successful exec does not return, so there is no value
+                        // for `X0` and no instruction to resume at: the call ends
+                        // this image, and the loop that runs the process continues
+                        // with the next one. Logged like any other call, with the
+                        // zero a kernel would have left in `X0` had it returned.
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: 0,
+                            before: registers_before,
+                            after: context.registers,
+                        });
+                        exec_request = Some(request);
+                        exception = Some(site);
+                        break fault;
                     }
                     Err(Unanswered { number, detail }) => {
                         // A run that stops here has already answered calls, and
@@ -793,7 +897,7 @@ fn run_one_image(
     let sp_history = space.memory().stack_pointer_history();
     let register_history = space.memory().register_history();
 
-    Ok(Run {
+    let run = Run {
         entry,
         entry_address,
         bodies: body_names,
@@ -818,6 +922,10 @@ fn run_one_image(
         syscall_log,
         engine_entries,
         divergence,
+    };
+    Ok(match exec_request {
+        Some(request) => Step::Exec(Box::new(run), request),
+        None => Step::Ended(Box::new(run)),
     })
 }
 
