@@ -79,9 +79,10 @@ which is the same shape as the snapshot listing's test.
 
 ## Not claimed
 
-- No `fcntl(F_SETPIPE_SZ)`, and the capacity is the constant `PIPE_CAPACITY`, not something a guest
-  can change.
-- No `splice`, `tee` or `vmsplice`.
+- `fcntl(F_GETPIPE_SZ)` answers the buffer's real size, `PIPE_CAPACITY`. `fcntl(F_SETPIPE_SZ)` does
+  not resize anything: a guest that asks gets a stop that names the command, because answering with a
+  size the buffer does not have would be a lie it would act on.
+- `splice`, `tee` and `vmsplice` are refused by name, as is everything else outside the table.
 - No blocking semantics of any kind, which is a divergence with a test rather than a line here: see
   the section above. There is no wake-up, because there is no second thread to do the waking.
 - A pipe cannot cross an `exec`, because nothing here can.

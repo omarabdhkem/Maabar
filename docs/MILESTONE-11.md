@@ -40,6 +40,12 @@ Two things this does not do, said plainly:
 - **Entries are sorted by name.** A host's own order is a fact about its hash table and would make a
   recorded run unrepeatable for a reason that has nothing to do with the guest.
 
+`guest/list_after_write.rs` is the fixture for the live listing, and the only one that asks for that
+order: open `.` with `O_DIRECTORY`, *then* create `made.txt`, *then* read the listing. A snapshot
+taken at the open would not have the new name. The test runs it twice over the same root, so the
+second run finds the file already there and `O_CREAT` without `O_TRUNC` has to open it rather than
+fail.
+
 `guest/relative_paths.rs` is the one that pins `..`: mkdir `/a` and `/a/b`, chdir into `/a/b`,
 create `../data.txt` (which is `/a/data.txt`), write to it, chdir to `/`, read `a/data.txt` and print
 it, then ask for `../data.txt` from the root and check that it does *not* open the file under `/a` -

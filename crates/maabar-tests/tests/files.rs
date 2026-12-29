@@ -243,3 +243,30 @@ fn a_relative_path_steps_up_one_component_and_dot_dot_stops_at_the_root() {
         "and .. from the root did not reach the file under /a"
     );
 }
+
+#[test]
+fn a_file_written_after_the_directory_was_opened_appears_in_its_listing() {
+    // The shape the live listing exists for, and the only test that asks for that
+    // order: open the directory, create a file in it, then read the listing. A
+    // snapshot taken at the open would not have the new name, and this is what
+    // would notice.
+    let directory = root("live", "existing.txt", b"x\n");
+    let image = Image::parse(&guest("list_after_write")).expect("parse");
+    let first = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("first run");
+    assert_eq!(first.exit, Some(0));
+    let text = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert!(
+        text.contains("made.txt"),
+        "the file made after the open is in the listing: {text:?}"
+    );
+    assert!(text.contains("existing.txt"), "and so is the one before it");
+
+    // Twice in a row over the same root: the second run finds `made.txt` already
+    // there, so O_CREAT without O_TRUNC has to open it rather than fail.
+    let second = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("second run");
+    assert_eq!(second.exit, Some(0), "the second run over the same root");
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("made.txt"),
+        "and the file is listed again"
+    );
+}

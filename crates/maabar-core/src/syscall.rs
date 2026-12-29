@@ -708,7 +708,7 @@ pub fn answer(
         17 => Ok(Answer::Return(getcwd(arguments, memory, process))),
         23 => Ok(Answer::Return(dup(arguments, process, 0))),
         24 => Ok(Answer::Return(dup3(arguments, process))),
-        25 => Ok(Answer::Return(fcntl(arguments, process))),
+        25 => fcntl(arguments, process).map(Answer::Return),
         57 => Ok(Answer::Return(close(arguments, process))),
         63 => Ok(Answer::Return(read(arguments, memory, process))),
         79 => Ok(Answer::Return(newfstatat(arguments, memory, process))),
@@ -781,6 +781,9 @@ fn refusal_name(number: u64) -> Option<&'static str> {
         69 => "preadv",
         70 => "pwritev",
         72 => "pselect6",
+        75 => "vmsplice",
+        76 => "splice",
+        77 => "tee",
         98 => "futex",
         129 => "kill",
         130 => "tgkill",
@@ -1657,20 +1660,36 @@ fn dup3(arguments: &[u64; 6], process: &mut Process) -> u64 {
 /// for, which is none of them: there is no `FD_CLOEXEC` because there is no exec,
 /// and no file-status flags because the streams have no state to change. A
 /// command that would have to invent an answer is `EINVAL`.
-fn fcntl(arguments: &[u64; 6], process: &mut Process) -> u64 {
+fn fcntl(arguments: &[u64; 6], process: &mut Process) -> Result<u64, Unanswered> {
     const F_DUPFD: u64 = 0;
     const F_GETFD: u64 = 1;
     const F_SETFD: u64 = 2;
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
+    const F_SETPIPE_SZ: u64 = 1031;
+    const F_GETPIPE_SZ: u64 = 1032;
     const O_RDONLY: u64 = 0;
     const O_WRONLY: u64 = 1;
     let (descriptor, command, argument) = (arguments[0], arguments[1], arguments[2]);
     let Some(stream) = process.descriptors.stream(descriptor) else {
-        return negated(EBADF);
+        return Ok(negated(EBADF));
     };
-    match command {
+    Ok(match command {
         F_GETFD | F_SETFD | F_SETFL => 0,
+        // The pipe's size is a constant here, and reporting it is a true answer.
+        // Resizing it is not: answering with a size the buffer does not have would
+        // be a lie the guest would act on, so the run stops and says which command
+        // it was.
+        F_GETPIPE_SZ if matches!(stream, Stream::Pipe { .. }) => PIPE_CAPACITY as u64,
+        F_SETPIPE_SZ if matches!(stream, Stream::Pipe { .. }) => {
+            return Err(Unanswered {
+                number: 25,
+                detail: Some(format!(
+                    "fcntl F_SETPIPE_SZ: this emulator's pipe is a fixed {PIPE_CAPACITY}-byte buffer and cannot be resized"
+                )),
+            });
+        }
+        F_GETPIPE_SZ | F_SETPIPE_SZ => negated(EINVAL),
         F_GETFL => match stream {
             Stream::Input => O_RDONLY,
             Stream::Output | Stream::Error | Stream::Null => O_WRONLY,
@@ -1691,7 +1710,7 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> u64 {
             .insert(stream, argument)
             .unwrap_or(negated(EBADF)),
         _ => negated(EINVAL),
-    }
+    })
 }
 
 /// `fstat(fd, statbuf)`: what this process can truthfully say about a stream.
@@ -3197,6 +3216,60 @@ mod tests {
         );
     }
     #[test]
+    fn a_pipe_reports_its_size_and_refuses_to_be_resized() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(59, &[0x1100, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let read_end = memory.read_width(0x1100, 4).expect("read end");
+        // F_GETPIPE_SZ is a true answer: the buffer is exactly this big.
+        assert_eq!(
+            answer(25, &[read_end, 1032, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(PIPE_CAPACITY as u64))
+        );
+        // F_SETPIPE_SZ is not: the run stops and names the command, rather than
+        // answering with a size the buffer does not have.
+        let refused = answer(
+            25,
+            &[read_end, 1031, 4096, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        )
+        .expect_err("a pipe here cannot be resized");
+        assert_eq!(refused.number, 25);
+        assert!(
+            refused
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("fcntl F_SETPIPE_SZ:"),
+            "the stop names the command: {:?}",
+            refused.detail
+        );
+        // And on something that is not a pipe the command is EINVAL, as a kernel
+        // answers it.
+        assert_eq!(
+            answer(25, &[1, 1032, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EINVAL)))
+        );
+    }
+
+    #[test]
+    fn the_pipe_splicing_calls_are_refused_by_name() {
+        let (mut memory, mut process) = page();
+        for (number, name) in [(75, "vmsplice"), (76, "splice"), (77, "tee")] {
+            let refused = answer(number, &[0; 6], &mut memory, &mut process)
+                .expect_err("none of these is answered");
+            assert_eq!(refused.number, number);
+            assert_eq!(
+                refused.detail.as_deref(),
+                Some(&*format!("{name} is not answered by this emulator"))
+            );
+        }
+    }
+
+    #[test]
     fn the_table_names_the_calls_it_answers() {
         assert_eq!(call(64).map(|call| call.name), Some("write"));
         assert_eq!(call(93).map(|call| call.name), Some("exit"));
@@ -3563,20 +3636,20 @@ mod tests {
     #[test]
     fn fcntl_answers_only_the_commands_it_has_state_for() {
         let mut process = Process::new(0x20_0000, 0x7fff_0000_0000);
-        assert_eq!(fcntl(&[1, 1, 0, 0, 0, 0], &mut process), 0, "F_GETFD");
+        assert_eq!(fcntl(&[1, 1, 0, 0, 0, 0], &mut process), Ok(0), "F_GETFD");
         assert_eq!(
             fcntl(&[1, 3, 0, 0, 0, 0], &mut process),
-            1,
+            Ok(1),
             "F_GETFL says write-only for standard output"
         );
         assert_eq!(
             fcntl(&[1, 99, 0, 0, 0, 0], &mut process),
-            negated(EINVAL),
+            Ok(negated(EINVAL)),
             "a command with no answer here"
         );
         assert_eq!(
             fcntl(&[9, 1, 0, 0, 0, 0], &mut process),
-            negated(EBADF),
+            Ok(negated(EBADF)),
             "a descriptor that is not open"
         );
     }
