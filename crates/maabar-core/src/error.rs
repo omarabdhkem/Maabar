@@ -86,7 +86,10 @@ pub enum MaabarError {
     ///
     /// The table is explicit: a number it does not hold is refused by number
     /// rather than guessed at.
-    #[error("unimplemented supervisor call {number} at {site}")]
+    #[error(
+        "unimplemented supervisor call {number} at {site}{}",
+        .detail.as_ref().map_or_else(String::new, |detail| format!(": {detail}"))
+    )]
     UnimplementedSyscall {
         /// The call number the guest put in `X8`.
         number: u64,
@@ -193,4 +196,43 @@ pub enum MaabarError {
     /// The host refused to seal the translated code as executable.
     #[error("executable memory: {0}")]
     ExecutableMemory(#[from] std::io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stop(detail: Option<&str>) -> MaabarError {
+        MaabarError::UnimplementedSyscall {
+            number: 56,
+            detail: detail.map(str::to_owned),
+            site: "svc #0 in _start at 0x2101d8".to_owned(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_stop_says_what_the_call_asked_for_when_the_emulator_knows() {
+        // The detail was collected and then dropped for a while: a refusal that
+        // named the path and the reason reached nobody who ran the CLI. A message
+        // that carries the reason is the whole point of collecting it.
+        let with = stop(Some(
+            "openat refused for the path `/hello.txt`: no root was given",
+        ))
+        .to_string();
+        assert!(
+            with.contains("unimplemented supervisor call 56"),
+            "the number is still named: {with}"
+        );
+        assert!(
+            with.contains("no root was given"),
+            "and so is the reason: {with}"
+        );
+        let without = stop(None).to_string();
+        assert!(
+            !without.ends_with(':') && !without.contains(": "),
+            "a stop with no detail does not trail a colon: {without}"
+        );
+    }
 }

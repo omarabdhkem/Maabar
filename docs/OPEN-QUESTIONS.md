@@ -27,7 +27,29 @@ refused program fails in a way a person can read or in a way that looks like its
 Until this is answered, `socket`, `bind`, `listen`, `accept`, `connect`, `sendto` and `recvfrom` are
 refused by name, and nothing in the tree is written to make the answer easier to implement later.
 
-## 2. The engine pin
+## 2. execve: what a guest may run
+
+`execve` is refused by name today. A program that runs a program is the next thing a user-mode
+emulator is asked for after files and pipes, and it is a decision for the same reason sockets are: the
+answer decides what the host's disk and process table are exposed to.
+
+The questions that settle it:
+
+1. May a guest `exec` at all?
+2. If yes, what may it exec - any path under its root that is an AArch64 ELF, or a list?
+3. Does the new image inherit the root and the working directory, or start again at the root?
+4. What does the guest see when an `exec` is refused: `EACCES`, `ENOEXEC`, or a refusal by number that
+   stops the run and names the call?
+
+The fourth is the same question as the socket one, and it has the same answer: a refusal that stops
+the run and says which call it was is a program that fails legibly, and an errno a guest acts on is a
+program that fails in a way that looks like its own bug.
+
+Until this is answered, `execve` stays in the refusal list and nothing in the tree is written to make
+an answer easier to implement. What is *not* blocked by it: the refusal list itself, the tests that
+hold it to the table, and anything that does not need a second process.
+
+## 3. The engine pin
 
 `main` names one engine commit and the branch names another. Moving the pin is a change that makes
 every number in this repository belong to a different engine, so it is not a decision to take in a

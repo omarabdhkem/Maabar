@@ -3269,6 +3269,55 @@ mod tests {
         }
     }
 
+    /// The table and the refusal list are checked as lists, not one entry at a
+    /// time.
+    ///
+    /// Two of these would have caught a defect from this week: a call that is
+    /// answered and has no name is why a trace printed `call 34` for `mkdirat` -
+    /// the answer worked and the label was missing - and a number in both lists
+    /// would be a call the emulator both answers and says it refuses.
+    #[test]
+    fn every_call_the_emulator_answers_has_a_name_and_is_not_also_refused() {
+        let (mut memory, mut process) = page();
+        let mut answered = Vec::new();
+        for number in 0..=400u64 {
+            if answer(number, &[0; 6], &mut memory, &mut process).is_ok() {
+                answered.push(number);
+                assert!(
+                    call(number).is_some(),
+                    "call {number} is answered and has no name, so a trace prints `call {number}`"
+                );
+                assert!(
+                    refusal_name(number).is_none(),
+                    "call {number} is answered and is also in the refusal list"
+                );
+            }
+        }
+        assert!(
+            answered.len() >= 20,
+            "the probe reached the table: {answered:?}"
+        );
+    }
+
+    #[test]
+    fn the_refusal_list_holds_no_call_the_table_answers() {
+        let mut named = Vec::new();
+        for number in 0..=400u64 {
+            if let Some(name) = refusal_name(number) {
+                assert!(
+                    call(number).is_none(),
+                    "{name} ({number}) is in the refusal list and the table answers it"
+                );
+                assert!(!name.is_empty(), "{number} has an empty name");
+                named.push((number, name));
+            }
+        }
+        assert!(
+            named.len() >= 10,
+            "the refusal list is not empty: {named:?}"
+        );
+    }
+
     #[test]
     fn the_table_names_the_calls_it_answers() {
         assert_eq!(call(64).map(|call| call.name), Some("write"));
