@@ -37,6 +37,8 @@ pub const EIO: u64 = 5;
 pub const EACCES: u64 = 13;
 /// Linux's `ENOEXEC`: the file is not an image this machine can run.
 pub const ENOEXEC: u64 = 8;
+/// Linux's `ECHILD`: there is no child to wait for.
+pub const ECHILD: u64 = 10;
 /// Linux's `EEXIST`: the file is already there and was not to be replaced.
 pub const EEXIST: u64 = 17;
 /// Linux's `EISDIR`: the path names a directory and the call wanted a file.
@@ -106,6 +108,7 @@ pub fn call(number: u64) -> Option<Call> {
         214 => "brk",
         220 => "clone",
         221 => "execve",
+        260 => "wait4",
         // 96, not 218: this ABI is the asm-generic table, where 96 is
         // set_tid_address and 218 is request_key. 218 is the x86_64 number, and the
         // fixture carried it too, so the two agreed with each other and not with the
@@ -462,6 +465,22 @@ pub struct Unanswered {
 /// puts it, and an anonymous mapping grows down from the page below the thread
 /// block, which is where a kernel puts those too. Neither can take memory the
 /// other holds, because they grow towards each other from two ends.
+/// A process this one forked.
+///
+/// A child that has exited but has not been waited for is a zombie: its status is
+/// here and `wait4` is the only thing that takes it away. A second wait for the same
+/// pid is `ECHILD`, which is the difference between a zombie and a child that never
+/// died.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    /// The pid the parent was given.
+    pub pid: u64,
+    /// The status it exited with, or `None` when its run did not end in an exit.
+    pub status: Option<u8>,
+    /// Whether a `wait4` has taken the status away.
+    pub reaped: bool,
+}
+
 /// What the descriptors point at: the files, directories and pipes a process holds.
 ///
 /// One of these can be shared by more than one process after a fork, which is why
@@ -503,6 +522,8 @@ pub struct Process {
     /// The blocked-signal mask, as the guest set it. Nothing is ever delivered,
     /// so this is bookkeeping and says so.
     sigprocmask: u64,
+    /// The processes this one forked, in the order it forked them.
+    children: Vec<Child>,
 }
 
 impl Process {
@@ -521,6 +542,7 @@ impl Process {
             heap_end: heap_start,
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
             sigprocmask: 0,
+            children: Vec::new(),
         }
     }
 
@@ -770,6 +792,35 @@ impl Process {
         self.objects.borrow().pipes.iter().all(Option::is_none)
     }
 
+    /// Record a child this process forked, before it runs.
+    pub fn add_child(&mut self, pid: u64) {
+        self.children.push(Child {
+            pid,
+            status: None,
+            reaped: false,
+        });
+    }
+
+    /// Record what a child exited with.
+    pub fn set_child_status(&mut self, pid: u64, status: Option<u8>) {
+        if let Some(child) = self.children.iter_mut().find(|child| child.pid == pid) {
+            child.status = status;
+        }
+    }
+
+    /// Take a child's status away, which is what a wait does.
+    fn reap(&mut self, index: usize) {
+        if let Some(child) = self.children.get_mut(index) {
+            child.reaped = true;
+        }
+    }
+
+    /// The children this process forked, in order.
+    #[must_use]
+    pub fn children(&self) -> &[Child] {
+        &self.children
+    }
+
     /// A copy of this process for a forked child: its own descriptor table, and
     /// the objects behind it shared with the parent.
     ///
@@ -790,6 +841,9 @@ impl Process {
             heap_end: self.heap_end,
             mapping_top: self.mapping_top,
             sigprocmask: self.sigprocmask,
+            // A child starts with no children of its own: the parent's are its
+            // siblings, not its.
+            children: Vec::new(),
         }
     }
 
@@ -941,6 +995,7 @@ pub fn answer(
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         220 => Ok(Answer::Fork),
+        260 => Ok(Answer::Return(wait4(arguments, memory, process))),
         221 => execve(arguments, memory, process),
         96 => Ok(Answer::Return(1)),
         222 => Ok(Answer::Return(mmap(arguments, memory, process))),
@@ -995,7 +1050,6 @@ fn refusal_name(number: u64) -> Option<&'static str> {
         130 => "tgkill",
         131 => "sigaltstack is answered, sigqueue is not",
         139 => "rt_sigreturn",
-        260 => "wait4",
         281 => "socket",
         282 => "bind",
         283 => "listen",
@@ -1272,6 +1326,51 @@ fn execve(
         argv,
         envp,
     }))
+}
+
+/// `wait4(pid, status, options, rusage)`: the pid of a child that has exited, or an errno.
+///
+/// The children here have already run - a fork runs its child to its exit - so a wait
+/// never blocks and `WNOHANG` finds the same child a blocking wait would. What the
+/// wait does is take the status away: the child's exit code is written into the
+/// guest's own word, encoded the way a kernel encodes a normal exit, and the child is
+/// reaped. A second wait for that pid finds nothing and answers `ECHILD`, which is
+/// what a program that waits twice has to be able to rely on.
+///
+/// `pid` is -1 for any child or a pid this process forked. A process group, or an
+/// option this emulator does not implement, is `EINVAL` rather than a guess.
+fn wait4(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    const WNOHANG: u64 = 1;
+    let (pid, status_pointer, options) = (arguments[0], arguments[1], arguments[2]);
+    // The pid is an `int` in the ABI, so the low 32 bits are what a kernel compares.
+    let wanted = i64::from(pid as i32);
+    if wanted < -1 {
+        return negated(EINVAL);
+    }
+    if options & !WNOHANG != 0 {
+        return negated(EINVAL);
+    }
+    let Some(index) = process
+        .children()
+        .iter()
+        .position(|child| !child.reaped && (wanted == -1 || child.pid as i64 == wanted))
+    else {
+        return negated(ECHILD);
+    };
+    let child = process.children()[index].clone();
+    // A child that stopped without exiting has no status to report, and inventing one
+    // would be a lie about how the child died.
+    let Some(status) = child.status else {
+        return negated(ECHILD);
+    };
+    if status_pointer != 0 {
+        let word = u32::from(status) << 8;
+        if !write_guest(memory, status_pointer, &word.to_le_bytes()) {
+            return negated(EFAULT);
+        }
+    }
+    process.reap(index);
+    child.pid
 }
 
 /// Whether these bytes are an AArch64 ELF executable.

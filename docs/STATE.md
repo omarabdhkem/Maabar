@@ -30,8 +30,8 @@ The slices, in the order they landed:
 - execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
   outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
 
-163 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present. `scripts/test-census.sh` prints `163 test(s), all in the census`.
+166 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present. `scripts/test-census.sh` prints `166 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -186,9 +186,22 @@ and reports one child at pid 2 that exited 7 - so the child ran, the descriptors
 memory was not. Copying the child's objects instead of sharing them leaves the parent reading nothing;
 that is the red run this test was proved against.
 
-Steps 4 and 5 are not built: `wait4` (the status is recorded on the run, not yet reapable by the
-parent), the zombie state, and the edges. `kill` and `tgkill` stay refused by name and signals stay
-accepted and ignored, as `docs/OPEN-QUESTIONS.md` section 4 says.
+Step 4 is in: `wait4` takes the status away. The child's exit code is written into the guest's own
+word the way a kernel encodes a normal exit (`status << 8`), the child is reaped, and a second wait for
+the same pid answers `ECHILD` - which is what a program that waits twice has to be able to rely on, and
+what separates a zombie from a child that never died. `-1` waits for any child and a pid waits for that
+one; a process group or an option this emulator does not implement is `EINVAL` rather than a guess. The
+parent never blocks, because its child has already run to its exit.
+
+`guest/fork_wait.rs` is the proof: it forks, waits, decodes the status to 7, waits again and requires
+`ECHILD`, then reads the pipe the child wrote. The run exits 9 when all four hold. Making `reap` a no-op
+fails it on the second wait, which is the assertion that earns the step. Two more fixtures cover the
+other side: a wait with no children, and a wait for a pid that is not a child, both `ECHILD` and both
+carried on rather than stopping the run.
+
+Step 5 is the edges, written down rather than built: `kill` and `tgkill` stay refused by name, signals
+stay accepted and ignored, a child that faults stops the run instead of reporting a signal status, and a
+grandchild is not in the run's report.
 
 ## Still open
 

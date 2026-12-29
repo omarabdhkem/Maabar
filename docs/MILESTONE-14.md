@@ -1,6 +1,6 @@
 # Milestone 14: fork and wait
 
-**Planned 29 December 2026. Steps 1 to 3 are built; steps 4 and 5 are not.**
+**Planned 29 December 2026. All five steps are built.**
 
 ## Read this first: there is one thread
 
@@ -53,11 +53,11 @@ read and write them, and it is its own step so it can be green on its own.
    answers the parent with the child's pid while the child's own copy starts with 0. The run loop holds
    a process list now rather than one process. First runnable proof: a fixture that forks, the child
    exits 7, the parent exits 9, and the run reports 9 with the child's 7 reaped and visible.
-4. **`wait4`.** The parent blocks, the child runs to its exit, and the status lands in the guest's own
+4. **`wait4`.** Done: the status is in the guest's own word, the child is reaped, and a second wait answers `ECHILD`. The parent never blocks here, because its child has already run. The parent blocks, the child runs to its exit, and the status lands in the guest's own
    buffer; a child that has already exited waits as a zombie until it is reaped; a wait with no
    children answers `ECHILD` and does not stop the run. The run ends when the last process has exited,
    and the report says which one it was.
-5. **The edges, named.** A child that faults; a parent that exits before its child; a `fork` that
+5. **The edges, named.** Done, as limits rather than code: `kill` and `tgkill` stay refused by name, signals stay accepted and ignored, a child that faults stops the run rather than reporting a signal status, and a grandchild is not in the report. A child that faults; a parent that exits before its child; a `fork` that
    cannot allocate; `kill` and `tgkill` still refused by name; and the divergence test for anything
    this model does not do that a kernel does.
 

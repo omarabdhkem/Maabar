@@ -647,7 +647,6 @@ fn run_loop(
     let mut exit = None;
     let mut exception = None;
     let mut exec_request = None;
-    let mut children: Vec<(u64, Option<u8>)> = Vec::new();
     let mut guest_fault = None;
     let mut chain_exit = None;
     let fault = loop {
@@ -768,7 +767,7 @@ fn run_loop(
                         if !bodies.iter().any(|body| body.address == resume) {
                             return Err(MaabarError::CannotResume { address });
                         }
-                        let pid = 2 + children.len() as u64;
+                        let pid = 2 + process.children().len() as u64;
                         let mut child_process = process.forked();
                         let mut child_space = space.duplicate()?;
                         let (child_map, _) = code_map(bodies, slots)?;
@@ -841,8 +840,10 @@ fn run_loop(
                         syscalls += child_run.syscalls;
                         engine_entries += child_run.engine_entries;
                         syscall_log.extend(child_run.syscall_log);
-                        children.extend(child_run.children);
-                        children.push((pid, child_run.exit));
+                        // The child is the process's, so `wait4` can find it and the
+                        // report can say what it exited with.
+                        process.add_child(pid);
+                        process.set_child_status(pid, child_run.exit);
 
                         context.registers[0] = pid;
                         entry_point = resume;
@@ -1102,7 +1103,11 @@ fn run_loop(
         register_windows,
         syscall_log,
         engine_entries,
-        children,
+        children: process
+            .children()
+            .iter()
+            .map(|child| (child.pid, child.status))
+            .collect(),
         divergence,
     };
     Ok(match exec_request {
