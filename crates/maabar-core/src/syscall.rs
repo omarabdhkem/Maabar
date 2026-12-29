@@ -359,6 +359,9 @@ pub struct Process {
     dirs: Vec<Option<OpenDir>>,
     /// The directory the guest's paths resolve under, canonical, when one was given.
     root: Option<std::path::PathBuf>,
+    /// The guest's working directory, as a path inside the root. It starts at
+    /// `/`, which is the root itself.
+    cwd: String,
     /// First address of the heap.
     heap_start: u64,
     /// The current program break: the first byte past the heap.
@@ -382,6 +385,7 @@ impl Process {
             files: Vec::new(),
             dirs: Vec::new(),
             root: None,
+            cwd: "/".to_owned(),
             heap_start,
             heap_end: heap_start,
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
@@ -403,6 +407,17 @@ impl Process {
     #[must_use]
     pub fn root(&self) -> Option<&std::path::Path> {
         self.root.as_deref()
+    }
+
+    /// The guest's working directory, as a path inside the root.
+    #[must_use]
+    pub fn working_directory(&self) -> &str {
+        &self.cwd
+    }
+
+    /// Set the working directory, already resolved and checked.
+    fn set_working_directory(&mut self, directory: String) {
+        self.cwd = directory;
     }
 
     /// Put an open file in a descriptor slot, and answer with the descriptor.
@@ -583,7 +598,7 @@ pub fn answer(
         64 => Ok(Answer::Return(write(arguments, memory, process))),
         66 => Ok(Answer::Return(writev(arguments, memory, process))),
         29 => Ok(Answer::Return(ioctl(arguments, process))),
-        17 => Ok(Answer::Return(getcwd(arguments, memory))),
+        17 => Ok(Answer::Return(getcwd(arguments, memory, process))),
         23 => Ok(Answer::Return(dup(arguments, process, 0))),
         24 => Ok(Answer::Return(dup3(arguments, process))),
         25 => Ok(Answer::Return(fcntl(arguments, process))),
@@ -597,6 +612,9 @@ pub fn answer(
         62 => Ok(Answer::Return(lseek(arguments, process))),
         61 => Ok(Answer::Return(getdents64(arguments, memory, process))),
         34 => Ok(Answer::Return(mkdirat(arguments, memory, process))),
+        35 => Ok(Answer::Return(unlinkat(arguments, memory, process))),
+        38 => Ok(Answer::Return(renameat(arguments, memory, process))),
+        49 => Ok(Answer::Return(chdir(arguments, memory, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -721,7 +739,7 @@ fn openat(
             )),
         });
     };
-    let Some(path) = resolve(&root, &text) else {
+    let Some(path) = resolve(&root, process.working_directory(), &text) else {
         return Err(Unanswered {
             number: 56,
             detail: Some(format!(
@@ -808,9 +826,16 @@ fn openat(
 /// inside the root after the host's own links are followed. A path that does not
 /// exist yet is fine - `O_CREAT` has to be able to create one - because the
 /// parent is what is checked.
-fn resolve(root: &std::path::Path, guest: &str) -> Option<std::path::PathBuf> {
+fn resolve(root: &std::path::Path, cwd: &str, guest: &str) -> Option<std::path::PathBuf> {
     let mut parts: Vec<&str> = Vec::new();
-    for part in guest.split('/') {
+    // A relative path starts where the guest is; an absolute one starts at the
+    // root, which is what `/` means to a guest that has a root.
+    let mut sources: Vec<&str> = Vec::new();
+    if !guest.starts_with('/') {
+        sources.extend(cwd.split('/').filter(|part| !part.is_empty()));
+    }
+    sources.extend(guest.split('/'));
+    for part in sources {
         match part {
             "" | "." => {}
             ".." => return None,
@@ -1464,7 +1489,7 @@ fn newfstatat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
         // No root, no files: a path that names one is not there.
         return negated(ENOENT);
     };
-    let Some(path) = resolve(&root, &shown) else {
+    let Some(path) = resolve(&root, process.working_directory(), &shown) else {
         return negated(EACCES);
     };
     let Ok(metadata) = std::fs::metadata(&path) else {
@@ -1572,12 +1597,112 @@ fn mkdirat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) ->
     let Some(root) = process.root.clone() else {
         return negated(EACCES);
     };
-    let Some(path) = resolve(&root, &shown) else {
+    let Some(path) = resolve(&root, process.working_directory(), &shown) else {
         return negated(EACCES);
     };
     match std::fs::create_dir(&path) {
         Ok(()) => 0,
         Err(error) => errno_of(&error),
+    }
+}
+
+/// `unlinkat(dirfd, path, flags)`: 0, or a negative errno.
+///
+/// `AT_REMOVEDIR` removes a directory and anything else removes a file, which is
+/// how `rmdir` and `unlink` reach a kernel. A directory that still holds
+/// something is `ENOTEMPTY` from the host, which is the true answer.
+fn unlinkat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    /// `AT_REMOVEDIR`: remove a directory rather than a file.
+    const AT_REMOVEDIR: u64 = 0x200;
+    let (dirfd, path, flags) = (arguments[0], arguments[1], arguments[2]);
+    let Some(shown) = guest_path(memory, path) else {
+        return negated(EFAULT);
+    };
+    if dirfd as u32 != AT_FDCWD as u32 {
+        return negated(EINVAL);
+    }
+    let Some(root) = process.root.clone() else {
+        return negated(EACCES);
+    };
+    let Some(path) = resolve(&root, process.working_directory(), &shown) else {
+        return negated(EACCES);
+    };
+    let result = if flags & AT_REMOVEDIR != 0 {
+        std::fs::remove_dir(&path)
+    } else {
+        std::fs::remove_file(&path)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// `renameat(olddirfd, oldpath, newdirfd, newpath)`: 0, or a negative errno.
+///
+/// Both paths resolve under the root, so a rename cannot move something out of it.
+fn renameat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    let (old_dirfd, old_path, new_dirfd, new_path) =
+        (arguments[0], arguments[1], arguments[2], arguments[3]);
+    if old_dirfd as u32 != AT_FDCWD as u32 || new_dirfd as u32 != AT_FDCWD as u32 {
+        return negated(EINVAL);
+    }
+    let Some(old_shown) = guest_path(memory, old_path) else {
+        return negated(EFAULT);
+    };
+    let Some(new_shown) = guest_path(memory, new_path) else {
+        return negated(EFAULT);
+    };
+    let Some(root) = process.root.clone() else {
+        return negated(EACCES);
+    };
+    let cwd = process.working_directory().to_owned();
+    let Some(from) = resolve(&root, &cwd, &old_shown) else {
+        return negated(EACCES);
+    };
+    let Some(to) = resolve(&root, &cwd, &new_shown) else {
+        return negated(EACCES);
+    };
+    match std::fs::rename(&from, &to) {
+        Ok(()) => 0,
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// `chdir(path)`: 0, or a negative errno.
+///
+/// The working directory is a path inside the root, and a relative path after it
+/// starts there. `..` is refused as it is everywhere else, so a guest cannot walk
+/// out of its root by changing into it and back out again.
+fn chdir(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    let Some(shown) = guest_path(memory, arguments[0]) else {
+        return negated(EFAULT);
+    };
+    let Some(root) = process.root.clone() else {
+        return negated(EACCES);
+    };
+    let Some(path) = resolve(&root, process.working_directory(), &shown) else {
+        return negated(EACCES);
+    };
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => {
+            process.set_working_directory(guest_form(&root, &path));
+            0
+        }
+        Ok(_) => negated(ENOTDIR),
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// The guest's own spelling of a host path under the root: `/` for the root, and
+/// `/a/b` for a directory two deep.
+fn guest_form(root: &std::path::Path, path: &std::path::Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(std::path::Path::new(""));
+    let text = relative.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{text}")
     }
 }
 
@@ -1677,15 +1802,22 @@ fn clock_gettime(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
 /// It has no directory to report and no way to change one, so `/` is the whole
 /// truth about it: a path built from this names the root, which is where a process
 /// with no working directory is.
-fn getcwd(arguments: &[u64; 6], memory: &mut GuestMemory) -> u64 {
+fn getcwd(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u64 {
     let (buffer, size) = (arguments[0], arguments[1]);
-    if size < 2 {
+    let directory = process.working_directory().as_bytes();
+    let needed = directory.len() as u64 + 1;
+    if size < needed {
         return negated(EINVAL);
     }
-    match memory
-        .write_width(buffer, 1, u64::from(b'/'))
-        .and_then(|()| memory.write_width(buffer + 1, 1, 0))
-    {
+    for (index, byte) in directory.iter().enumerate() {
+        if memory
+            .write_width(buffer + index as u64, 1, u64::from(*byte))
+            .is_err()
+        {
+            return negated(EFAULT);
+        }
+    }
+    match memory.write_width(buffer + directory.len() as u64, 1, 0) {
         Ok(()) => buffer,
         Err(_) => negated(EFAULT),
     }
@@ -2493,6 +2625,51 @@ mod tests {
         );
     }
 
+    /// The divergence this file model has, named as a divergence rather than left
+    /// as a sentence in a doc.
+    ///
+    /// A listing is taken when the directory is opened, not when the guest reads
+    /// it, so a program that creates a file and then lists the directory it is in
+    /// gets an answer that is wrong and looks fine. That is the failure shape this
+    /// project exists to avoid, so it is a test: when the listing becomes live,
+    /// this fails, and whoever makes it live has to delete this deliberately
+    /// rather than discover it later.
+    #[test]
+    fn a_listing_is_a_snapshot_taken_when_the_directory_was_opened() {
+        let (mut memory, mut process, directory) = rooted();
+        let mut path = b"/".to_vec();
+        path.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &path));
+        let descriptor = openat(
+            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &memory,
+            &mut process,
+        )
+        .expect("the directory opens");
+        // A file that appears after the open is not in this listing.
+        std::fs::write(directory.join("later.txt"), b"later").expect("a file after the open");
+        let written = match answer(
+            61,
+            &[descriptor, 0x1100, 512, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        ) {
+            Ok(Answer::Return(written)) => written,
+            other => panic!("getdents64 was not answered with a count: {other:?}"),
+        };
+        assert!(written > 0, "the listing is not empty");
+        let listing = guest_bytes(&memory, 0x1100, written).expect("the records are in memory");
+        let text = String::from_utf8_lossy(listing).into_owned();
+        assert!(
+            text.contains("data.txt"),
+            "the file that was there at the open is listed"
+        );
+        assert!(
+            !text.contains("later.txt"),
+            "and the one that appeared afterwards is not: this is the snapshot, and it is a divergence"
+        );
+    }
+
     #[test]
     fn the_table_names_the_calls_it_answers() {
         assert_eq!(call(64).map(|call| call.name), Some("write"));
@@ -3146,16 +3323,37 @@ mod tests {
         memory
             .map_region(0x30_0000, vec![0u8; 0x1000])
             .expect("map");
-        assert_eq!(getcwd(&[0x30_0000, 64, 0, 0, 0, 0], &mut memory), 0x30_0000);
+        let process = Process::new(0x20_0000, 0x7fff_0000_0000);
+        assert_eq!(
+            getcwd(&[0x30_0000, 64, 0, 0, 0, 0], &mut memory, &process),
+            0x30_0000
+        );
         assert_eq!(
             memory.read_width(0x30_0000, 1).expect("byte"),
             u64::from(b'/')
         );
         assert_eq!(memory.read_width(0x30_0001, 1).expect("byte"), 0);
         assert_eq!(
-            getcwd(&[0x30_0000, 1, 0, 0, 0, 0], &mut memory),
+            getcwd(&[0x30_0000, 1, 0, 0, 0, 0], &mut memory, &process),
             negated(EINVAL),
             "a buffer that cannot hold the slash and its terminator"
         );
+
+        // And after a chdir it reports where the guest is, not the root.
+        let (mut memory, mut process, _directory) = rooted();
+        let mut path = b"/".to_vec();
+        path.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &path));
+        assert_eq!(
+            answer(49, &[0x1000, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "chdir(\"/\")"
+        );
+        assert_eq!(
+            getcwd(&[0x1100, 64, 0, 0, 0, 0], &mut memory, &process),
+            0x1100
+        );
+        let byte = memory.read_width(0x1100, 1).expect("byte");
+        assert_eq!(byte, u64::from(b'/'), "the root is still the root");
     }
 }

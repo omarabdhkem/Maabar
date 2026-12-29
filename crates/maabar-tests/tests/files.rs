@@ -161,3 +161,32 @@ fn a_directory_is_not_readable_with_read() {
         "the fixture's status for a read that returned nothing"
     );
 }
+
+#[test]
+fn a_guest_makes_and_cleans_up_after_itself() {
+    // mkdir, chdir, getcwd, create with a relative path, write, close, rename,
+    // reopen, read back, unlink, chdir to the root, rmdir. Exit 0 means every step
+    // answered what it should, and the root being empty afterwards is the half
+    // that makes a test able to run twice.
+    let directory = root("lifecycle", "keep.txt", b"not touched\n");
+    let image = Image::parse(&guest("file_lifecycle")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("run");
+    assert_eq!(run.exit, Some(0), "every step of the lifecycle worked");
+    assert_eq!(run.syscalls, 13, "the whole sequence, and its exit");
+    let mut left: Vec<String> = std::fs::read_dir(&directory)
+        .expect("read the root")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["keep.txt"],
+        "the guest removed what it made and left what it did not"
+    );
+}

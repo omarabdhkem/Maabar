@@ -45,6 +45,26 @@ the offset its own record says: 163 steps, 10 calls, exit 0, sixteen bytes out f
 files and one subdirectory. The fixture parses the record itself, so a wrong offset in this
 emulator's record prints garbage rather than passing.
 
+## Making a mess and cleaning it up
+
+`mkdirat`, `unlinkat` (with `AT_REMOVEDIR` for `rmdir`), `renameat` and `chdir`, and `getcwd` reports
+where the guest actually is. A relative path starts at the working directory; `..` is refused there
+as it is everywhere else, so a guest cannot walk out of its root by changing into it and back out.
+Both paths of a rename resolve under the root, so a rename cannot move something out of it.
+
+`guest/file_lifecycle.rs` runs the whole sequence - mkdir, chdir, getcwd, create with a relative
+path, write, close, rename, reopen, read the byte back, unlink, chdir to the root, rmdir - and exits
+with the number of the first step that did not work: 106 steps, 13 calls, exit 0, and the root empty
+of everything it made afterwards.
+
+## The snapshot listing is a divergence, and it is a test
+
+The listing is taken when the directory is opened, not when the guest reads it, so a program that
+creates a file and then lists the directory it is in gets a wrong answer that looks fine. A sentence
+in a document is not where that belongs: `a_listing_is_a_snapshot_taken_when_the_directory_was_opened`
+in `maabar_core::syscall` asserts the snapshot, so making the listing live breaks a test and has to be
+a deliberate change rather than a discovery.
+
 ## What is refused, and why it is refused rather than answered
 
 - **A path outside the root.** `..` is refused rather than normalised, and a path whose parent
@@ -97,9 +117,9 @@ the bytes in the host file, which are two places a wrong answer would show.
 
 ## What this milestone does not claim
 
-- No `chdir`: a guest's working directory is the root, and a path is resolved against the root
-  whether or not it starts with `/`.
-- No `unlinkat`, `renameat`, `rmdir` or `symlinkat`: they are refused by number as before.
+- No `symlinkat`, `linkat`, `fchmodat` or `utimensat`: they are refused by number as before.
+- `..` is refused rather than normalised, in a relative path as in an absolute one, so a guest cannot
+  walk up out of a subdirectory by name. That is a limitation a program that uses `../` will meet.
 - No pipes, sockets, or devices beyond `/dev/null`. `ioctl` still answers `ENOTTY` for everything.
 - No permissions or ownership: `fstat` reports `-1` for user and group, as it did for the streams,
   and the host's own permissions are what decide an open.
