@@ -473,6 +473,15 @@ fn main() -> ExitCode {
     if run.syscalls > 0 {
         eprintln!("syscalls answered: {}", run.syscalls);
     }
+    // What the run forked, in the order it forked it. A run that became two processes
+    // and a run that never did look the same in the summary otherwise, and the child's
+    // status is the only place a parent's wait gets its answer from.
+    for (pid, status) in &run.children {
+        match status {
+            Some(status) => eprintln!("child {pid} exited {status}"),
+            None => eprintln!("child {pid} did not exit"),
+        }
+    }
     // One line that a reader can use to disbelieve the run: how it ended, where,
     // and how many bytes each stream carried. A run that prints nothing and a run
     // that never got to print look the same without it.
