@@ -192,6 +192,35 @@ fn a_guest_makes_and_cleans_up_after_itself() {
 }
 
 #[test]
+fn a_guest_sends_bytes_through_a_socket_pair_and_out_the_other_side() {
+    // socketpair, a read before anything is written, then a write at one end and a
+    // read at the other. The empty read is the part that decides the shape: it
+    // answers EAGAIN rather than waiting, because there is no other thread here to
+    // write while a read sits there. What would have to go wrong for this to fail:
+    // the empty read answering 0, which is end of file and would make a program
+    // stop reading; or the emulator waiting on it, which would hang the run; or a
+    // write landing in the queue its own end reads from, which would make the
+    // round trip succeed for the wrong reason.
+    let image = Image::parse(&guest("socketpair_round_trip")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
+    assert_eq!(run.stdout, b"sock\n", "the bytes made the round trip");
+    assert_eq!(run.exit, Some(0));
+    let result = |call: u64| {
+        run.syscall_log
+            .iter()
+            .find(|record| record.number == call)
+            .map(|record| record.result)
+            .expect("the call was answered")
+    };
+    assert_eq!(result(199), 0, "socketpair answered 0");
+    assert_eq!(
+        result(63),
+        (-11i64) as u64,
+        "the read before the write answered EAGAIN"
+    );
+}
+
+#[test]
 fn a_guest_sends_bytes_through_a_pipe_and_out_the_other_side() {
     // pipe2, write, close the writer, read, write to standard output, close the
     // reader. The close before the read is what makes this the shape a real

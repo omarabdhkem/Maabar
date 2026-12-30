@@ -16,12 +16,27 @@ blocking does not.
 rather than approximated: a datagram socket has message boundaries this descriptor model has nowhere to
 put, and a half-built UDP is worse than none.
 
-**A socket reaches the host's network.** This is the first thing in the emulator that is not confined
-to a directory the run was given. A guest that connects to an address connects from the host, with the
-host's routes and the host's privileges. The default is that sockets are allowed, because a user-mode
-emulator that cannot run a networked program is missing the point of the exercise; if the owner wants a
-switch that refuses `socket` by name, it is one line in the options and it belongs in step 4, not
-invented here.
+**A socket reaches whatever the host can reach, and that is not a sandbox.** This is the first thing in
+the emulator that leaves the directory the run was given. A guest that connects to an address connects
+from the host: the host's routes, the host's resolver, the host's privileges. A guest that connects to a
+machine on the same local network reaches that machine, not a copy of it and not a stub, and a guest
+that connects to a public address is indistinguishable from the host doing it. There is no filtering
+here and none is implied.
+
+The default is that sockets are allowed, because a user-mode emulator that cannot run a networked
+program is missing the point of the exercise. Step 4 adds a switch that refuses `socket` by name, so a
+run that should not have the network can be told not to: a capability that leaves the run's directory
+should be one the owner can turn off without editing code. The switch is the escape hatch, not the
+posture.
+
+**A host handle belongs to the run, and the run's end closes it.** Every other object in this engine is
+the engine's own; a socket in step 2 is the host's, and an object the host owns outlives the run unless
+something closes it. What closes it is the same thing that closes every other object here: the socket
+lives in `Objects`, `Objects` lives in the `Process`, and the `Process` is dropped when the run returns
+its report - at which point the handle's own drop closes the host descriptor. So a guest that exits
+with a socket open leaves nothing behind: no leaked descriptor in the emulator, and none in the host
+either, because the run's process object is the only thing that held it. What it does leave behind is
+whatever it already sent, which is the host's business and not something this engine can take back.
 
 **One process at a time.** `fork` runs the child to its exit before the parent continues, so two
 processes in one run cannot talk to each other over a socket: the child has finished before the parent

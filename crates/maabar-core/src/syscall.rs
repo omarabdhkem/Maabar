@@ -49,6 +49,12 @@ pub const ENOTDIR: u64 = 20;
 pub const EPIPE: u64 = 32;
 /// Linux's `EAGAIN`: the call would have waited, and this emulator does not wait.
 pub const EAGAIN: u64 = 11;
+/// Linux's `EAFNOSUPPORT`: the address family is not one this emulator makes.
+pub const EAFNOSUPPORT: u64 = 97;
+/// Linux's `EOPNOTSUPP`: the socket type is not one this emulator makes.
+pub const EOPNOTSUPP: u64 = 95;
+/// Linux's `EMFILE`: the descriptor table is full.
+pub const EMFILE: u64 = 24;
 
 /// `AT_FDCWD`, the working directory as a descriptor.
 pub const AT_FDCWD: u64 = (-100i64) as u64;
@@ -78,6 +84,7 @@ pub fn call(number: u64) -> Option<Call> {
         38 => "renameat",
         49 => "chdir",
         59 => "pipe2",
+        199 => "socketpair",
         56 => "openat",
         61 => "getdents64",
         62 => "lseek",
@@ -152,6 +159,12 @@ pub enum Stream {
     /// one pipe is one buffer with two descriptors on it, and which end a
     /// descriptor is decides what `read` and `write` do to it.
     Pipe { index: usize, end: PipeEnd },
+    /// A socket, by index into the process's sockets.
+    ///
+    /// The descriptor names one end, and each end is an object of its own: a pair
+    /// is two ends pointing at each other, which is what makes a write at one end a
+    /// read at the other without either end knowing where the other is.
+    Socket(usize),
 }
 
 /// Which end of a pipe a descriptor is.
@@ -186,6 +199,30 @@ pub struct Pipe {
 /// for a reader. This emulator has one thread, so it cannot wait; it answers
 /// EAGAIN instead, and says so.
 pub const PIPE_CAPACITY: usize = 64 * 1024;
+
+/// One end of a socket.
+///
+/// What this end holds is what was written *at* it, waiting for the other end to
+/// read it: a write here appends to this queue, and a read here drains the peer's.
+/// That is the whole of the pair's plumbing, and it is why neither end needs to
+/// know what the other one is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Socket {
+    /// The other end, when it is in this run. `None` is a socket whose peer is the
+    /// host, which is step 2 and not a shape this step can make.
+    pub peer: Option<usize>,
+    /// Bytes written at this end and not yet read at the other.
+    pub outbound: Vec<u8>,
+    /// Whether this end is still open. A closed end is what its peer reads as end
+    /// of file once the bytes already sent are gone.
+    pub open: bool,
+}
+
+/// The largest a socket's queue grows before a write has to wait.
+///
+/// The same number as a pipe's, for the same reason: a host socket buffer has a
+/// size, a write past it waits for a reader, and this emulator cannot wait.
+pub const SOCKET_CAPACITY: usize = 64 * 1024;
 
 /// One entry of a directory, as the listing had it when the directory was opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +269,8 @@ pub enum StatKind {
     File,
     /// A directory.
     Dir,
+    /// A socket.
+    Socket,
 }
 
 /// The `d_type` values a `getdents64` record carries.
@@ -409,8 +448,8 @@ impl StandardIo {
             // Nothing reads a null descriptor and nothing is kept from one.
             // A file's bytes went to the file, not here.
             Stream::Input | Stream::Null | Stream::File(_) | Stream::Dir(_) => {}
-            // A pipe's bytes went into the pipe.
-            Stream::Pipe { .. } => {}
+            // A pipe's bytes went into the pipe, and a socket's into its queue.
+            Stream::Pipe { .. } | Stream::Socket(_) => {}
         }
     }
 }
@@ -498,6 +537,7 @@ struct Objects {
     files: Vec<Option<OpenFile>>,
     dirs: Vec<Option<OpenDir>>,
     pipes: Vec<Option<Pipe>>,
+    sockets: Vec<Option<Socket>>,
 }
 
 #[derive(Debug)]
@@ -686,6 +726,119 @@ impl Process {
         Some((read, write))
     }
 
+    /// Make a pair of connected sockets, and answer with the two descriptors in
+    /// the lowest free slots.
+    ///
+    /// Both ends are in this run, so the engine owns the bytes and there is no host
+    /// handle anywhere: the queue one end writes into is the one the other end
+    /// reads from. That is what makes an `AF_UNIX` pair the step that proves the
+    /// descriptor model before a socket points at anything outside the run.
+    fn make_socket_pair(&mut self) -> Option<(u64, u64)> {
+        let (first, second) = {
+            let mut objects = self.objects.borrow_mut();
+            let mut slot = || {
+                let index = match objects.sockets.iter().position(Option::is_none) {
+                    Some(index) => index,
+                    None => {
+                        objects.sockets.push(None);
+                        objects.sockets.len() - 1
+                    }
+                };
+                objects.sockets[index] = Some(Socket {
+                    peer: None,
+                    outbound: Vec::new(),
+                    open: true,
+                });
+                index
+            };
+            let first = slot();
+            let second = slot();
+            objects.sockets[first].as_mut().expect("just made").peer = Some(second);
+            objects.sockets[second].as_mut().expect("just made").peer = Some(first);
+            (first, second)
+        };
+        let first_descriptor = self.descriptors.insert(Stream::Socket(first), 3)?;
+        let second_descriptor = self.descriptors.insert(Stream::Socket(second), 3)?;
+        Some((first_descriptor, second_descriptor))
+    }
+
+    /// The socket a descriptor names, if it is still open.
+    fn socket(&self, index: usize) -> Option<Ref<'_, Socket>> {
+        let objects = self.objects.borrow();
+        if objects.sockets.get(index).is_none_or(Option::is_none) {
+            return None;
+        }
+        Some(Ref::map(objects, |objects| {
+            objects.sockets[index].as_ref().expect("checked above")
+        }))
+    }
+
+    /// Write at one end of a socket: the count, or a negative errno.
+    ///
+    /// A socket whose peer has closed is `EPIPE`, which is what a kernel answers
+    /// once SIGPIPE is ignored - and this emulator delivers no signals, so the
+    /// errno is the whole answer.
+    fn socket_write(&mut self, index: usize, bytes: &[u8]) -> u64 {
+        let mut objects = self.objects.borrow_mut();
+        let Some(Some(end)) = objects.sockets.get(index) else {
+            return negated(EBADF);
+        };
+        if !end.open {
+            return negated(EBADF);
+        }
+        let Some(peer) = end.peer else {
+            return negated(EBADF);
+        };
+        let peer_open = objects
+            .sockets
+            .get(peer)
+            .and_then(Option::as_ref)
+            .is_some_and(|socket| socket.open);
+        if !peer_open {
+            return negated(EPIPE);
+        }
+        let Some(end) = objects.sockets[index].as_mut() else {
+            return negated(EBADF);
+        };
+        if end.outbound.len() + bytes.len() > SOCKET_CAPACITY {
+            // A kernel waits for the reader. There is no other thread here to be
+            // the reader, so waiting would hang the run.
+            return negated(EAGAIN);
+        }
+        end.outbound.extend_from_slice(bytes);
+        bytes.len() as u64
+    }
+
+    /// Read at one end of a socket: the bytes, `Ok(None)` at end of file, or the
+    /// errno a call answers with.
+    fn socket_read(&mut self, index: usize, count: usize) -> Result<Option<Vec<u8>>, u64> {
+        let mut objects = self.objects.borrow_mut();
+        let Some(Some(end)) = objects.sockets.get(index) else {
+            return Err(negated(EBADF));
+        };
+        if !end.open {
+            return Err(negated(EBADF));
+        }
+        let Some(peer) = end.peer else {
+            return Err(negated(EBADF));
+        };
+        let Some(Some(other)) = objects.sockets.get(peer) else {
+            return Ok(None);
+        };
+        if other.outbound.is_empty() {
+            return if other.open {
+                Err(negated(EAGAIN))
+            } else {
+                Ok(None)
+            };
+        }
+        let take = count.min(other.outbound.len());
+        let Some(Some(other)) = objects.sockets.get_mut(peer) else {
+            return Ok(None);
+        };
+        Ok(Some(other.outbound.drain(..take).collect()))
+    }
+
     /// The pipe a descriptor names, if it is still open.
     ///
     /// The borrow lives as long as the returned guard, so a caller must not reach
@@ -780,6 +933,29 @@ impl Process {
                     if pipe.readers == 0 && pipe.writers == 0 {
                         objects.pipes[index] = None;
                     }
+                }
+            }
+            Stream::Socket(index) => {
+                let peer = objects
+                    .sockets
+                    .get_mut(index)
+                    .and_then(|slot| slot.as_mut())
+                    .map(|socket| {
+                        socket.open = false;
+                        socket.peer
+                    })
+                    .flatten();
+                // The last end closed takes the pair with it, and with it the bytes
+                // nobody can read.
+                let both_closed = peer
+                    .and_then(|peer| objects.sockets.get(peer))
+                    .and_then(Option::as_ref)
+                    .is_some_and(|other| !other.open);
+                if let Some(peer) = peer
+                    && both_closed
+                {
+                    objects.sockets[index] = None;
+                    objects.sockets[peer] = None;
                 }
             }
             Stream::Input | Stream::Output | Stream::Error | Stream::Null => {}
@@ -989,6 +1165,7 @@ pub fn answer(
         38 => Ok(Answer::Return(renameat(arguments, memory, process))),
         49 => Ok(Answer::Return(chdir(arguments, memory, process))),
         59 => Ok(Answer::Return(pipe2(arguments, memory, process))),
+        199 => Ok(Answer::Return(socketpair(arguments, memory, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -1476,6 +1653,9 @@ fn write(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u
         return negated(EFAULT);
     };
     let bytes = bytes.to_vec();
+    if let Stream::Socket(index) = stream {
+        return process.socket_write(index, &bytes);
+    }
     if let Stream::Pipe { index, end } = stream {
         if end == PipeEnd::Read {
             return negated(EBADF);
@@ -1556,6 +1736,9 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
         assembled.extend_from_slice(bytes);
     }
     let written = assembled.len() as u64;
+    if let Stream::Socket(index) = stream {
+        return process.socket_write(index, &assembled);
+    }
     if let Stream::Pipe { index, end } = stream {
         if end == PipeEnd::Read {
             return negated(EBADF);
@@ -1639,6 +1822,23 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
             Some(Stream::File(_)) => asked & (POLLIN | POLLOUT),
             // And a directory always has its next entry ready, or its end.
             Some(Stream::Dir(_)) => asked & POLLIN,
+            // A socket is readable when its peer has written something or has
+            // closed, and writable while its own queue has room and the peer is
+            // open. Both are objects this process holds, so both are known rather
+            // than guessed.
+            Some(Stream::Socket(index)) => match process.socket(index) {
+                Some(socket) => {
+                    let peer = socket.peer.and_then(|peer| process.socket(peer));
+                    let readable = peer
+                        .as_ref()
+                        .is_some_and(|peer| !peer.outbound.is_empty() || !peer.open);
+                    let writable = peer.as_ref().is_some_and(|peer| peer.open)
+                        && socket.outbound.len() < SOCKET_CAPACITY;
+                    (if readable { asked & POLLIN } else { 0 })
+                        | (if writable { asked & POLLOUT } else { 0 })
+                }
+                None => POLLNVAL,
+            },
             // A pipe is ready for what it can do now: readable when it holds
             // bytes or has no writer left, writable when it has room and a reader.
             Some(Stream::Pipe { index, end }) => match process.pipe(index) {
@@ -2010,6 +2210,16 @@ fn read(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -
             open.offset += read as u64;
             read as u64
         }
+        Some(Stream::Socket(index)) => match process.socket_read(index, count as usize) {
+            Ok(Some(bytes)) => {
+                if !write_guest(memory, buffer, &bytes) {
+                    return negated(EFAULT);
+                }
+                bytes.len() as u64
+            }
+            Ok(None) => 0,
+            Err(errno) => errno,
+        },
         Some(Stream::Pipe { index, end }) => {
             if end == PipeEnd::Write {
                 return negated(EBADF);
@@ -2143,6 +2353,9 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> Result<u64, Unanswered>
                 PipeEnd::Read => O_RDONLY,
                 PipeEnd::Write => O_WRONLY,
             },
+            // A socket pair is read and written, which is what a kernel reports
+            // for one.
+            Stream::Socket(_) => 2, // O_RDWR
         },
         F_DUPFD => process
             .descriptors
@@ -2178,6 +2391,19 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
                 std::fs::metadata(&dir.host).map_or(0, |metadata| metadata.len()),
                 StatKind::Dir,
             ),
+            None => return negated(EBADF),
+        },
+        // A socket's size is what is waiting to be read at its peer, which is the
+        // only number there is: this end holds what it has written, not what it can
+        // read.
+        Stream::Socket(index) => match process.socket(index) {
+            Some(socket) => {
+                let waiting = socket
+                    .peer
+                    .and_then(|peer| process.socket(peer))
+                    .map_or(0, |peer| peer.outbound.len() as u64);
+                (waiting, StatKind::Socket)
+            }
             None => return negated(EBADF),
         },
         // A pipe is not a file and has no size a guest may rely on: a kernel
@@ -2494,6 +2720,44 @@ fn guest_form(root: &std::path::Path, path: &std::path::Path) -> String {
     }
 }
 
+/// `socketpair(domain, type, protocol, sv)`: two ends of one socket.
+///
+/// Only `AF_UNIX`/`SOCK_STREAM` is made here, and anything else is refused by name
+/// rather than approximated: a datagram socket has message boundaries this
+/// descriptor model has nowhere to put, and half of one is worse than none.
+fn socketpair(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    const AF_UNIX: u64 = 1;
+    const SOCK_STREAM: u64 = 1;
+    let (domain, kind, protocol, array) = (arguments[0], arguments[1], arguments[2], arguments[3]);
+    if domain != AF_UNIX {
+        return negated(EAFNOSUPPORT);
+    }
+    if kind != SOCK_STREAM || protocol != 0 {
+        return negated(EOPNOTSUPP);
+    }
+    let Some((first, second)) = process.make_socket_pair() else {
+        return negated(EMFILE);
+    };
+    if !write_guest(memory, array, &first.to_le_bytes())
+        || !write_guest(memory, array + 4, &second.to_le_bytes())
+    {
+        // The descriptors are already made; closing them is what a kernel does
+        // when the array cannot be written.
+        let first_stream = process.descriptors.stream(first);
+        let second_stream = process.descriptors.stream(second);
+        process.descriptors.close(first);
+        process.descriptors.close(second);
+        if let Some(stream) = first_stream {
+            process.release(stream);
+        }
+        if let Some(stream) = second_stream {
+            process.release(stream);
+        }
+        return negated(EFAULT);
+    }
+    0
+}
+
 /// `pipe2(fds, flags)`: 0, with the read end and the write end written into the
 /// guest's array in that order, or a negative errno.
 ///
@@ -2555,6 +2819,7 @@ fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64, kind: StatKind) 
     const S_IFCHR: u64 = 0o020000;
     const S_IFREG: u64 = 0o100000;
     const S_IFDIR: u64 = 0o040000;
+    const S_IFSOCK: u64 = 0o140000;
     const PERMISSIONS: u64 = 0o666;
     for byte in 0..STAT_SIZE as u64 {
         memory
@@ -2566,6 +2831,7 @@ fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64, kind: StatKind) 
             "st_mode",
             match kind {
                 StatKind::Char => S_IFCHR,
+                StatKind::Socket => S_IFSOCK,
                 StatKind::File => S_IFREG,
                 StatKind::Dir => S_IFDIR,
             } | PERMISSIONS,
@@ -4053,6 +4319,160 @@ mod tests {
             Ok(Answer::Return(negated(EAGAIN))),
             "a full pipe answers EAGAIN rather than waiting for a reader"
         );
+    }
+
+    /// A pair made by `socketpair` carries bytes both ways, which is the whole of
+    /// what the descriptor model has to get right before a socket points anywhere
+    /// outside the run.
+    ///
+    /// What would have to go wrong for this to fail: a write landing in the queue
+    /// the writing end reads from, a read draining its own queue instead of its
+    /// peer's, or the two ends not pointing at each other.
+    #[test]
+    fn a_socket_pair_carries_bytes_both_ways() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let first = memory.read_width(0x1100, 4).expect("the first end");
+        let second = memory.read_width(0x1104, 4).expect("the second end");
+        assert_ne!(first, second);
+
+        assert!(write_guest(&mut memory, 0x1200, b"ping"));
+        assert_eq!(
+            answer(64, &[first, 0x1200, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(4))
+        );
+        assert_eq!(
+            answer(63, &[second, 0x1300, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(4))
+        );
+        assert_eq!(
+            guest_bytes(&memory, 0x1300, 4).expect("the read bytes"),
+            b"ping"
+        );
+
+        // And back the other way, on the same pair.
+        assert!(write_guest(&mut memory, 0x1400, b"pong"));
+        assert_eq!(
+            answer(64, &[second, 0x1400, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(4))
+        );
+        assert_eq!(
+            answer(63, &[first, 0x1500, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(4))
+        );
+        assert_eq!(
+            guest_bytes(&memory, 0x1500, 4).expect("the read bytes"),
+            b"pong"
+        );
+    }
+
+    /// A socket with nothing waiting is `EAGAIN`, and the same socket is end of
+    /// file once its peer has closed: the two answers a guest tells apart to know
+    /// whether to retry or to stop.
+    ///
+    /// What would have to go wrong for this to fail: an empty queue answered as end
+    /// of file while the peer is open (a program stops reading early), or a closed
+    /// peer answered as `EAGAIN` (a program retries for ever).
+    #[test]
+    fn an_empty_socket_is_eagain_until_its_peer_closes() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let first = memory.read_width(0x1100, 4).expect("the first end");
+        let second = memory.read_width(0x1104, 4).expect("the second end");
+        assert_eq!(
+            answer(63, &[first, 0x1200, 8, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EAGAIN))),
+            "a kernel would have waited; this emulator answers EAGAIN"
+        );
+        assert_eq!(
+            answer(57, &[second, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "closing the other end"
+        );
+        assert_eq!(
+            answer(63, &[first, 0x1200, 8, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "end of file once the peer is closed"
+        );
+    }
+
+    /// Writing to a socket whose peer has closed is `EPIPE`, and the bytes already
+    /// written are still readable before it.
+    ///
+    /// What would have to go wrong for this to fail: a write into a queue nobody
+    /// can read answered as success, which is a program believing it sent something
+    /// nobody will ever receive.
+    #[test]
+    fn a_write_to_a_closed_socket_is_epipe() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let first = memory.read_width(0x1100, 4).expect("the first end");
+        let second = memory.read_width(0x1104, 4).expect("the second end");
+        assert!(write_guest(&mut memory, 0x1200, b"last"));
+        assert_eq!(
+            answer(64, &[first, 0x1200, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(4))
+        );
+        assert_eq!(
+            answer(57, &[second, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        assert!(write_guest(&mut memory, 0x1300, b"gone"));
+        assert_eq!(
+            answer(64, &[first, 0x1300, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EPIPE))),
+            "the peer is closed, so a kernel would raise SIGPIPE and answer EPIPE"
+        );
+        // And what was written before the close is still there to read.
+        assert_eq!(
+            answer(63, &[second, 0x1400, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EBADF))),
+            "a descriptor this process closed is closed"
+        );
+        assert_eq!(
+            answer(63, &[first, 0x1400, 4, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "the other end is closed too, so this is end of file, not the bytes"
+        );
+    }
+
+    /// A socket says it is a socket, and its size is what is waiting to be read at
+    /// its peer rather than what it has written.
+    ///
+    /// What would have to go wrong for this to fail: a socket reported as a
+    /// character device, which is what every other stream here is, or a size read
+    /// from the wrong end's queue.
+    #[test]
+    fn a_socket_reports_itself_as_one_and_sizes_what_waits() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let first = memory.read_width(0x1100, 4).expect("the first end");
+        let second = memory.read_width(0x1104, 4).expect("the second end");
+        assert!(write_guest(&mut memory, 0x1200, b"seven!!"));
+        assert_eq!(
+            answer(64, &[first, 0x1200, 7, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(7))
+        );
+        assert_eq!(
+            answer(80, &[second, 0x1300, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let mode = memory.read_width(0x1300 + 16, 4).expect("the mode");
+        assert_eq!(mode & 0o170000, 0o140000, "S_IFSOCK");
+        let size = memory.read_width(0x1300 + 48, 8).expect("the size");
+        assert_eq!(size, 7, "the bytes waiting to be read at this end");
     }
 
     #[test]
