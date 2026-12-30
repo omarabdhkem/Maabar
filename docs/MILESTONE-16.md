@@ -25,12 +25,9 @@ programs can run: one that polls and retries works, one that assumes blocking do
 rather than approximated: a datagram socket has message boundaries this descriptor model has nowhere to
 put, and a half-built UDP is worse than none.
 
-**A socket reaches whatever the host can reach, and that is not a sandbox.** This is the first thing in
-the emulator that leaves the directory the run was given. A guest that connects to an address connects
-from the host: the host's routes, the host's resolver, the host's privileges. A guest that connects to a
-machine on the same local network reaches that machine, not a copy of it and not a stub, and a guest
-that connects to a public address is indistinguishable from the host doing it. There is no filtering
-here and none is implied.
+**A socket reaches whatever the host can reach, and that is not a sandbox.** The sentence now lives at
+the top of `docs/STATE.md`, because it stopped being a note in a plan the moment the host handle
+landed: this is the first thing in the emulator that leaves the directory the run was given.
 
 The default is that sockets are allowed, because a user-mode emulator that cannot run a networked
 program is missing the point of the exercise. Step 4 adds a switch that refuses `socket` by name, so a

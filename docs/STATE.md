@@ -39,6 +39,24 @@ The slices, in the order they landed:
 `cargo clippy --workspace --all-targets -- -D warnings` clean, with the real image present.
 `scripts/test-census.sh` prints `171 test(s), all in the census`.
 
+## A socket reaches whatever the host can reach
+
+This is the first thing in the emulator that leaves the directory the run was given, and it is worth
+reading before a guest is run rather than after.
+
+A guest that connects to an address connects from the host: the host's routes, the host's resolver,
+the host's privileges. A guest that connects to a machine on the same local network reaches that
+machine, not a copy of it and not a stub, and a guest that connects to a public address is
+indistinguishable from the host doing it. There is no filtering here and none is implied. A run that
+should not have the network is a run whose guest does not open a socket; the switch that refuses
+`socket` by name is step 4 of `docs/MILESTONE-16.md`, not something the engine does today.
+
+What the engine does own is the descriptor: a host socket lives in the same table as every other
+object, the table lives in the process, and the process is dropped when the run returns its report,
+which closes the host descriptor. A guest that exits with a socket open leaves nothing behind on
+either side - proved by `a_socket_open_when_the_process_ends_leaves_no_host_descriptor_behind`, which
+counts the host's own descriptors around a run that binds a listener and never closes it.
+
 ## Getting this branch from a bundle
 
 The branch is also carried as a git bundle, `maabar-kernel-gate-prot-none.bundle`, because a branch
