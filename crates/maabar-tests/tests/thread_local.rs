@@ -235,3 +235,24 @@ fn a_writable_thread_local_block_is_not_shared_with_the_image() {
         "the write landed in the block"
     );
 }
+
+#[test]
+fn a_guest_finds_its_own_block_through_the_thread_pointer() {
+    // `tls_read` is handed the block's address in `X0`; a real program is not. This
+    // fixture takes the instruction the ABI uses - `MRS Xt, TPIDR_EL0` - and reads the
+    // block at negative offsets from it, which is how glibc-static finds `errno` before
+    // `main`. The block is busybox's shape: 40 bytes of `.tdata` in a 152-byte block,
+    // so 112 bytes of `.tbss` the file does not supply.
+    //
+    // What would have to go wrong for this to fail: the thread pointer reading zero
+    // (exit 1), the `.tdata` word not being the image's (exit 2), or the `.tbss` tail
+    // not being zero-filled (exit 3).
+    let image = image("tls_from_tpidr");
+    let run = run_image(&image, None, [0; 6]).expect("the run reaches the exit");
+    assert_eq!(
+        run.exit,
+        Some(55),
+        "exit 1 means TPIDR_EL0 read zero, 2 the .tdata word was wrong, 3 the .tbss tail \
+         was not zero"
+    );
+}
