@@ -192,6 +192,75 @@ fn a_guest_makes_and_cleans_up_after_itself() {
 }
 
 #[test]
+fn a_guest_connects_to_a_host_listener_and_reads_its_echo() {
+    // The whole socket path through a real run: the guest reads a port from a file
+    // under its root, connects to 127.0.0.1 on it, writes a line, retries its read
+    // while the answer is EAGAIN, and writes the echo to standard output. The peer
+    // is the host, because two guests in one run cannot talk to each other: fork
+    // runs a child to its exit before the parent continues.
+    //
+    // The fixture is built before the listener is bound, and that ordering is the
+    // whole of this test's first bug: building the fixtures happens on first use and
+    // takes most of a minute, the peer thread's deadline expired while it was
+    // happening, and the listener was closed before the guest ever ran - which
+    // arrives as `ECONNREFUSED` from a guest connecting to the right address.
+    //
+    // What would have to go wrong for this to fail: a sockaddr written with the port
+    // in the wrong order (the connect is refused), a read that waits instead of
+    // answering EAGAIN (the run never ends), or the echo landing in the wrong
+    // buffer.
+    use std::io::{Read, Write};
+    let image = Image::parse(&guest("tcp_echo")).expect("parse");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let port = listener.local_addr().expect("an address").port();
+    // Every wait in this test is bounded: a peer thread that waits for ever on a
+    // guest that never connects would hang the suite rather than fail it, which is
+    // the rule in docs/AUTONOMY.md.
+    let peer = std::thread::spawn(move || {
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut accepted = None;
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accepted = Some(stream);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+        let mut stream = accepted.expect("the guest connected within ten seconds");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("a read timeout");
+        let mut buffer = [0u8; 32];
+        let read = stream.read(&mut buffer).expect("the guest's bytes");
+        assert_eq!(&buffer[..read], b"ping\n", "the guest's line");
+        stream.write_all(&buffer[..read]).expect("the echo");
+    });
+
+    let directory = root("tcp", "port", port.to_string().as_bytes());
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("the run");
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "the fixture's own status: stdout {:?}, {} syscalls",
+        String::from_utf8_lossy(&run.stdout),
+        run.syscalls
+    );
+    assert_eq!(
+        run.stdout, b"ping\n",
+        "the echo came back through the guest"
+    );
+    peer.join().expect("the peer thread");
+}
+
+#[test]
 fn a_guest_sends_bytes_through_a_socket_pair_and_out_the_other_side() {
     // socketpair, a read before anything is written, then a write at one end and a
     // read at the other. The empty read is the part that decides the shape: it
