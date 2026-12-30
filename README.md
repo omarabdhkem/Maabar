@@ -117,6 +117,12 @@ rather than a suite that is quietly smaller. `scripts/test-census.sh --update` r
 All three pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
 the `aarch64-unknown-none` target and `rust-lld`, which the standard rustup toolchain has.
 
+Every test binary builds all the guest fixtures the first time it needs one, so running two of them
+at once writes the same output files twice and one of them fails with `guest fixture build failed`.
+That reads like a regression and is not: run the test binaries one at a time. A single binary also
+spends most of a minute in that build, so a wall-clock limit shorter than that will kill a suite
+before its tests start, which reads as no result rather than as a failure.
+
 `docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
