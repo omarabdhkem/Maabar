@@ -5488,6 +5488,106 @@ mod tests {
         );
     }
 
+    /// The edges a socket has that are answers rather than refusals: a second
+    /// connect, a close that drops what nobody read, and an unknown flag.
+    ///
+    /// What would have to go wrong for each to fail: a second connect that quietly
+    /// reconnects (a program believes it moved an established connection), a close
+    /// that leaves the bytes for the peer to read anyway (the peer reads a message the
+    /// guest never sent), or an unknown flag accepted silently.
+    #[test]
+    fn a_socket_answers_the_edges_rather_than_refusing_them() {
+        use std::io::Write;
+        // accept4 with a flag nobody knows is EINVAL, on a pair end that is not a
+        // listener anyway.
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let first = memory.read_width(0x1100, 4).expect("the first end");
+        let second = memory.read_width(0x1104, 4).expect("the second end");
+        assert_eq!(
+            answer(
+                242,
+                &[first, 0x1200, 0x1300, 0x10_0000, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EINVAL))),
+            "an unknown accept4 flag"
+        );
+
+        // A close with bytes nobody read drops them, and the peer's next write is
+        // EPIPE because the end that could have read it is gone.
+        assert!(write_guest(&mut memory, 0x1400, b"unread"));
+        assert_eq!(
+            answer(64, &[first, 0x1400, 6, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(6))
+        );
+        assert_eq!(
+            answer(57, &[second, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "the reader closes without reading"
+        );
+        assert!(write_guest(&mut memory, 0x1500, b"after"));
+        assert_eq!(
+            answer(64, &[first, 0x1500, 5, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EPIPE))),
+            "the peer that could read is gone"
+        );
+
+        // A second connect on a socket that is already connected is EISCONN. The peer
+        // is the host, so this needs a listener, and every wait is bounded.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = listener.local_addr().expect("an address").port();
+        let peer = std::thread::spawn(move || {
+            listener
+                .set_nonblocking(true)
+                .expect("a non-blocking listener");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ =
+                            stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut buffer = [0u8; 8];
+                        let _ = std::io::Read::read(&mut stream, &mut buffer);
+                        let _ = stream.write_all(b"ok");
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            }
+            panic!("the guest did not connect within ten seconds");
+        });
+        let (mut memory, mut process) = page();
+        process.set_permissions(Permissions::network());
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(3))
+        );
+        let mut address = [0u8; 16];
+        address[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert!(write_guest(&mut memory, 0x1600, &address));
+        assert_eq!(
+            answer(203, &[3, 0x1600, 16, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "the first connect"
+        );
+        assert_eq!(
+            answer(203, &[3, 0x1600, 16, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EISCONN))),
+            "and the second is EISCONN"
+        );
+        peer.join().expect("the peer thread");
+    }
+
     /// The socket options and the calls this emulator does not answer say which call
     /// and which option they were, rather than failing as an unknown number.
     ///
