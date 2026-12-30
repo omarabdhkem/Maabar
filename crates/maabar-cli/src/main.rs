@@ -3,7 +3,8 @@
 use std::process::ExitCode;
 
 use maabar_core::{
-    AddressSpace, Fault, Image, MaabarError, RegionKind, interpret_image, run_image_watching,
+    AddressSpace, Fault, Image, MaabarError, Permissions, RegionKind, interpret_image,
+    run_image_watching,
 };
 
 const USAGE: &str = "\
@@ -215,7 +216,11 @@ fn main() -> ExitCode {
         watch,
         diverge,
         root.as_deref(),
-        network,
+        if network {
+            Permissions::network()
+        } else {
+            Permissions::none()
+        },
     ) {
         Ok(run) => run,
         Err(error) => {

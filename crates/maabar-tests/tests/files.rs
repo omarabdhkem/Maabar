@@ -14,7 +14,10 @@ use common::guest;
 
 use std::path::{Path, PathBuf};
 
-use maabar_core::{Image, MaabarError, run_image, run_image_with_root};
+use maabar_core::{
+    Image, MaabarError, Permissions, run_image, run_image_with_root,
+    run_image_with_root_and_permissions,
+};
 
 /// A directory of this test's own, holding `contents` at `name`.
 fn root(label: &str, name: &str, contents: &[u8]) -> PathBuf {
@@ -245,7 +248,16 @@ fn a_guest_connects_to_a_host_listener_and_reads_its_echo() {
     });
 
     let directory = root("tcp", "port", port.to_string().as_bytes());
-    let run = run_image_with_root(&image, None, [0; 6], Some(&directory)).expect("the run");
+    // A run reaches the host only when it asks: the default is deny, and this is the
+    // test that uses the network saying so.
+    let run = run_image_with_root_and_permissions(
+        &image,
+        None,
+        [0; 6],
+        Some(&directory),
+        Permissions::network(),
+    )
+    .expect("the run");
     assert_eq!(
         run.exit,
         Some(0),

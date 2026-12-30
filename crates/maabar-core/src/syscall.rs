@@ -149,6 +149,59 @@ pub fn call(number: u64) -> Option<Call> {
     Some(Call { number, name })
 }
 
+/// What a run is allowed to do.
+///
+/// Deny by default, on every field. A construction site that omits a capability does
+/// not get it, and the permissive case is named at the site that wants it - a default
+/// that allows would make omission a grant, which is the hole every sandbox flag is
+/// remembered for.
+///
+/// A field is named for the capability and not for the switch that takes it away, so
+/// `filesystem` and `host` can sit beside `network` without renaming anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Permissions {
+    /// Whether the guest may open a socket, which is what reaches the host.
+    network: bool,
+}
+
+impl Permissions {
+    /// Nothing beyond what a process already has: its three streams, `/dev/null`,
+    /// and the files under the root it was given.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self { network: false }
+    }
+
+    /// A run that may open a socket.
+    #[must_use]
+    pub const fn network() -> Self {
+        Self { network: true }
+    }
+
+    /// Everything this engine can grant.
+    ///
+    /// Today that is the network and nothing else, so this is `network()`. It is a
+    /// separate name because the day a second capability arrives, "everything" has to
+    /// grow with it - and a call site that says `all()` should get the new one without
+    /// being found.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self { network: true }
+    }
+
+    /// Whether this run may reach the host, which is what a socket on a host
+    /// address family is for.
+    ///
+    /// Not "may open a socket": a socket pair never leaves the run, and refusing it
+    /// would deny a capability the run already has. A self-pipe made of a socket pair
+    /// is how a program wakes a poll loop from a signal handler, and a guest that
+    /// cannot do it hangs rather than fails.
+    #[must_use]
+    pub const fn may_reach_the_host(&self) -> bool {
+        self.network
+    }
+}
+
 /// A standard stream, which is what a descriptor can name for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
@@ -624,14 +677,13 @@ pub struct Process {
     sigprocmask: u64,
     /// The processes this one forked, in the order it forked them.
     children: Vec<Child>,
-    /// Whether this process may open a socket.
+    /// What this process is allowed to do.
     ///
-    /// On by default, because an emulator that cannot run a networked program is
-    /// missing the point. A run can switch it off, and then `socket` and
-    /// `socketpair` answer `EACCES` by name: this is the first capability in this
-    /// engine that leaves the directory the run was given, so it is the first one
-    /// that needs a switch.
-    network: bool,
+    /// Deny by default: a run that wants the network says so where it starts. A
+    /// socket is the first capability here that leaves the directory the run was
+    /// given, and `socket` and `socketpair` answer `EACCES` by name when it is not
+    /// granted.
+    permissions: Permissions,
 }
 
 impl Process {
@@ -651,19 +703,19 @@ impl Process {
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
             sigprocmask: 0,
             children: Vec::new(),
-            network: true,
+            permissions: Permissions::default(),
         }
     }
 
-    /// Say whether this process may open a socket.
-    pub fn set_network(&mut self, enabled: bool) {
-        self.network = enabled;
+    /// Say what this process is allowed to do.
+    pub fn set_permissions(&mut self, permissions: Permissions) {
+        self.permissions = permissions;
     }
 
-    /// Whether this process may open a socket.
+    /// What this process is allowed to do.
     #[must_use]
-    pub fn network(&self) -> bool {
-        self.network
+    pub fn permissions(&self) -> Permissions {
+        self.permissions
     }
 
     /// Close every descriptor marked close-on-exec, the way an exec does.
@@ -1191,7 +1243,7 @@ impl Process {
             children: Vec::new(),
             // The run's setting, not the process's: a fork does not give a child a
             // capability its parent did not have.
-            network: self.network,
+            permissions: self.permissions,
         }
     }
 
@@ -2926,7 +2978,10 @@ fn guest_form(root: &std::path::Path, path: &std::path::Path) -> String {
 /// socket pair comes from `socketpair` rather than from a family the host would
 /// have to be asked about.
 fn socket(arguments: &[u64; 6], process: &mut Process) -> u64 {
-    if !process.network() {
+    // A socket on a host address family is a socket that can reach the host, which
+    // is what the permission governs. `socketpair` is not refused with it: both of
+    // its ends are in this run, so it reaches nothing.
+    if !process.permissions().may_reach_the_host() {
         return negated(EACCES);
     }
     const AF_INET: u64 = 2;
@@ -3028,6 +3083,9 @@ pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 /// network, and the honest widening is a raw socket and `EINPROGRESS`, which needs
 /// an FFI call this engine does not have yet.
 fn connect(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    if !process.permissions().may_reach_the_host() {
+        return negated(EACCES);
+    }
     let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
     let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
         return negated(EBADF);
@@ -3121,6 +3179,9 @@ fn write_sockaddr(
 /// `std` has no bind without listen, so this binds and listens in one call and
 /// `listen` afterwards is a no-op that succeeds. The backlog is the host's.
 fn bind(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    if !process.permissions().may_reach_the_host() {
+        return negated(EACCES);
+    }
     let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
     let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
         return negated(EBADF);
@@ -3291,9 +3352,9 @@ fn shutdown(arguments: &[u64; 6], process: &Process) -> u64 {
 /// rather than approximated: a datagram socket has message boundaries this
 /// descriptor model has nowhere to put, and half of one is worse than none.
 fn socketpair(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
-    if !process.network() {
-        return negated(EACCES);
-    }
+    // Deliberately not behind the permission: a pair's ends are both in this run, so
+    // it reaches nothing. The permission is about reaching the host, and this is the
+    // socket a run without it can still have.
     const AF_UNIX: u64 = 1;
     const SOCK_STREAM: u64 = 1;
     let (domain, kind, protocol, array) = (arguments[0], arguments[1], arguments[2], arguments[3]);
@@ -5063,6 +5124,8 @@ mod tests {
         });
 
         let (mut memory, mut process) = page();
+        // This test reaches the host, so it says so: the default is deny.
+        process.set_permissions(Permissions::network());
         assert_eq!(
             answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(3)),
@@ -5116,6 +5179,8 @@ mod tests {
     fn a_guest_listens_and_accepts_a_connection_from_the_host() {
         use std::io::Write;
         let (mut memory, mut process) = page();
+        // This test reaches the host, so it says so: the default is deny.
+        process.set_permissions(Permissions::network());
         assert_eq!(
             answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(3))
@@ -5242,6 +5307,8 @@ mod tests {
         let before = count().expect("this host has /proc");
         {
             let (mut memory, mut process) = page();
+            // This test reaches the host, so it says so: the default is deny.
+            process.set_permissions(Permissions::network());
             assert_eq!(
                 answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
                 Ok(Answer::Return(3))
@@ -5278,23 +5345,25 @@ mod tests {
     #[test]
     fn a_run_with_the_network_off_refuses_a_socket_by_name() {
         let (mut memory, mut process) = page();
-        process.set_network(false);
-        assert!(!process.network());
+        process.set_permissions(Permissions::none());
+        assert!(!process.permissions().may_reach_the_host());
         assert_eq!(
             answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(negated(EACCES))),
-            "socket with the network off"
+            "a socket on a host family with the network off"
         );
         assert_eq!(
             answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
-            Ok(Answer::Return(negated(EACCES))),
-            "socketpair with the network off"
+            Ok(Answer::Return(0)),
+            "a socket pair still works: both ends are in this run, so it reaches nothing"
         );
-        process.set_network(true);
+        // The pair took the lowest free slot, so the socket that follows is the next
+        // one: descriptor 3 is the pair's first end.
+        process.set_permissions(Permissions::network());
         assert_eq!(
             answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
-            Ok(Answer::Return(3)),
-            "and with it on, the socket is made"
+            Ok(Answer::Return(5)),
+            "and with it on, the socket is made, in the slot after the pair's two ends"
         );
     }
 
@@ -5353,6 +5422,8 @@ mod tests {
     #[test]
     fn the_socket_families_this_emulator_does_not_make_are_refused_by_name() {
         let (mut memory, mut process) = page();
+        // This test reaches the host, so it says so: the default is deny.
+        process.set_permissions(Permissions::network());
         assert_eq!(
             answer(198, &[1, 1, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(negated(EAFNOSUPPORT))),
