@@ -99,6 +99,7 @@ syscall::tests::a_file_is_read_written_seeked_and_reported_through_its_descripto
 syscall::tests::a_forked_process_shares_a_file_offset
 syscall::tests::a_forked_process_shares_the_objects_its_descriptors_name
 syscall::tests::a_guest_connects_to_the_host_and_reads_its_echo
+syscall::tests::a_guest_listens_and_accepts_a_connection_from_the_host
 syscall::tests::a_known_call_this_emulator_refuses_names_itself_too
 syscall::tests::a_listing_is_live_so_a_file_created_after_the_open_appears
 syscall::tests::a_listing_starts_with_the_dots_and_names_what_each_entry_is
