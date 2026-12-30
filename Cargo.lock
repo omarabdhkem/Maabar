@@ -246,7 +246,7 @@ dependencies = [
 [[package]]
 name = "translation-core"
 version = "1.0.0"
-source = "git+https://github.com/omarabdhkem/Barzek?tag=maabar-pin#fc7e6ccabd447d1c246d1215423c0a7a1c88fc9e"
+source = "git+https://github.com/omarabdhkem/Barzek?tag=maabar-pin-2#63063c2ead44b350ca2065a83d1ee62d2895b509"
 dependencies = [
  "libc",
  "libloading",

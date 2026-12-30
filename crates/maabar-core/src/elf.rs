@@ -211,6 +211,14 @@ pub struct Image {
     /// The program header table, when the file's headers are inside a segment
     /// that gets mapped.
     pub program_headers: Option<ProgramHeaders>,
+    /// The file itself.
+    ///
+    /// Kept because the engine's loader takes bytes rather than a parsed image: the
+    /// seam for bodies without symbols is `LoadedLibrary::from_bytes` and then
+    /// `code_map_for`, and this is what it reads. It is one copy of an image that is
+    /// already mapped, which is the price of asking the engine rather than growing a
+    /// second parser here.
+    pub bytes: Vec<u8>,
 }
 
 impl Image {
@@ -374,6 +382,7 @@ impl Image {
             symbols,
             tls,
             program_headers,
+            bytes: bytes.to_vec(),
         })
     }
 
@@ -402,6 +411,56 @@ impl Image {
     /// Returns [`ElfError::BadHeader`] when a symbol range falls outside the
     /// segment that contains it.
     pub fn function_bodies(&self) -> Result<Vec<FunctionBody>, ElfError> {
+        // The symbol table first, and not only because it is what this loader has
+        // always done: it is the only one of the two sources that names a body, and a
+        // name is what a slot, a fixture and a report are written in terms of. An image
+        // with symbols therefore behaves exactly as it did before the seam existed.
+        let named = self.symbol_bodies();
+        if let Ok(bodies) = &named
+            && !bodies.is_empty()
+        {
+            return named;
+        }
+        // No symbols: a distribution binary. The engine's code map reads FDE starts
+        // from `.eh_frame`, which a stripped image keeps, so the bodies come from
+        // there. The map is asked for bodies, not for a layout: this loader still maps
+        // from `Image::segments`, one run per segment, because `image_len` on the
+        // engine's side is the highest `vaddr` rather than a size - for a real image
+        // that is megabytes of mostly-empty span, and mapping it would reserve pages
+        // the image never asked for.
+        // An empty answer here is not this function's error to raise: the caller turns
+        // "no bodies at all" into a stop with a message, and that message now says
+        // neither source named a body rather than blaming the symbol table alone.
+        Ok(self.engine_bodies())
+    }
+
+    /// The engine's bodies for this image, from its unwind tables.
+    fn engine_bodies(&self) -> Vec<FunctionBody> {
+        let Ok(library) = translation_core::guest::elf::LoadedLibrary::from_bytes(&self.bytes) else {
+            return Vec::new();
+        };
+        let Ok(map) = translation_core::guest::code_map::code_map_for(&library) else {
+            return Vec::new();
+        };
+        let mut bodies: Vec<FunctionBody> = map
+            .addresses()
+            .filter_map(|address| {
+                map.body_at(address).map(|bytes| FunctionBody {
+                    // The engine names no body: an FDE start is an address. The name a
+                    // report would print is the address, in the same shape a symbol-less
+                    // frame has in every tool that prints one.
+                    name: format!("{address:#x}"),
+                    address,
+                    bytes: bytes.to_vec(),
+                })
+            })
+            .collect();
+        bodies.sort_by_key(|body| body.address);
+        bodies
+    }
+
+    /// The bodies the static symbol table names.
+    fn symbol_bodies(&self) -> Result<Vec<FunctionBody>, ElfError> {
         // Every address a body must stop before, which is where the next symbol
         // that describes code of its own starts. A local label is not one of
         // those: `lld` emits a NOTYPE symbol for every label an assembly fixture

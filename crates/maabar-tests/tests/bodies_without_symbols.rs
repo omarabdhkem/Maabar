@@ -17,13 +17,12 @@ use maabar_core::Image;
 
 /// The bodies the engine's code map finds in the pinned busybox image.
 ///
-/// Measured on the engine rev that reads FDE starts for an `ET_EXEC` image. A number
-/// that moves without a reason is a finding, which is the whole point of writing it
-/// down here.
+/// Measured at engine `maabar-pin-2` (`63063c2`), whose code map reads FDE starts for an
+/// `ET_EXEC` image. A number that moves without a reason is a finding, which is the whole
+/// point of writing it down here.
 const BUSYBOX_BODIES: usize = 9_368;
 
 #[test]
-#[ignore = "milestone 18: the engine rev this branch pins still refuses an executable at load"]
 fn the_pinned_busybox_has_the_bodies_the_engine_found() {
     let path = Path::new("/tmp/busybox-arm64");
     if !path.exists() {

@@ -34,7 +34,15 @@ pub enum MaabarError {
     },
 
     /// The image contains no function bodies to translate.
-    #[error("the guest image has no function bodies in an executable segment")]
+    ///
+    /// The message names both sources, because since the seam landed this is not a
+    /// report about a symbol table: the loader asked the engine's code map for the FDE
+    /// starts in `.eh_frame` and the symbol table for names, and neither named a body in
+    /// an executable segment. An image that gets here is broken rather than unusual.
+    #[error(
+        "neither the engine's code map nor the symbol table named a function body in an \
+         executable segment: this image has no unwind tables and no symbols"
+    )]
     NoFunctionBodies,
 
     /// The engine returned a block the emulator cannot call.
