@@ -6,9 +6,10 @@
 //! every static binary dies before `main`. This fixture takes the instruction the
 //! ABI actually uses.
 //!
-//! The block is busybox's size - 40 bytes of `.tdata` in a 152-byte block, so 112
-//! bytes of `.tbss` the file does not supply - and the fixture reads it the way the
-//! ABI does, at negative offsets from the thread pointer.
+//! The block is 40 bytes of `.tdata` in a 160-byte block aligned to 16, so 120 bytes of
+//! `.tbss` the file does not supply: the linker pads the `.tbss` start to the segment's
+//! alignment, which is why this is 160 rather than busybox's 152. The exact 152-at-16
+//! case is proved by the busybox run itself, not by this fixture.
 //!
 //! Exit status: 55 when the thread pointer was non-zero, the first word read 21 and
 //! the first `.tbss` byte read 0; 1 when the thread pointer read zero; 2 when the
@@ -28,7 +29,7 @@ global_asm!(
     "  mrs x1, tpidr_el0",
     "  cbz x1, fail_zero",
     // The block ends at the thread pointer, so its first word is 152 bytes below it.
-    "  sub x0, x1, #152",
+    "  sub x0, x1, #160",
     "  ldr x2, [x0]",
     "  mov x3, #21",
     "  cmp x2, x3",
@@ -53,7 +54,7 @@ global_asm!(
     ".size _start, . - _start",
     // 40 bytes of thread-local image: one word of 21 and 32 bytes of zeros.
     ".section .tdata,\"awT\",@progbits",
-    ".p2align 3",
+    ".p2align 4",
     ".global tls_first",
     ".type tls_first, %object",
     "tls_first:",
@@ -62,7 +63,7 @@ global_asm!(
     ".size tls_first, . - tls_first",
     // 112 more bytes the file does not supply, so the block is 152 in memory.
     ".section .tbss,\"awT\",@nobits",
-    ".p2align 3",
+    ".p2align 4",
     ".global tls_rest",
     ".type tls_rest, %object",
     "tls_rest:",

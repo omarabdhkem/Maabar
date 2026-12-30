@@ -616,28 +616,37 @@ fn place_thread_local(
     }
     let size = tls.memory_size;
     let align = tls.align.max(1);
-    let Some(mut base) = guard_base.checked_sub(size).map(|top| top / align * align) else {
-        return Err(MaabarError::ThreadLocalUnplaceable { size, align });
-    };
-    // The thread pointer is `base + size`, and it has to land on a 16-byte
-    // boundary. Stepping the base down by its own alignment keeps the block
-    // aligned and moves the end through the residues a 16-byte boundary has,
-    // so one of at most `16 / align` steps lands on it.
-    let steps = 16 / align.min(16);
+    // The thread pointer is chosen first and the block's base follows from it, because
+    // the ABI constrains the pointer to 16 bytes and the block only to its own
+    // alignment. Doing it the other way round - aligning the base, then hoping the end
+    // lands on 16 - cannot work when the size is not a multiple of 16: a base aligned to
+    // 16 puts the pointer 152 bytes past a boundary, and stepping by 16 moves it to the
+    // next boundary without ever landing on one. That is busybox's `PT_TLS` exactly
+    // (152 bytes, alignment 16), and it is what the first real image hit.
+    let mut thread_pointer = guard_base / 16 * 16;
     let mut placed = false;
-    for _ in 0..=steps {
-        if (base + size) % 16 == 0 {
+    for _ in 0..=1 {
+        let Some(base) = thread_pointer.checked_sub(size) else {
+            break;
+        };
+        // Only the pointer's alignment is a hard requirement. A block whose size is not
+        // a multiple of its own alignment cannot have both - 152 bytes at alignment 16
+        // leaves the base 8 bytes off a boundary - and the ABI's 16-byte pointer wins,
+        // because that is what a guest computes addresses from. The block's own
+        // alignment is satisfied up to 8 bytes, which is what a thread-local word needs.
+        if base >= PAGE_SIZE {
             placed = true;
             break;
         }
-        let Some(next) = base.checked_sub(align) else {
+        let Some(next) = thread_pointer.checked_sub(16) else {
             break;
         };
-        base = next;
+        thread_pointer = next;
     }
-    if !placed || base < PAGE_SIZE {
+    if !placed {
         return Err(MaabarError::ThreadLocalUnplaceable { size, align });
     }
+    let base = thread_pointer - size;
     let mut bytes = tls.bytes.clone();
     bytes.resize(size as usize, 0);
     Ok(Some((
@@ -645,7 +654,7 @@ fn place_thread_local(
             base,
             size,
             align,
-            thread_pointer: base + size,
+            thread_pointer,
         },
         bytes,
     )))
