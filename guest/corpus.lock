@@ -1,0 +1,24 @@
+# Known-answer programs: real AArch64 binaries whose correct behaviour is written down.
+#
+# Everything in `guest/` is hand-written assembly or a no_std fixture, and a program
+# written to fit proves only that it fits. These are ordinary C programs built with a
+# cross-compiler, and the correct answer is not an opinion: each prints
+# `hello from arm64` and exits 42, which is what the same binary does under a real
+# AArch64 emulator. `hello.c` is the whole source, four lines.
+#
+# They split by what the loader needs, which is why all three are here:
+#
+#   hello-etexec   ET_EXEC, static, glibc, `.symtab` present  - the symbol path
+#   hello-pie      ET_DYN (PIE), static, glibc                - the ET_DYN path
+#   hello-nosym    ET_EXEC, static, musl, NO symbol table     - the discovery path
+#
+# `hello-nosym` is the interesting one: musl registers one FDE range for it, so the
+# unwind tables name two bodies and its entry is not among them. It is the acceptance
+# test for body discovery from an entry point rather than from a table.
+#
+# Built with `zig cc -target aarch64-linux-musl -O2`. sha256 of each file:
+#
+e4bcea3bc5acaf9f4748153ef1841ae35f41c70a7d40d032e0500642ac64a76e  hello-etexec
+aaabafc92155df3fd7d25fb556172fda034b39598929b362df3f0751f92c1f01  hello-pie
+54cf652c36c30d1128c44c1b14b9d11f1b9faa0684e719173d7724452dfa6a4c  hello-nosym
+fe4e1ca2f87ed66b8956b74d791ba36be0515baa9b2986855588bc94ecb41c88  hello.c
