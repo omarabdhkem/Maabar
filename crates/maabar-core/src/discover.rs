@@ -16,6 +16,13 @@
 //! What it cannot do: an indirect branch - `br x16` through a PLT slot, a return, a jump
 //! table - names no target, so the walk stops there. That is why this source comes after
 //! the tables and not before them, and why a body it finds is named by its address.
+//!
+//! What the walk is for, stated so nobody adds a fifth arm to it: it covers the entry
+//! point, every direct branch target reachable from it, and the words in between. It is
+//! the cheap half, and it gets a binary started. Everything else - a call through a
+//! register, a dispatch table, a return address the image does not name - is discovered
+//! at the refusal site, where the runtime already knows the exact address it is missing.
+//! A case that lazy discovery handles by construction does not belong here.
 
 use std::collections::{BTreeSet, VecDeque};
 
