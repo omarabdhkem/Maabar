@@ -1,4 +1,4 @@
-# State, 29 December 2026, 11:50 EET
+# State, 30 December 2026, 18:10 EET
 
 Where the repository is, what closed, and what is open. Read this section before the rest: the
 document below it is the history of one night and several of its sections are superseded - the ones
@@ -10,7 +10,8 @@ section that says otherwise is kept for its evidence rather than its conclusion.
 
 `main` is still `2cf1b27`. Everything since is on the branch `kernel-gate-prot-none`: the branch that
 was `map-interior-entries` at `880d926`, with a night and a day of slices on top of it. Nothing is
-merged, tagged or pushed, and `origin` still holds the older `kernel-gate-prot-none` at `ba2fb21`.
+merged or tagged. The branch reaches the remote as a bundle its owner pushes, so the remote can be
+behind the local branch; the local branch is the record and the remote is the backup.
 
 The slices, in the order they landed:
 
@@ -28,10 +29,15 @@ The slices, in the order they landed:
   test that disappears is two visible lines in a diff rather than a suite that is quietly smaller.
   It fails first when cargo lists nothing, because that arrived as 143 deletions once;
 - execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
-  outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
+  outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy;
+- fork and wait (`docs/MILESTONE-14.md`): a process that outlives its image, and `wait4` taking the
+  status away, with a second wait for the same pid answering `ECHILD`;
+- directories (`docs/MILESTONE-15.md`): a listing that is live with a position a guest can seek to,
+  `.` and `..` first with a type for every entry, and `chdir` with relative paths.
 
-167 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present. `scripts/test-census.sh` prints `167 test(s), all in the census`.
+171 tests at `01bcb61`, the head these numbers were measured on, `cargo fmt --all --check` clean,
+`cargo clippy --workspace --all-targets -- -D warnings` clean, with the real image present.
+`scripts/test-census.sh` prints `171 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -203,7 +209,7 @@ Step 5 is the edges, written down rather than built: `kill` and `tgkill` stay re
 stay accepted and ignored, a child that faults stops the run instead of reporting a signal status, and a
 grandchild is not in the run's report.
 
-## Milestone 15: directories, as far as step 1
+## Milestone 15: directories, as far as step 4
 
 A directory stream has a position a guest can use. `OpenDir` keeps a byte offset into the sorted
 listing rather than the last name it handed out, `getdents64` starts at the first record at or after it
@@ -221,8 +227,20 @@ What the test shows: read a record, take its `d_off`, read the next, rewind with
 and get the first record again, then seek to the saved offset and get the one that followed it.
 Reverting the directory seek to `ESPIPE` fails it, which is what says the test is about the position.
 
-Steps 2 to 4 are not built: `.` and `..` with a `d_type` for a link, `chdir` tested where it bites, and
-the edges.
+A listing opens with `.` and `..` before the names, and every record carries its own `d_type`:
+directory, regular file, fifo, character device, block device, link, socket. `..` at the root carries
+the root's own inode, so a guest that walks up cannot name the host's parent; the test that catches a
+resolver walking past it is `a_chdir_up_from_a_subdirectory_lands_in_the_root_and_getcwd_agrees`, which
+chdirs into a subdirectory, chdirs `..`, and requires `getcwd` to answer the root - not an error, and
+not the host's own parent.
+
+`chdir` is tested where it bites: up and down with a relative open after each, a file (`ENOTDIR`), a
+path out of the root (`EACCES`), and `getcwd` after each. A directory removed while a descriptor is
+open on it reads as an empty listing rather than as a broken descriptor, which is what the host's own
+answer to that amounts to: the descriptor is still open and its listing has run out.
+
+Still a limit and not a design: nothing in the file model follows a symlink. `docs/MILESTONE-15.md`
+says so at the top, next to what widening it would take.
 
 ## Still open
 

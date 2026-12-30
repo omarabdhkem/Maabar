@@ -49,14 +49,20 @@ each.
    out, `getdents64` starts at the first record at or after it and reports the next record's offset in
    `d_off`, and `lseek` on a directory answers and sets the position instead of `ESPIPE`. A pure
    addition to what works: every existing test and the golden record must stay green.
-2. **The listing a kernel gives.** `.` and `..` first, and a `d_type` for a link, a fifo and a socket
-   rather than `DT_UNKNOWN`. `guest/dir_walk.rs`'s expectation changes with it, which is the point of
-   the step: the test is what says the listing is a listing.
-3. **`chdir` where it bites.** Up, down, a relative open after each, a file (`ENOTDIR`), a path out of
-   the root (`EACCES`), and `getcwd` after each.
-4. **The edges, named.** A directory removed while it is open; a listing that grows between two calls;
-   `getdents` (the 32-bit call) still refused by name; and what `d_off` means after a change, as a
-   test rather than a sentence.
+2. **The listing a kernel gives.** Done. `.` and `..` come first, sorted among themselves, and every
+   record carries its own `d_type` - directory, regular file, fifo, character device, block device,
+   link, socket - rather than `DT_UNKNOWN`. `..` at the root carries the root's own inode, so a guest
+   that walks up cannot name the host's parent. `guest/dir_walk.rs`'s expectation changed with it,
+   which is the point of the step: the test is what says the listing is a listing.
+3. **`chdir` where it bites.** Done. Up and down with a relative open after each, a file (`ENOTDIR`),
+   a path out of the root (`EACCES`), and `getcwd` after each.
+4. **The edges, named.** Partly done. A directory removed while a descriptor is open on it reads as an
+   empty listing, which is the host's own answer to that rather than an invented one. A listing that
+   grows between two calls was already a test - `a_listing_is_live_so_a_file_created_after_the_open_appears`,
+   and `guest/list_after_write.rs` behind it. Not built, and therefore not claimed: a test that the
+   32-bit `getdents` is refused by name (it is absent from the table, so it is refused as an unknown
+   call, but nothing names it), and what `d_off` means after the directory changed under a saved
+   position. Both are written here rather than implied by the absence of a failure.
 
 ## What would make this the wrong plan
 
