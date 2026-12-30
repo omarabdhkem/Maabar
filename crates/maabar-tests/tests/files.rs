@@ -140,8 +140,8 @@ fn a_guest_lists_the_directory_it_opened() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["a.txt", "b.txt", "sub"],
-        "every entry, and nothing that is not one"
+        [".", "..", "a.txt", "b.txt", "sub"],
+        "the listing a kernel gives: the directory, its parent, and every entry"
     );
 }
 

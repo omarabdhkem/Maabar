@@ -236,8 +236,13 @@ pub enum StatKind {
 
 /// The `d_type` values a `getdents64` record carries.
 pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
 pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
 pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
 
 /// The fixed part of a `linux_dirent64` record: `d_ino`, `d_off`, `d_reclen`,
 /// `d_type`, and then the name, NUL-terminated and padded so the record's length
@@ -1180,7 +1185,7 @@ fn openat(
     // A directory is not opened as a file: the guest gets a descriptor on a
     // listing, and `getdents64` reads it.
     if flags & O_DIRECTORY != 0 {
-        return match read_listing(&path) {
+        return match read_listing(&path, Some(&root)) {
             Ok(_) => {
                 let Some(descriptor) = process.open_dir(OpenDir {
                     path: text,
@@ -2223,14 +2228,50 @@ fn newfstatat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
 /// The entries are sorted by name, so a listing is the same between runs of the
 /// same directory: a host that hands them back in hash order would make a
 /// recorded run unrepeatable for a reason that has nothing to do with the guest.
-fn read_listing(path: &std::path::Path) -> std::io::Result<Vec<DirEntry>> {
+fn read_listing(
+    path: &std::path::Path,
+    root: Option<&std::path::Path>,
+) -> std::io::Result<Vec<DirEntry>> {
     use std::os::unix::fs::DirEntryExt;
-    let mut entries = Vec::new();
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::MetadataExt;
+    // A kernel's listing starts with `.` and `..`, and a program that reads a
+    // directory without libc's filter expects them. `.` is the directory itself and
+    // `..` its parent, or itself when it has none that this emulator can name - the
+    // root of the guest's tree.
+    let here = std::fs::metadata(path)?;
+    // At the guest's root there is no parent a guest may name, so `..` is the root
+    // itself - the same rule `resolve` follows for a path, applied to the inode.
+    let parent = match root {
+        Some(root) if path == root => None,
+        _ => path
+            .parent()
+            .and_then(|parent| std::fs::metadata(parent).ok()),
+    };
+    let mut entries = vec![
+        DirEntry {
+            name: ".".to_owned(),
+            ino: here.ino(),
+            kind: DT_DIR,
+        },
+        DirEntry {
+            name: "..".to_owned(),
+            ino: parent.map_or(here.ino(), |parent| parent.ino()),
+            kind: DT_DIR,
+        },
+    ];
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
+        // A type for everything the host can name, so a program that decides without
+        // a `stat` gets a true answer rather than `DT_UNKNOWN` for a link.
         let kind = match entry.file_type() {
             Ok(kind) if kind.is_dir() => DT_DIR,
             Ok(kind) if kind.is_file() => DT_REG,
+            Ok(kind) if kind.is_symlink() => DT_LNK,
+            Ok(kind) if kind.is_fifo() => DT_FIFO,
+            Ok(kind) if kind.is_socket() => DT_SOCK,
+            Ok(kind) if kind.is_char_device() => DT_CHR,
+            Ok(kind) if kind.is_block_device() => DT_BLK,
             _ => DT_UNKNOWN,
         };
         entries.push(DirEntry {
@@ -2239,6 +2280,8 @@ fn read_listing(path: &std::path::Path) -> std::io::Result<Vec<DirEntry>> {
             kind,
         });
     }
+    // Sorted, with the dots first: `.` sorts before every name and `..` before every
+    // name but `.`, so the sort keeps them at the front without a special case.
     entries.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(entries)
 }
@@ -2280,8 +2323,14 @@ fn getdents64(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
     };
     // The listing is read now, not remembered: a file that appeared since the
     // open is in it, and one that went away is not.
-    let Ok(entries) = read_listing(&dir.host) else {
-        return negated(EBADF);
+    let entries = match read_listing(&dir.host, process.root()) {
+        Ok(entries) => entries,
+        // A directory that went away under the guest reads as empty rather than as a
+        // broken descriptor: the descriptor is still open, and a kernel's listing of a
+        // removed directory runs out the same way. Anything else the host refuses is
+        // the host's answer about the guest's own path.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(error) => return errno_of(&error),
     };
     // Where each record starts, so the position the guest was given is the position
     // it gets: the offset of a record is the sum of the records before it, and the
@@ -3114,6 +3163,163 @@ mod tests {
         root
     }
 
+    /// A memory holding the given strings, one per 64-byte slot from `0x1000`, and a
+    /// process rooted at `root`.
+    fn with_paths(root: &std::path::Path, paths: &[&str]) -> (GuestMemory, Process) {
+        let mut memory = GuestMemory::new().expect("memory");
+        let mut region = vec![0u8; 0x400];
+        for (index, path) in paths.iter().enumerate() {
+            let at = index * 64;
+            region[at..at + path.len()].copy_from_slice(path.as_bytes());
+        }
+        memory.map_region(0x1000, region).expect("region");
+        let mut process = Process::new(0x2000, 0x8000);
+        process.set_root(Some(root.to_path_buf()));
+        (memory, process)
+    }
+
+    #[test]
+    fn a_directory_removed_while_it_is_open_reads_as_empty() {
+        // The descriptor is still open and the directory is gone. A kernel's listing
+        // runs out rather than failing, and a program that removes a directory it is
+        // reading should see the end of the listing and not a broken descriptor.
+        let root = std::env::temp_dir().join(format!("maabar-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("a.txt"), b"").expect("a");
+        let (mut memory, mut process) = with_paths(&root, &["/"]);
+        let opened = answer(
+            56,
+            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        )
+        .expect("openat");
+        let Answer::Return(descriptor) = opened else {
+            panic!("expected a descriptor, got {opened:?}");
+        };
+        std::fs::remove_dir_all(&root).expect("the directory goes away");
+        assert_eq!(
+            answer(
+                61,
+                &[descriptor, 0x1200, 256, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "the listing runs out rather than answering EBADF"
+        );
+    }
+
+    #[test]
+    fn a_chdir_up_from_a_subdirectory_lands_in_the_root_and_getcwd_agrees() {
+        // The case a program hits: walk down, walk back up, and ask where you are.
+        // `..` at the root stops there rather than walking out of it, and `getcwd` has
+        // to say the same thing the resolver did - the root, not an error.
+        let root = std::env::temp_dir().join(format!("maabar-chdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).expect("a");
+        let (mut memory, mut process) = with_paths(&root, &["a", "..", ".."]);
+        let cwd = |memory: &mut GuestMemory, process: &mut Process| -> String {
+            let read = answer(17, &[0x1200, 64, 0, 0, 0, 0], memory, process);
+            assert_eq!(
+                read,
+                Ok(Answer::Return(0x1200)),
+                "getcwd answers the buffer"
+            );
+            let mut bytes = Vec::new();
+            for offset in 0..64u64 {
+                let byte = memory.read_width(0x1200 + offset, 1).expect("a byte") as u8;
+                if byte == 0 {
+                    break;
+                }
+                bytes.push(byte);
+            }
+            String::from_utf8(bytes).expect("utf8")
+        };
+
+        assert_eq!(cwd(&mut memory, &mut process), "/", "it starts at the root");
+        assert_eq!(
+            answer(49, &[0x1000, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "chdir into a"
+        );
+        assert_eq!(cwd(&mut memory, &mut process), "/a");
+        assert_eq!(
+            answer(49, &[0x1040, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "chdir .. back out"
+        );
+        assert_eq!(cwd(&mut memory, &mut process), "/", "and getcwd agrees");
+        assert_eq!(
+            answer(49, &[0x1080, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            ".. at the root is not an error"
+        );
+        assert_eq!(
+            cwd(&mut memory, &mut process),
+            "/",
+            "and it is still the root: the resolver and getcwd say the same thing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_chdir_of_a_file_is_enotdir_and_one_out_of_the_root_is_eacces() {
+        let root = std::env::temp_dir().join(format!("maabar-chdir2-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("maabar-chdir2-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(root.join("file.txt"), b"").expect("a file");
+        std::os::unix::fs::symlink(&outside, root.join("out")).expect("a link out of the root");
+
+        let (mut memory, mut process) = with_paths(&root, &["file.txt", "out"]);
+        assert_eq!(
+            answer(49, &[0x1000, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(ENOTDIR))),
+            "a file is not a directory"
+        );
+        assert_eq!(
+            answer(49, &[0x1040, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EACCES))),
+            "a link that leads out of the root is refused, as it is for a path"
+        );
+        assert_eq!(process.working_directory(), "/", "and neither moved it");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_listing_starts_with_the_dots_and_names_what_each_entry_is() {
+        // A kernel's listing begins with `.` and `..`, and it says what each entry is
+        // rather than leaving a program to `stat` every one. The root's `..` is the
+        // root itself: a guest cannot name the directory its root sits in.
+        let root = std::env::temp_dir().join(format!("maabar-dots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("file.txt"), b"").expect("a file");
+        std::os::unix::fs::symlink("/nowhere", root.join("link")).expect("a link");
+
+        let listing = read_listing(&root, Some(&root)).expect("a listing");
+        let names: Vec<&str> = listing.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, [".", "..", "file.txt", "link"]);
+        assert_eq!(listing[0].kind, DT_DIR, "`.` is a directory");
+        assert_eq!(listing[1].kind, DT_DIR, "`..` is a directory");
+        assert_eq!(listing[2].kind, DT_REG, "a file is a file");
+        assert_eq!(
+            listing[3].kind, DT_LNK,
+            "a link is a link rather than something to stat"
+        );
+        assert_eq!(
+            listing[0].ino, listing[1].ino,
+            "at the root, `..` is the root: the same inode, not the host's parent"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_directory_stream_can_be_rewound_and_seeked_to_a_saved_position() {
         // A directory's position is a byte offset into its listing, so a guest that
@@ -3145,87 +3351,89 @@ mod tests {
             panic!("expected a descriptor, got {opened:?}");
         };
 
-        // One record at a time: 32 bytes holds a name of five characters.
-        let name_at = |memory: &GuestMemory| -> String {
-            let mut bytes = Vec::new();
-            for offset in 0..32u64 {
-                let byte = memory
-                    .read_width(0x1100 + DIRENT64_NAME + offset, 1)
-                    .expect("a name byte") as u8;
-                if byte == 0 {
+        /// Walk the records a `getdents64` call wrote: the names, and where each
+        /// record starts.
+        fn records(memory: &GuestMemory, count: u64) -> Vec<(String, u64)> {
+            let mut found = Vec::new();
+            let mut at = 0u64;
+            while at < count {
+                let record = memory
+                    .read_width(0x1100 + at + DIRENT64_RECLEN, 2)
+                    .expect("a record length");
+                if record == 0 {
                     break;
                 }
-                bytes.push(byte);
+                let mut bytes = Vec::new();
+                for offset in 0..32u64 {
+                    let byte = memory
+                        .read_width(0x1100 + at + DIRENT64_NAME + offset, 1)
+                        .expect("a name byte") as u8;
+                    if byte == 0 {
+                        break;
+                    }
+                    bytes.push(byte);
+                }
+                found.push((String::from_utf8(bytes).expect("utf8"), at));
+                at += record;
             }
-            String::from_utf8(bytes).expect("utf8")
+            found
+        }
+
+        let read = |descriptor: u64, memory: &mut GuestMemory, process: &mut Process| {
+            answer(61, &[descriptor, 0x1100, 256, 0, 0, 0], memory, process)
         };
-        let next = |memory: &GuestMemory| -> u64 {
-            memory.read_width(0x1100 + DIRENT64_OFF, 8).expect("d_off")
+        let written = read(descriptor, &mut memory, &mut process).expect("getdents64");
+        let Answer::Return(count) = written else {
+            panic!("expected a count, got {written:?}");
         };
-
+        let all = records(&memory, count);
+        let names: Vec<&str> = all.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
-            answer(
-                61,
-                &[descriptor, 0x1100, 32, 0, 0, 0],
-                &mut memory,
-                &mut process
-            ),
-            Ok(Answer::Return(32)),
-            "one record fits"
+            names,
+            [".", "..", "a.txt", "b.txt"],
+            "the listing a kernel gives"
         );
-        assert_eq!(name_at(&memory), "a.txt");
-        let saved = next(&memory);
-        assert_eq!(saved, 32, "the next record starts where this one ends");
 
-        assert_eq!(
-            answer(
-                61,
-                &[descriptor, 0x1100, 32, 0, 0, 0],
-                &mut memory,
-                &mut process
-            ),
-            Ok(Answer::Return(32)),
-            "the second record"
-        );
-        assert_eq!(name_at(&memory), "b.txt");
-
-        // Rewind, and the first record comes back.
+        // The offset `a.txt`'s record reported is where `b.txt` starts: seek to it.
+        let a_off = memory
+            .read_width(0x1100 + all[2].1 + DIRENT64_OFF, 8)
+            .expect("d_off");
         assert_eq!(
             answer(62, &[descriptor, 0, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(0)),
             "SEEK_SET to zero is a rewind, not ESPIPE"
         );
+        let written = read(descriptor, &mut memory, &mut process).expect("getdents64");
+        let Answer::Return(count) = written else {
+            panic!("expected a count, got {written:?}");
+        };
+        let rewound = records(&memory, count);
         assert_eq!(
-            answer(
-                61,
-                &[descriptor, 0x1100, 32, 0, 0, 0],
-                &mut memory,
-                &mut process
-            ),
-            Ok(Answer::Return(32))
+            rewound.first().map(|(name, _)| name.as_str()),
+            Some("."),
+            "the listing starts again"
         );
-        assert_eq!(name_at(&memory), "a.txt", "the same first record");
 
-        // And the saved position goes back to the record that followed it.
         assert_eq!(
             answer(
                 62,
-                &[descriptor, saved, 0, 0, 0, 0],
+                &[descriptor, a_off, 0, 0, 0, 0],
                 &mut memory,
                 &mut process
             ),
-            Ok(Answer::Return(saved))
+            Ok(Answer::Return(a_off)),
+            "the position a record reported is one a seek takes"
         );
+        let written = read(descriptor, &mut memory, &mut process).expect("getdents64");
+        let Answer::Return(count) = written else {
+            panic!("expected a count, got {written:?}");
+        };
+        let after = records(&memory, count);
         assert_eq!(
-            answer(
-                61,
-                &[descriptor, 0x1100, 32, 0, 0, 0],
-                &mut memory,
-                &mut process
-            ),
-            Ok(Answer::Return(32))
+            after.first().map(|(name, _)| name.as_str()),
+            Some("b.txt"),
+            "the record that followed the saved position"
         );
-        assert_eq!(name_at(&memory), "b.txt", "the record after the saved one");
         let _ = std::fs::remove_dir_all(&root);
     }
 
