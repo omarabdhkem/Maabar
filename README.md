@@ -123,6 +123,19 @@ That reads like a regression and is not: run the test binaries one at a time. A 
 spends most of a minute in that build, so a wall-clock limit shorter than that will kill a suite
 before its tests start, which reads as no result rather than as a failure.
 
+The order that works when the whole workspace has to be built on a slow or single-core machine, and
+the order the three checks have to be run in for the same reason:
+
+```sh
+cargo test --workspace --no-run -j 8   # build once, up front
+scripts/test-census.sh                 # then the census, which only lists
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The census runs `cargo test --workspace -- --list`, so run against a cold tree it spends its whole
+budget compiling and reports nothing. Building first is not an optimisation here; it is what makes
+the census finish.
+
 `docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.

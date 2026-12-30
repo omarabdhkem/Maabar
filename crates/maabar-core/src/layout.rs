@@ -275,6 +275,84 @@ pub const POLLFD: &[Field] = &[
     },
 ];
 
+/// `struct sockaddr_in`: the family, a port, an address, and eight bytes of zero.
+///
+/// The family is in the host's byte order and the port and the address are in the
+/// network's, which is the part that goes wrong quietly: a port written the wrong
+/// way round is 47873 instead of 8080 and still looks like a port.
+pub const SOCKADDR_IN_SIZE: usize = 16;
+/// `struct sockaddr_in` fields.
+pub const SOCKADDR_IN: &[Field] = &[
+    Field {
+        name: "sin_family",
+        offset: 0,
+        size: 2,
+    },
+    Field {
+        name: "sin_port",
+        offset: 2,
+        size: 2,
+    },
+    Field {
+        name: "sin_addr",
+        offset: 4,
+        size: 4,
+    },
+    Field {
+        name: "sin_zero",
+        offset: 8,
+        size: 8,
+    },
+];
+
+/// `struct sockaddr_in6`: the family, a port, the flow information, sixteen bytes
+/// of address and the scope.
+pub const SOCKADDR_IN6_SIZE: usize = 28;
+/// `struct sockaddr_in6` fields.
+pub const SOCKADDR_IN6: &[Field] = &[
+    Field {
+        name: "sin6_family",
+        offset: 0,
+        size: 2,
+    },
+    Field {
+        name: "sin6_port",
+        offset: 2,
+        size: 2,
+    },
+    Field {
+        name: "sin6_flowinfo",
+        offset: 4,
+        size: 4,
+    },
+    Field {
+        name: "sin6_addr",
+        offset: 8,
+        size: 16,
+    },
+    Field {
+        name: "sin6_scope_id",
+        offset: 24,
+        size: 4,
+    },
+];
+
+/// `struct sockaddr_un`: the family and a path, 110 bytes on AArch64.
+pub const SOCKADDR_UN_SIZE: usize = 110;
+/// `struct sockaddr_un` fields.
+pub const SOCKADDR_UN: &[Field] = &[
+    Field {
+        name: "sun_family",
+        offset: 0,
+        size: 2,
+    },
+    Field {
+        name: "sun_path",
+        offset: 2,
+        size: 108,
+    },
+];
+
 /// `struct rlimit`: two limits, 16 bytes.
 pub const RLIMIT_SIZE: usize = 16;
 /// `struct rlimit` fields.
@@ -352,6 +430,45 @@ pub fn field<'a>(fields: &'a [Field], name: &str) -> Option<&'a Field> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `sockaddr_in` built the way a guest builds one: the family in the host's
+    /// byte order, the port and the address in the network's.
+    ///
+    /// What would have to go wrong for this to fail: an offset that is not where
+    /// the ABI puts the field, or the port read as host order - 8080 written the
+    /// wrong way round reads as 47873, which is still a plausible port number and
+    /// would connect to nothing.
+    #[test]
+    fn a_sockaddr_in_reads_back_as_the_guest_wrote_it() {
+        let mut image = [0u8; SOCKADDR_IN_SIZE];
+        image[0..2].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
+        image[2..4].copy_from_slice(&8080u16.to_be_bytes()); // the port, network order
+        image[4..8].copy_from_slice(&[127, 0, 0, 1]); // 127.0.0.1
+        let field = |name: &str| field(SOCKADDR_IN, name).expect("the field is named");
+        let family = field("sin_family");
+        let port = field("sin_port");
+        let address = field("sin_addr");
+        assert_eq!(
+            u16::from_ne_bytes(
+                image[family.offset..family.offset + family.size]
+                    .try_into()
+                    .expect("two bytes")
+            ),
+            2
+        );
+        assert_eq!(
+            u16::from_be_bytes(
+                image[port.offset..port.offset + port.size]
+                    .try_into()
+                    .expect("two bytes")
+            ),
+            8080
+        );
+        assert_eq!(
+            &image[address.offset..address.offset + address.size],
+            &[127, 0, 0, 1]
+        );
+    }
 
     /// Every field is inside the structure, no two overlap, and they cover it
     /// completely: a gap would be a byte the guest reads that nobody wrote.
@@ -437,5 +554,18 @@ mod tests {
         tiles(TIMESPEC, TIMESPEC_SIZE);
         assert_eq!(field(IOVEC, "iov_len").map(|f| f.offset), Some(8));
         assert_eq!(field(TIMESPEC, "tv_nsec").map(|f| f.offset), Some(8));
+    }
+
+    /// The three socket address structures, each tiling its own size: a gap would
+    /// be a byte a guest reads that nobody wrote.
+    #[test]
+    fn the_socket_addresses_tile_the_sizes_the_calls_use() {
+        assert_eq!(SOCKADDR_IN_SIZE, 16);
+        tiles(SOCKADDR_IN, SOCKADDR_IN_SIZE);
+        assert_eq!(SOCKADDR_IN6_SIZE, 28);
+        tiles(SOCKADDR_IN6, SOCKADDR_IN6_SIZE);
+        assert_eq!(SOCKADDR_UN_SIZE, 110);
+        tiles(SOCKADDR_UN, SOCKADDR_UN_SIZE);
+        assert_eq!(field(SOCKADDR_UN, "sun_path").map(|f| f.offset), Some(2));
     }
 }
