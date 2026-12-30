@@ -259,3 +259,14 @@ lazy discovery at the refusal site is for - the runtime names the exact address 
 missing, so the loader can discover that one body then, instead of trying to predict every
 address in advance. The static walk is the cheap half that gets a binary started; the lazy
 path is the half that gets it finished.
+
+## Extents and the engine's cache
+
+The three fixes above changed what a body's extent is: `0x10104b4` and `0x10105b4` both
+split runs that used to be one. Nothing in this tree keys on extent except the discovery
+code itself - a grep over `crates/` finds `bytes.len()` only in the examples and in
+`discover.rs` - and Maabar does not use the engine's `CodeCache` at all. If it ever does,
+the key already covers this: `CodeCache::for_translator` keys on the function's offset and
+size, and its own test at `code_cache.rs:467` asserts that a same-offset, different-size
+entry misses. So an extent change cannot hit a stale plan, and `TRANSLATOR_CACHE_VERSION`
+is not this repository's to bump.
