@@ -102,7 +102,12 @@ pub fn call(number: u64) -> Option<Call> {
         203 => "connect",
         204 => "getsockname",
         205 => "getpeername",
+        208 => "setsockopt",
+        209 => "getsockopt",
         210 => "shutdown",
+        211 => "sendmsg",
+        212 => "recvmsg",
+        242 => "accept4",
         56 => "openat",
         61 => "getdents64",
         62 => "lseek",
@@ -1411,7 +1416,18 @@ pub fn answer(
         203 => Ok(Answer::Return(connect(arguments, memory, process))),
         204 => Ok(Answer::Return(getsockname(arguments, memory, process))),
         205 => Ok(Answer::Return(getpeername(arguments, memory, process))),
+        208 => setsockopt(arguments, memory, process).map(Answer::Return),
+        209 => getsockopt(arguments, memory, process).map(Answer::Return),
         210 => Ok(Answer::Return(shutdown(arguments, process))),
+        211 | 212 => Err(Unanswered {
+            number,
+            detail: Some(
+                "a scatter-gather socket message is not implemented; sendto and recvfrom are, and \
+                 they carry one buffer each"
+                    .to_owned(),
+            ),
+        }),
+        242 => Ok(Answer::Return(accept4(arguments, memory, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -3354,6 +3370,77 @@ fn getpeername(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process
         }
         Err(error) => errno_of(&error),
     }
+}
+
+/// `setsockopt(fd, level, name, value, length)`: one option, accepted and ignored.
+///
+/// `SO_REUSEADDR` is the option a server sets before it binds, and honouring it here
+/// would mean nothing: the host socket is bound once and closed with the run. So it
+/// is accepted and ignored rather than refused, because a program that sets it is
+/// doing the ordinary thing. Every other option is refused with the level and the
+/// name in the report, since an option this engine silently dropped is a program
+/// behaving differently for a reason nobody can see.
+fn setsockopt(
+    arguments: &[u64; 6],
+    memory: &GuestMemory,
+    process: &Process,
+) -> Result<u64, Unanswered> {
+    const SOL_SOCKET: u64 = 1;
+    const SO_REUSEADDR: u64 = 2;
+    let (descriptor, level, name) = (arguments[0], arguments[1], arguments[2]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return Ok(negated(EBADF));
+    };
+    if process.socket(index).is_none() {
+        return Ok(negated(EBADF));
+    }
+    if level == SOL_SOCKET && name == SO_REUSEADDR {
+        return Ok(0);
+    }
+    let _ = memory;
+    Err(Unanswered {
+        number: 208,
+        detail: Some(format!(
+            "setsockopt level {level} option {name}: only SOL_SOCKET/SO_REUSEADDR is accepted, \
+             and it is accepted and ignored"
+        )),
+    })
+}
+
+/// `getsockopt(fd, level, name, value, length)`: nothing to report yet.
+fn getsockopt(
+    arguments: &[u64; 6],
+    memory: &GuestMemory,
+    process: &Process,
+) -> Result<u64, Unanswered> {
+    let (descriptor, level, name) = (arguments[0], arguments[1], arguments[2]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return Ok(negated(EBADF));
+    };
+    if process.socket(index).is_none() {
+        return Ok(negated(EBADF));
+    }
+    let _ = memory;
+    Err(Unanswered {
+        number: 209,
+        detail: Some(format!(
+            "getsockopt level {level} option {name}: this emulator sets no option it can report"
+        )),
+    })
+}
+
+/// `accept4(fd, address, length, flags)`: `accept`, with two flags accepted.
+///
+/// `SOCK_CLOEXEC` and `SOCK_NONBLOCK` are accepted and ignored for the same reason
+/// the flags on `openat` are: the accepted socket is non-blocking already, and a
+/// descriptor is close-on-exec only when the guest asks for it.
+fn accept4(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    const SOCK_CLOEXEC: u64 = 0x8_0000;
+    const SOCK_NONBLOCK: u64 = 0x800;
+    if arguments[3] & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        return negated(EINVAL);
+    }
+    accept(arguments, memory, process)
 }
 
 /// `shutdown(fd, how)`: half-close a connected stream.
@@ -5398,6 +5485,53 @@ mod tests {
             answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(5)),
             "and with it on, the socket is made, in the slot after the pair's two ends"
+        );
+    }
+
+    /// The socket options and the calls this emulator does not answer say which call
+    /// and which option they were, rather than failing as an unknown number.
+    ///
+    /// What would have to go wrong for this to fail: an option silently dropped, so a
+    /// program behaves differently for a reason nobody can see; or a refusal with no
+    /// number in it, which reads as a broken engine rather than as a missing feature.
+    #[test]
+    fn a_socket_option_this_emulator_does_not_keep_says_which_one_it_was() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let end = memory.read_width(0x1100, 4).expect("the first end");
+        assert_eq!(
+            answer(208, &[end, 1, 2, 0, 4, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "SO_REUSEADDR is accepted and ignored"
+        );
+        let refused = answer(208, &[end, 1, 7, 0, 4, 0], &mut memory, &mut process)
+            .expect_err("SO_SNDBUF is not kept");
+        let detail = refused.detail.expect("a refusal with a detail");
+        assert!(
+            detail.contains("option 7"),
+            "the refusal names the option: {detail}"
+        );
+        let refused = answer(211, &[end, 0, 0, 0, 0, 0], &mut memory, &mut process)
+            .expect_err("sendmsg is refused");
+        assert!(
+            refused
+                .detail
+                .expect("a detail")
+                .contains("sendto and recvfrom"),
+            "and names what to use instead"
+        );
+        // accept4 on something that is not a listener is EINVAL, not a new call.
+        assert_eq!(
+            answer(
+                242,
+                &[end, 0x1200, 0x1300, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EINVAL)))
         );
     }
 
