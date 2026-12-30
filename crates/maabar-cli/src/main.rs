@@ -317,6 +317,13 @@ fn main() -> ExitCode {
         let _ = std::io::stderr().write_all(&run.stderr);
         let _ = std::io::stderr().flush();
     }
+    // What the run has to say about itself, on the emulator's stream rather than the
+    // guest's: a capability it was not granted and a call refused because of it. A
+    // refusal that only reaches the guest as an errno leaves the next person deciding
+    // whether the engine is broken.
+    for note in &run.notes {
+        eprintln!("{note}");
+    }
     if stats {
         // One line, key=value, for scripts: everything here is counted, not
         // estimated. `entries` is the emulator's own side of the traffic - one

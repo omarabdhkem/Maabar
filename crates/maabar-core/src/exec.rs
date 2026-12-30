@@ -224,6 +224,9 @@ pub struct Run {
     pub stdout: Vec<u8>,
     /// Bytes the guest wrote to standard error.
     pub stderr: Vec<u8>,
+    /// Lines the run has to say about itself: a capability it was not granted and a
+    /// call refused because of it. Empty for a run that was refused nothing.
+    pub notes: Vec<String>,
     /// How many supervisor calls the run answered.
     pub syscalls: usize,
     /// How many call targets the runtime translated, which is a cache miss
@@ -1126,6 +1129,7 @@ fn run_loop(
         exit,
         stdout: std::mem::take(&mut process.io.out),
         stderr: std::mem::take(&mut process.io.err),
+        notes: process.notes().to_vec(),
         syscalls,
         translations,
         steps,

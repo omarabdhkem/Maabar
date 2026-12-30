@@ -677,6 +677,13 @@ pub struct Process {
     sigprocmask: u64,
     /// The processes this one forked, in the order it forked them.
     children: Vec<Child>,
+    /// Things the run should say out loud when it ends: a capability it was not
+    /// granted and a call that was refused because of it.
+    ///
+    /// A refusal that only reaches the guest as an errno leaves the next person
+    /// deciding whether the engine is broken. This is where the engine says what it
+    /// did and why, once per capability rather than once per call.
+    notes: Vec<String>,
     /// What this process is allowed to do.
     ///
     /// Deny by default: a run that wants the network says so where it starts. A
@@ -703,8 +710,22 @@ impl Process {
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
             sigprocmask: 0,
             children: Vec::new(),
+            notes: Vec::new(),
             permissions: Permissions::default(),
         }
+    }
+
+    /// Record a line the run should print when it ends, once.
+    pub fn note_once(&mut self, line: &str) {
+        if !self.notes.iter().any(|note| note == line) {
+            self.notes.push(line.to_owned());
+        }
+    }
+
+    /// The lines this run should print when it ends.
+    #[must_use]
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     /// Say what this process is allowed to do.
@@ -1244,6 +1265,7 @@ impl Process {
             // The run's setting, not the process's: a fork does not give a child a
             // capability its parent did not have.
             permissions: self.permissions,
+            notes: self.notes.clone(),
         }
     }
 
@@ -2971,6 +2993,18 @@ fn guest_form(root: &std::path::Path, path: &std::path::Path) -> String {
     }
 }
 
+/// Refuse a call because the run was not granted the network, and say so once.
+///
+/// The errno is what the guest sees; the note is what the run prints, so a guest
+/// that dies on `EACCES` leaves behind the reason rather than a puzzle.
+fn refuse_the_network(process: &mut Process) -> u64 {
+    process.note_once(
+        "network: this run was not granted the network, so socket, connect and bind answer EACCES; \
+         a run that should have it asks for Permissions::network()",
+    );
+    negated(EACCES)
+}
+
 /// `socket(domain, type, protocol)`: a stream socket whose peer will be the host.
 ///
 /// `AF_INET` and `AF_INET6` with `SOCK_STREAM`, and nothing else: a datagram
@@ -2982,7 +3016,7 @@ fn socket(arguments: &[u64; 6], process: &mut Process) -> u64 {
     // is what the permission governs. `socketpair` is not refused with it: both of
     // its ends are in this run, so it reaches nothing.
     if !process.permissions().may_reach_the_host() {
-        return negated(EACCES);
+        return refuse_the_network(process);
     }
     const AF_INET: u64 = 2;
     const AF_INET6: u64 = 10;
@@ -3084,7 +3118,7 @@ pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 /// an FFI call this engine does not have yet.
 fn connect(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
     if !process.permissions().may_reach_the_host() {
-        return negated(EACCES);
+        return refuse_the_network(process);
     }
     let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
     let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
@@ -3180,7 +3214,7 @@ fn write_sockaddr(
 /// `listen` afterwards is a no-op that succeeds. The backlog is the host's.
 fn bind(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
     if !process.permissions().may_reach_the_host() {
-        return negated(EACCES);
+        return refuse_the_network(process);
     }
     let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
     let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
@@ -5365,6 +5399,40 @@ mod tests {
             Ok(Answer::Return(5)),
             "and with it on, the socket is made, in the slot after the pair's two ends"
         );
+    }
+
+    /// A refusal says so: the run carries a line naming the capability that refused,
+    /// once, however many calls it refuses.
+    ///
+    /// What would have to go wrong for this to fail: a refusal that only reaches the
+    /// guest as an errno, which leaves the next person deciding whether the engine is
+    /// broken - or a note per call, which turns a loop of refused calls into a wall
+    /// of the same sentence.
+    #[test]
+    fn a_refused_call_leaves_one_line_naming_the_capability() {
+        let (mut memory, mut process) = page();
+        assert!(process.notes().is_empty());
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EACCES)))
+        );
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EACCES)))
+        );
+        assert_eq!(process.notes().len(), 1, "one line, not one per call");
+        assert!(
+            process.notes()[0].starts_with("network:"),
+            "the line names the capability: {:?}",
+            process.notes()[0]
+        );
+        // A run that was granted nothing still has the socket pair.
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "a pair reaches nothing, so it is not refused"
+        );
+        assert_eq!(process.notes().len(), 1, "and the pair added no line");
     }
 
     /// Readiness for a socket in both directions: nothing to read is not ready, and
