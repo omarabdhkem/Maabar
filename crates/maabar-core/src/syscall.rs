@@ -3424,7 +3424,9 @@ fn getsockopt(
     Err(Unanswered {
         number: 209,
         detail: Some(format!(
-            "getsockopt level {level} option {name}: this emulator sets no option it can report"
+            "getsockopt level {level} option {name}: nothing is reportable yet, because connect \
+             here is a bounded wait rather than a non-blocking one; step 5 makes connect answer \
+             EINPROGRESS and brings SO_ERROR with it"
         )),
     })
 }

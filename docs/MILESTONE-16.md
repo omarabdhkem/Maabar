@@ -122,6 +122,33 @@ does not pretend to have them.
    engine lays out rather than from `std`. It is written down here so nobody rediscovers it as a
    surprise in the middle of the number map.
 
+## Step 5 in detail: the connect that does not wait, and `SO_ERROR` with it
+
+Step 5 replaces `CONNECT_TIMEOUT` - a bounded wait of 200 ms, which is a guess and
+can report a reachable host as down - with a connect that answers `EINPROGRESS` and
+lets the guest poll. Its definition of done is two calls landing together, and the
+second is not optional:
+
+1. **`connect` on a raw socket.** A hand-written `extern "C"` for `socket`,
+   `connect` and `poll`, a socket created with `SOCK_NONBLOCK`, a `connect` that
+   answers `EINPROGRESS` while the handshake runs, and a `SocketAddr` built from
+   bytes this engine lays out rather than from `std`. This is the first FFI in the
+   core, which is the whole of its cost.
+2. **`getsockopt(SO_ERROR)`.** The moment `connect` can answer `EINPROGRESS`, the
+   standard way to finish a non-blocking connect is `getsockopt(SO_ERROR)`: a
+   program polls for writability and then asks what happened. Every program that
+   does a non-blocking connect calls it. A refusal there turns a working connection
+   into a broken one for a reason the program cannot see, so the two land in the same
+   step or the step is not done.
+
+Today `getsockopt` refuses every option, and its refusal says why it is temporary:
+nothing is reportable because `connect` is a bounded wait. The refusal is correct
+now and would be a defect the moment part 1 lands.
+
+`SO_ERROR` answers 0 for a connection that completed and the pending error for one
+that failed, clearing it as it reports it, which is what a kernel does. `SO_REUSEADDR`
+answers what was set. Everything else keeps refusing by level and name.
+
 ## What would make this the wrong plan
 
 If the run model grew a scheduler - two processes actually interleaved - the blocking answer would be
