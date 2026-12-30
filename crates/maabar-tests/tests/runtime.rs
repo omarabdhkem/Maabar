@@ -74,20 +74,15 @@ fn the_engine_sets_the_chain_allowance() {
     let image = Image::parse(&guest("sum_bl")).expect("parse");
     let bodies = image.function_bodies().expect("bodies");
     let (runtime, mut space) = runtime_for(&image);
-    let mut context = GuestContext {
-        registers: [0; 31],
-        sp: space.stack_pointer(),
-        flags: 0,
-        fault: 0,
-        memory: space.memory_mut(),
-        steps: 3,
-        thread_pointer: 0,
-        exception: 0,
-        exception_pc: 0,
-        fault_address: 0,
-        fault_address_valid: 0,
-    };
-    let x0 = runtime.call(image.entry, &mut context);
+    // The runtime dispatches into the block and assigns `pc` itself, so the context
+    // says that rather than naming an address: `pc` is private and there is no
+    // default, which is what makes every construction say which case it is.
+    let mut context = GuestContext::dispatched();
+    context.registers = [0; 31];
+    context.sp = space.stack_pointer();
+    context.memory = space.memory_mut();
+    context.steps = 3;
+    let x0 = runtime.call(image.entry, &mut context).expect("the unit runs");
     assert_eq!(
         context.fault, 0,
         "the chain returned rather than exhausting a budget"

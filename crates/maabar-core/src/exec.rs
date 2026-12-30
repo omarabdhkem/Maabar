@@ -659,19 +659,16 @@ fn run_loop(
     watched_register: Option<u8>,
     traced: bool,
 ) -> Result<Step, MaabarError> {
-    let mut context = GuestContext {
-        registers,
-        sp,
-        flags,
-        fault: 0,
-        memory: space.memory_mut(),
-        steps: MAX_EXECUTION_STEPS as u64,
-        thread_pointer,
-        exception: 0,
-        exception_pc: 0,
-        fault_address: 0,
-        fault_address_valid: 0,
-    };
+    // The engine's context names the address it was entered at, and `pc` is private
+    // so every construction says which case it is: this one enters the block itself,
+    // at the image's entry point.
+    let mut context = GuestContext::entered_at(entry_address);
+    context.registers = registers;
+    context.sp = sp;
+    context.flags = flags;
+    context.memory = space.memory_mut();
+    context.steps = MAX_EXECUTION_STEPS as u64;
+    context.thread_pointer = thread_pointer;
     // Where the next entry happens: the image's entry point, then the
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
@@ -1077,22 +1074,16 @@ fn run_loop(
         {
             registers[0] = value;
         }
-        let mut context = GuestContext {
-            registers,
-            sp: snapshot.sp,
-            flags: snapshot.flags,
-            fault: 0,
-            memory: &mut memory,
-            steps: MAX_EXECUTION_STEPS as u64,
-            thread_pointer: 0,
-            exception: 0,
-            exception_pc: 0,
-            fault_address: 0,
-            fault_address_valid: 0,
-        };
+        let mut context = GuestContext::entered_at(address);
+        context.registers = registers;
+        context.sp = sp;
+        context.flags = flags;
+        context.memory = &mut memory;
+        context.steps = MAX_EXECUTION_STEPS as u64;
         let next = step.call(address, &mut context);
+        let next = match next { Ok(value) => format!("0x{value:x}"), Err(error) => format!("{error:?}") };
         eprintln!(
-            "step probe 0x{address:x} word 0x{:08x}: fault {} fault_address 0x{:x} valid {} next 0x{next:x} sp 0x{:x} x0 0x{:x} x30 0x{:x}",
+            "step probe 0x{address:x} word 0x{:08x}: fault {} fault_address 0x{:x} valid {} next {next} sp 0x{:x} x0 0x{:x} x30 0x{:x}",
             word as u32,
             context.fault,
             context.fault_address,
