@@ -5240,6 +5240,51 @@ mod tests {
         );
     }
 
+    /// Readiness for a socket in both directions: nothing to read is not ready, and
+    /// something to read is `POLLIN`.
+    ///
+    /// The second direction is the one that hangs a program rather than failing it:
+    /// a poll that says ready and then has nothing sends a guest into a read that
+    /// answers `EAGAIN`, and a guest that trusts the poll loops for ever. This is a
+    /// unit test rather than a fixture because a fixture that hung would stop the
+    /// run instead of failing it.
+    #[test]
+    fn a_socket_is_ready_only_when_its_peer_has_written() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        let first = memory.read_width(0x1100, 4).expect("the first end");
+        let second = memory.read_width(0x1104, 4).expect("the second end");
+        // A zero timeout, so a poll with nothing ready answers at once.
+        assert!(write_guest(&mut memory, 0x1200, &[0u8; 16]));
+        let watch = |memory: &mut GuestMemory, descriptor: u64| {
+            let mut entry = [0u8; 8];
+            entry[0..4].copy_from_slice(&(descriptor as u32).to_le_bytes());
+            entry[4..6].copy_from_slice(&1u16.to_le_bytes()); // POLLIN
+            assert!(write_guest(memory, 0x1300, &entry));
+        };
+        watch(&mut memory, second);
+        assert_eq!(
+            answer(73, &[0x1300, 1, 0x1200, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "nothing has been written, so nothing is ready"
+        );
+        assert!(write_guest(&mut memory, 0x1400, b"ready"));
+        assert_eq!(
+            answer(64, &[first, 0x1400, 5, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(5))
+        );
+        assert_eq!(
+            answer(73, &[0x1300, 1, 0x1200, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(1)),
+            "the peer has written, so one descriptor is ready"
+        );
+        let revents = memory.read_width(0x1300 + 6, 2).expect("revents");
+        assert_eq!(revents & 1, 1, "POLLIN");
+    }
+
     /// The families and types this emulator does not make are refused by name, and
     /// a connect with an address too short to hold a sockaddr is EINVAL rather than
     /// a read past the end of what the guest wrote.

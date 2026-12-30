@@ -261,6 +261,32 @@ fn a_guest_connects_to_a_host_listener_and_reads_its_echo() {
 }
 
 #[test]
+fn a_guest_polls_a_socket_before_it_reads() {
+    // The pattern the engine's answer to blocking asks for: a bare read that answers
+    // EAGAIN, then a poll that reports POLLIN, then a read that gets the bytes. What
+    // would have to go wrong for this to fail: a poll that reports ready when
+    // nothing is there (the guest reads and loops for ever), or one that reports
+    // nothing when the peer has written (the guest never reads at all).
+    let image = Image::parse(&guest("poll_then_read")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("the run");
+    assert_eq!(run.stdout, b"poll\n", "the bytes the poll promised");
+    assert_eq!(run.exit, Some(0));
+    let result = |call: u64| {
+        run.syscall_log
+            .iter()
+            .find(|record| record.number == call)
+            .map(|record| record.result)
+            .expect("the call was answered")
+    };
+    assert_eq!(
+        result(63),
+        (-11i64) as u64,
+        "the bare read before the poll answered EAGAIN"
+    );
+    assert_eq!(result(73), 1, "the poll reported one descriptor ready");
+}
+
+#[test]
 fn a_guest_sends_bytes_through_a_socket_pair_and_out_the_other_side() {
     // socketpair, a read before anything is written, then a write at one end and a
     // read at the other. The empty read is the part that decides the shape: it
