@@ -136,6 +136,28 @@ body can be found without a symbol table - from the entry point and the PLT, or 
 executable segments - no binary from a distribution loads at all, and `sh`, `coreutils` and `busybox`
 are all in that set. That is what breadth means here, and it is now measured rather than guessed.
 
+## Milestone 18, and the two halves that were already built
+
+The wall that stopped a real binary was measured, not guessed: Debian's `busybox-static` for arm64
+does not load, because function bodies came from the static symbol table and a distribution binary is
+stripped. Milestone 18 was first written claiming three causes. Two of them were already in the tree,
+and saying so is part of the record:
+
+- **Bodies without symbols: the one that is missing.** It is the engine's, not this side's: the
+  engine's `LoadedLibrary` refuses an executable at the pin this branch builds against, so its code
+  map cannot be asked for the bodies. The change is on the engine's side, and the gate here is one
+  command - `maabar-census /tmp/busybox-arm64` reading the engine's own body count instead of `0`.
+- **Fixed addresses: already built, now proved.** `guest/fixed_addresses.rs` is linked at `0x400000`
+  and the suite asserts the mapped bases equal the image's own `vaddr`s, and that a guest reads a
+  marker byte out of its own segment.
+- **TLS: already built, now proved the way glibc uses it.** `guest/tls_from_tpidr.rs` declares
+  busybox's own shape - 40 bytes of `.tdata` in a 152-byte block - reads `TPIDR_EL0` rather than being
+  handed the block, and checks the image's word and a zero-filled `.tbss` byte.
+
+The lesson is the plan's own defect and it is worth more than the plan: a document written from a
+binary's headers without reading the loader claimed two things were missing that had tests. Read the
+code before writing the plan, the same way a number is read at the head it was measured on.
+
 ## Getting this branch from a bundle
 
 The branch is also carried as a git bundle, `maabar-kernel-gate-prot-none.bundle`, because a branch
