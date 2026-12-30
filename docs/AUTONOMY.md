@@ -32,6 +32,19 @@ watched failing for its own reason. The red run goes in the commit message, beca
 the next person will write the plausible version first and a note saying "this
 looked right and was worthless" is worth more than the test.
 
+## The branch you never take is the branch that breaks
+
+A fixture that exercises a form and never enters the branch that form chooses is
+testing the shape of the code and not the code. The `Q = 0` form of `movi` was
+lowered, compiled, and never entered by any fixture; it wrote to host address 8,
+and nothing said so until something else went looking. A test that never takes the
+branch cannot fail on it.
+
+This is the census in a different costume: a list and a tree agreeing is worth
+nothing if neither has been somewhere the other has not. When a lowering has two
+forms, both forms get a fixture, and the fixture's exit status is the one that says
+which form ran.
+
 ## A number belongs to the head it was measured on
 
 A count, a timing or a test total is a fact about one commit and one machine. It is
