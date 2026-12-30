@@ -1,0 +1,125 @@
+# Milestone 18: an image the loader can find its way into
+
+The engine runs what we build. It does not run what Debian builds: `busybox-static` for arm64, pinned
+in `scripts/real-images.lock` and fetched by `scripts/fetch-real-image.sh`, is refused before a single
+syscall - `the guest image has no function bodies in an executable segment`.
+
+That refusal is one wall with three causes behind it, and they are one milestone because each is
+useless without the others. The image has no symbol table, so there are no bodies. It is `ET_EXEC`, so
+it must be loaded at the addresses its own headers name. It has `PT_TLS`, so it will read
+thread-local storage before it prints anything.
+
+## What the target actually is, measured from the file
+
+Read out of `/tmp/busybox-arm64` (1,846,504 bytes, the program inside the pinned `.deb`):
+
+```
+e_type 2 (ET_EXEC)  e_machine 183  entry 0x400580
+  PT_LOAD       flags=5  vaddr=0x400000  filesz=1777866  memsz=1777866  align=65536
+  PT_LOAD       flags=6  vaddr=0x5c9850  filesz=36040    memsz=64952    align=65536
+  PT_NOTE       flags=4  vaddr=0x400190  filesz=68
+  PT_TLS        flags=4  vaddr=0x5c9850  filesz=40       memsz=152      align=16
+  PT_GNU_STACK  flags=6
+  PT_GNU_RELRO  flags=4  vaddr=0x5c9850  filesz=26544
+```
+
+No `PT_INTERP` (it is static), no `PT_DYNAMIC` (nothing to relocate at run time). Sections: no
+`.symtab`, no `.dynsym`; the executable ones are `.init`, `.plt`, `.text`, `__libc_freeres_fn`, `.fini`.
+
+Three facts, three consequences: `ET_EXEC` means the addresses are the image's, not ours; `PT_TLS`
+means TLS is not optional for this binary; no symbol table means bodies have to come from somewhere
+else.
+
+## Read this first: bodies come from the seam, not from a second parser
+
+The obvious move - parse `.eh_frame` inside `maabar-core` - is the wrong one, and it is worth writing
+down why before anyone does it. The engine's code map already knows how to take body starts from an
+image's unwind tables; a loader that grows its own FDE parser is two parsers in two repositories that
+will drift, and drift between two discoveries of the same thing is the defect that produced this wall
+in the first place: the loader was written to one source of truth, the symbol table, and nobody noticed
+the second source existed.
+
+So the body-discovery strategy is the seam: `maabar-core` hands the engine what the image has - symbols
+when it has them, the unwind tables always - and the engine answers with the bodies. What `maabar-core`
+owns is the refusal: a body the engine cannot find is refused by name, with its address, exactly as
+`call or branch to a target with no body` already does. A missing body is loud and cheap; an invented
+one is silent and the engine executes garbage with full confidence. That asymmetry is the rule the
+whole milestone is built on.
+
+**The engine rev this needs is not published yet.** The emulator pins `translation-core` at Barzek
+`ab148b01a2e5c9eea9a0663f72141a9453115edd`, and that remote advertises exactly one ref, that commit.
+The pinned tree has no `.eh_frame` handling at all. Until a rev is published that takes FDE starts,
+step 4 cannot start, and steps 1 to 3 are written to land without it.
+
+## The two questions this plan settles
+
+**Where does the image go?** Where its headers say. An `ET_EXEC` image names its own addresses, and
+the loader places each `PT_LOAD` at its `vaddr` with its own alignment, refuses two segments that
+overlap, refuses a segment that would cover the engine's own structures, and starts the heap above the
+highest one. A `PIE`/`ET_DYN` image keeps today's behaviour - placed at a base the loader chooses - so
+both kinds are one path with the base as the only difference.
+
+**What does the thread pointer point at, and when?** `PT_TLS` gives a template (`filesz` bytes of
+initialised data) and a block size (`memsz`), with an alignment. The engine's initial thread pointer
+must point into the block the image's ABI expects, the block must be per-process so a fork copies it
+rather than sharing it, and a guest that writes a TLS variable must not see its parent's write. This is
+the first thing in the tree that makes `TPIDR_EL0` mean anything; today it is a value a fixture can
+read and nothing more.
+
+## The steps, in the order I would take them
+
+1. **The refusal contract, and the census that chooses the strategy - no behaviour change.** A body the
+   engine cannot find is refused with its address and the reason; `maabar-census` grows a mode that
+   prints, for a given image, the body count each strategy finds: symbols, unwind tables, and a linear
+   sweep. The numbers for the busybox image go into this document before any loader change, because a
+   sweep that finds the same count as the unwind tables is an argument for the sweep and a sweep that
+   finds thousands more is an argument that it is guessing. The sweep's report also says, per segment,
+   how many of its entry points were reachable from another body by a direct branch or call - a body no
+   path reaches and no symbol names is the one a sweep invents.
+2. **Fixed addresses.** The `ET_EXEC` path: segments at their own `vaddr`, overlap refused, heap above
+   the image, `ET_DYN` unchanged. Fixture: an image that asserts the addresses of its own segments
+   through `proc/self`-style arithmetic it can compute - it reads a word at its own `vaddr` and checks
+   the byte it put there.
+3. **TLS.** The initial block from `PT_TLS`, the thread pointer set to it, per-process on fork. Fixture:
+   a guest that writes a thread-local, forks, writes it again in the child, and checks the parent's
+   value is unchanged - the same shape as the existing fork-memory test, one level down.
+4. **The seam.** When a Barzek rev is published whose code map takes FDE starts, move the pin and pass
+   the unwind tables through. Symbols still win where they exist; the unwind tables answer where they
+   do not; the refusal names whatever is left. This step is a pin move and a call-site change, not a
+   parser.
+5. **The acceptance number.** `busybox-static` prints its applet list and exits 0. It proves the loader
+   found bodies without symbols, placed the image at its own addresses, and set up TLS before `main` -
+   glibc-static keeps `errno` in TLS reached through `TPIDR_EL0` and touches it before `main`, so a
+   binary that prints anything has already proved the thread pointer and the initial block. The next
+   target after that is `busybox sh -c 'echo hi'`, which needs milestone 17's scheduler as well.
+
+## What this invalidates
+
+**Every body count in the tree.** `docs/STATE.md` records `bodies=4263 translations=212` for
+`hello_aarch64`, and the census and probe scripts print body counts. If the loader's body discovery
+changes - even for images that carry symbols - those numbers belong to the old discovery and must be
+re-measured, not compared. The safe rule: any number in this repository that counts bodies is a number
+about the loader, and it moves when the loader moves.
+
+**The address space's layout numbers.** Today the image is placed where the loader decides; after step 2
+an `ET_EXEC` image is placed where it says. Any test that asserts a base address, a heap start or a
+mapping top for an image that names its own addresses is measuring the old behaviour.
+
+**Nothing about syscalls.** No call is added or changed in this milestone, so the syscall census, the
+socket work and the fork work are untouched - and if the busybox run stops on a syscall after step 3,
+that is a new finding rather than a regression, and it is the next wall to measure.
+
+## What would make this the wrong plan
+
+If the seam never arrives, step 4 never lands, and steps 1 to 3 leave the tree with a refusal that
+names its reason, a fixed-address path and working TLS - useful, but the acceptance number never turns.
+That is the stopping point and it is worth taking, because each of those three is a real gap that a
+PIE image would hit next.
+
+If `busybox-static` turns out to need a call the engine refuses before `main` - `set_tid_address`,
+`set_robust_list`, `rseq` and the other startup calls glibc makes - then TLS and bodies are necessary
+but not sufficient, and the acceptance number moves behind that call. The first run after step 3 says
+which, and that answer is worth more than the plan's opinion about it.
+
+If a future target is dynamically linked, none of this is enough on its own: it needs a loader for
+`PT_INTERP`, which is a different milestone and a much larger one.
