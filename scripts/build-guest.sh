@@ -33,12 +33,18 @@ stale() {
 }
 
 for name in sum_bl sum_blr store_data store_bss spill_stack fault_store tls_read thread_pointer exit_status syscall_unknown breakpoint halt refused_word plt_call write_hello write_bad_fd write_twice read_sp syscall_noops writev_regions auxv_walk branch_over_label resume_after_syscall syscalls_fd write_at_exit syscalls_meta syscalls_poll branch_into_body_32 branch_into_body_64 branch_after_branch refused_register write_then_unknown golden_min \
-     prot_none_fault prot_none_round_trip file_read dir_walk file_lifecycle pipe_round_trip relative_paths list_after_write exec_second argv_echo read_relative exec_after_chdir read_fd3 exec_after_open_keep exec_after_open_cloexec fork_child fork_wait wait_no_child wait_other_pid socketpair_round_trip tcp_echo poll_then_read pipe_fork_flow; do
+     prot_none_fault prot_none_round_trip file_read dir_walk file_lifecycle pipe_round_trip relative_paths list_after_write exec_second argv_echo read_relative exec_after_chdir read_fd3 exec_after_open_keep exec_after_open_cloexec fork_child fork_wait wait_no_child wait_other_pid socketpair_round_trip tcp_echo poll_then_read pipe_fork_flow fixed_addresses; do
     if ! stale "$name"; then
         printf '%s\n' "$out/$name.elf"
         continue
     fi
     extra=""
+    # A fixture linked where the image says it is: the same address busybox's first
+    # PT_LOAD names, so the loader's fixed-address path is exercised by the suite
+    # rather than only by a binary nobody can link here.
+    if [ "$name" = fixed_addresses ]; then
+        extra="-C link-arg=-Ttext=0x400000"
+    fi
     case "$name" in
         # The fixtures with a section nothing in .text references keep it by
         # asking lld not to garbage-collect sections. rustc passes
