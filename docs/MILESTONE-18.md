@@ -4,10 +4,24 @@ The engine runs what we build. It does not run what Debian builds: `busybox-stat
 in `scripts/real-images.lock` and fetched by `scripts/fetch-real-image.sh`, is refused before a single
 syscall - `the guest image has no function bodies in an executable segment`.
 
-That refusal is one wall with three causes behind it, and they are one milestone because each is
-useless without the others. The image has no symbol table, so there are no bodies. It is `ET_EXEC`, so
-it must be loaded at the addresses its own headers name. It has `PT_TLS`, so it will read
-thread-local storage before it prints anything.
+That refusal is one wall, and when this plan was first written it named three causes behind it. Two of
+the three turned out to be already built, which is worth recording rather than quietly deleting:
+
+- **Bodies without symbols: missing, and the wall.** The loader builds its bodies from the static
+  symbol table, and this image has none.
+- **Fixed addresses: already there.** `AddressSpace::from_image` maps each run at the `vaddr` the image
+  names (`space.rs`, `from_image_with_arguments`), so an `ET_EXEC` image is already placed where its
+  headers say. What was missing was the proof, and the proof is a test that asserts it, not a code
+  path.
+- **TLS: already there.** `place_thread_local` (`space.rs:600`) places the `PT_TLS` block with its
+  alignment, `exec.rs:590` reads `space.layout().tls` into the initial thread pointer, and
+  `exec.rs:671` puts it in the context before the first guest instruction. `tests/thread_local.rs`
+  has four tests over the `tls_read` fixture, one of which asserts a guest addresses the block through
+  the thread pointer.
+
+So this milestone is smaller than its first draft: one missing piece, plus two proofs that what is
+already built is what busybox needs. A plan that claims work which exists is a defect of the same
+kind as a document that says a false thing about the engine.
 
 ## What the target actually is, measured from the file
 
@@ -76,13 +90,15 @@ read and nothing more.
    finds thousands more is an argument that it is guessing. The sweep's report also says, per segment,
    how many of its entry points were reachable from another body by a direct branch or call - a body no
    path reaches and no symbol names is the one a sweep invents.
-2. **Fixed addresses.** The `ET_EXEC` path: segments at their own `vaddr`, overlap refused, heap above
-   the image, `ET_DYN` unchanged. Fixture: an image that asserts the addresses of its own segments
-   through `proc/self`-style arithmetic it can compute - it reads a word at its own `vaddr` and checks
-   the byte it put there.
-3. **TLS.** The initial block from `PT_TLS`, the thread pointer set to it, per-process on fork. Fixture:
-   a guest that writes a thread-local, forks, writes it again in the child, and checks the parent's
-   value is unchanged - the same shape as the existing fork-memory test, one level down.
+2. **The fixed-address proof, which is a test and not a code path.** An image linked at busybox's own
+   numbers - `0x400000` and `0x5c9850`, entry `0x400580` - whose guest reads a word at its own
+   absolute address and checks the byte the loader put there. If the loader already places at `vaddr`,
+   this test passes the first time it runs, and that is the point: it turns "already there" from a
+   reading of the code into something the suite would notice if it stopped being true.
+3. **The TLS proof, in the same shape.** A fixture with a `PT_TLS` block of busybox's size (40 bytes of
+   image in a 152-byte block) that writes a thread-local, forks, writes it again in the child, and
+   checks the parent's value is unchanged - and that the thread pointer is set before the first guest
+   instruction, which is what `exec.rs:671` does today.
 4. **The seam.** When a Barzek rev is published whose code map takes FDE starts, move the pin and pass
    the unwind tables through. Symbols still win where they exist; the unwind tables answer where they
    do not; the refusal names whatever is left. This step is a pin move and a call-site change, not a
