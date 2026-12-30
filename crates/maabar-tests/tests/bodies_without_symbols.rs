@@ -26,7 +26,10 @@ const BUSYBOX_BODIES: usize = 23_518;
 fn the_pinned_busybox_has_the_bodies_the_engine_found() {
     let path = Path::new("/tmp/busybox-arm64");
     if !path.exists() {
-        eprintln!("skipped: {} is not here; run scripts/fetch-real-image.sh", path.display());
+        eprintln!(
+            "skipped: {} is not here; run scripts/fetch-real-image.sh",
+            path.display()
+        );
         return;
     }
     let bytes = std::fs::read(path).expect("the image reads");

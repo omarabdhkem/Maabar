@@ -1081,7 +1081,10 @@ fn run_loop(
         context.memory = &mut memory;
         context.steps = MAX_EXECUTION_STEPS as u64;
         let next = step.call(address, &mut context);
-        let next = match next { Ok(value) => format!("0x{value:x}"), Err(error) => format!("{error:?}") };
+        let next = match next {
+            Ok(value) => format!("0x{value:x}"),
+            Err(error) => format!("{error:?}"),
+        };
         eprintln!(
             "step probe 0x{address:x} word 0x{:08x}: fault {} fault_address 0x{:x} valid {} next {next} sp 0x{:x} x0 0x{:x} x30 0x{:x}",
             word as u32,

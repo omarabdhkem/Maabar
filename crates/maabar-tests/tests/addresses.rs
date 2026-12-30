@@ -21,7 +21,11 @@ fn an_image_is_mapped_where_its_headers_say() {
     let mut said: Vec<u64> = image.segments.iter().map(|segment| segment.vaddr).collect();
     said.sort_unstable();
     said.dedup();
-    let mut mapped: Vec<u64> = space.layout().image_regions().map(|region| region.base).collect();
+    let mut mapped: Vec<u64> = space
+        .layout()
+        .image_regions()
+        .map(|region| region.base)
+        .collect();
     mapped.sort_unstable();
 
     assert_eq!(
@@ -42,5 +46,9 @@ fn a_guest_reads_a_byte_from_its_own_segment() {
     // segment somewhere else would leave the guest reading a page that is not there.
     let image = Image::parse(&guest("fixed_addresses")).expect("parse");
     let run = run_image(&image, None, [0; 6]).expect("the run reaches the exit");
-    assert_eq!(run.exit, Some(7), "the marker byte, read from the image's own segment");
+    assert_eq!(
+        run.exit,
+        Some(7),
+        "the marker byte, read from the image's own segment"
+    );
 }

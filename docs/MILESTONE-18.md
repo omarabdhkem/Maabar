@@ -213,3 +213,29 @@ which, and that answer is worth more than the plan's opinion about it.
 
 If a future target is dynamically linked, none of this is enough on its own: it needs a loader for
 `PT_INTERP`, which is a different milestone and a much larger one.
+
+## The walk, measured
+
+`crates/maabar-core/examples/bodyscan.rs` asks one image three questions and prints the
+answers, so the strategy is chosen by a number rather than by preference. Run at this head:
+
+| image | tables name | entry-following | a sweep would call |
+| --- | --- | --- | --- |
+| `guest/corpus/hello-nosym` (musl static, 6,192 B) | 2 bodies | 87 starts, 754 words | 1,042 starts, 289 unreached |
+| `/tmp/busybox-arm64` (glibc, 1,846,504 B) | 23,518 bodies | 7,778 starts, 66,084 words | 366,745 starts, 300,734 unreached |
+
+A sweep on busybox invents 300,734 body starts that no path from the entry point reaches
+and no table names, twelve times the bodies the tables do name. That is the sweep, ruled
+out by measurement. Following the entry point finds a third of what the tables name on
+busybox, which is why it runs only over what the tables left out - and on the musl fixture,
+where the tables name two places and the entry point is neither of them, it is the only
+source that names where the image starts.
+
+`Image::function_bodies` now does exactly that: symbols, then the engine's unwind tables,
+then the walk over whatever the tables left uncovered, merged by address so a body a table
+named keeps its place and its extent.
+
+What it does not do yet: the walk stops at a register branch, so a body reached only
+through a PLT slot or a jump table stays unnamed. On the musl fixture the run now enters
+the entry body and stops at a branch to `0x10102a0`, eight instructions in - a target the
+walk did not name. That is the next thing to read, not a loader question.

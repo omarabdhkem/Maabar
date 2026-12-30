@@ -431,12 +431,35 @@ impl Image {
         // An empty answer here is not this function's error to raise: the caller turns
         // "no bodies at all" into a stop with a message, and that message now says
         // neither source named a body rather than blaming the symbol table alone.
-        Ok(self.engine_bodies())
+        let mut bodies = self.engine_bodies();
+        // A table can name some bodies and miss the one the image starts at: on the musl
+        // fixture one FDE names two places, and the entry point is neither of them, so
+        // the engine refuses the first call as outside every mapped region. The code
+        // still says where its bodies are - the entry point is one, and a direct branch
+        // names another - so the walk covers what the tables left out, and only that: a
+        // body a table named keeps its place and its extent.
+        let entry_covered = bodies.iter().any(|body| {
+            body.address <= self.entry && self.entry < body.address + body.bytes.len() as u64
+        });
+        if !entry_covered {
+            for body in crate::discover::entry_following_bodies(&self.segments, self.entry) {
+                let inside_named = bodies.iter().any(|named| {
+                    named.address <= body.address
+                        && body.address < named.address + named.bytes.len() as u64
+                });
+                if !inside_named {
+                    bodies.push(body);
+                }
+            }
+            bodies.sort_by_key(|body| body.address);
+        }
+        Ok(bodies)
     }
 
     /// The engine's bodies for this image, from its unwind tables.
     fn engine_bodies(&self) -> Vec<FunctionBody> {
-        let Ok(library) = translation_core::guest::elf::LoadedLibrary::from_bytes(&self.bytes) else {
+        let Ok(library) = translation_core::guest::elf::LoadedLibrary::from_bytes(&self.bytes)
+        else {
             return Vec::new();
         };
         let Ok(map) = translation_core::guest::code_map::code_map_for(&library) else {

@@ -25,7 +25,8 @@ fn assert_hello(name: &str) {
     let image = Image::parse(&corpus(name)).expect("the image parses");
     let run = run_image(&image, None, [0; 6]).expect("the run reaches an exit");
     assert_eq!(
-        run.stdout, b"hello from arm64\n",
+        run.stdout,
+        b"hello from arm64\n",
         "{name} printed something else: {:?}",
         String::from_utf8_lossy(&run.stdout)
     );

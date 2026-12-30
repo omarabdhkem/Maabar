@@ -82,7 +82,9 @@ fn the_engine_sets_the_chain_allowance() {
     context.sp = space.stack_pointer();
     context.memory = space.memory_mut();
     context.steps = 3;
-    let x0 = runtime.call(image.entry, &mut context).expect("the unit runs");
+    let x0 = runtime
+        .call(image.entry, &mut context)
+        .expect("the unit runs");
     assert_eq!(
         context.fault, 0,
         "the chain returned rather than exhausting a budget"
