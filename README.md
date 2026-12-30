@@ -136,6 +136,15 @@ The census runs `cargo test --workspace -- --list`, so run against a cold tree i
 budget compiling and reports nothing. Building first is not an optimisation here; it is what makes
 the census finish.
 
+An integration test builds every guest fixture the first time it needs one, so a single test binary
+spends about a hundred seconds before it does anything. When a shell call is capped shorter than that,
+build the binary and run it directly, which keeps the fixture build inside the call that runs the test:
+
+```sh
+cargo test -p maabar-tests --test files --no-run
+target/debug/build/maabar-tests/*/out/files-* a_guest_connects_to_a_host_listener
+```
+
 `docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.

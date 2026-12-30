@@ -17,6 +17,26 @@ first: its peer thread read until the end of a connection, and when the handle
 leaked that end never came, so the test waited instead of failing. The bound is
 what turns "the handle is still open" into a sentence someone can read.
 
+## A test that starts a clock before it does slow work is measuring the clock
+
+A bound is only a bound on the thing the test means to wait for. Start the clock,
+then build a fixture, then wait for a connection, and the test is not testing the
+connection: it is testing whether the build finished in time. The hang rule says
+every wait gets a bound; this rule says the bound has to cover the thing being
+waited for and nothing else.
+
+The integration test for a guest connecting to a host listener did exactly this. It
+spawned the peer thread, and then built the guest fixture - which takes most of a
+minute on first use - so the peer's five-second deadline expired during the build,
+the thread died, and the listener went out of scope with it. The guest then
+connected to a port with nothing on it and got `ECONNREFUSED` from the right
+address, which reads like a broken `connect` and was not.
+
+The shallow fix is to raise the number, and the next person will do that and call it
+done. The real fix is ordering: do the slow work first, then open the thing being
+waited for, then start the clock. A deadline that has to be generous to pass is a
+sign that it is timing the wrong thing.
+
 ## A test that measures a net is measuring nothing
 
 A count taken while something else is opening and closing the same kind of thing is
