@@ -5195,6 +5195,51 @@ mod tests {
         peer.join().expect("the peer thread");
     }
 
+    /// A run that ends with a host socket open leaves no host descriptor behind.
+    ///
+    /// The handle lives in `Objects`, `Objects` in the `Process`, and the `Process`
+    /// is dropped when the run returns its report. This is that claim as a test
+    /// rather than a sentence: a process binds a listener, never closes it, and is
+    /// dropped; the host's own descriptor count has to come back to what it was. If
+    /// the handle leaked, the count after the drop is higher than before it.
+    ///
+    /// The listener is bound rather than connected on purpose: a connection needs a
+    /// peer thread, and a peer thread opens and closes descriptors of its own while
+    /// this counts, which is enough to hide a leak of exactly one. Binding needs no
+    /// other thread, so the count is the only thing moving.
+    #[test]
+    fn a_socket_open_when_the_process_ends_leaves_no_host_descriptor_behind() {
+        let count = || std::fs::read_dir("/proc/self/fd").map(|entries| entries.count());
+        let before = count().expect("this host has /proc");
+        {
+            let (mut memory, mut process) = page();
+            assert_eq!(
+                answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+                Ok(Answer::Return(3))
+            );
+            let mut address = [0u8; 16];
+            address[0..2].copy_from_slice(&2u16.to_ne_bytes());
+            address[2..4].copy_from_slice(&0u16.to_be_bytes());
+            address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            assert!(write_guest(&mut memory, 0x1100, &address));
+            assert_eq!(
+                answer(200, &[3, 0x1100, 16, 0, 0, 0], &mut memory, &mut process),
+                Ok(Answer::Return(0)),
+                "the socket is bound, so a host handle exists"
+            );
+            assert!(
+                count().expect("this host has /proc") > before,
+                "the bound listener is a descriptor the host holds"
+            );
+            // The guest never closes it: the process simply ends here.
+        }
+        let after = count().expect("this host has /proc");
+        assert_eq!(
+            after, before,
+            "the host descriptor count was {before} before the run and {after} after it: a handle outlived the process"
+        );
+    }
+
     /// The families and types this emulator does not make are refused by name, and
     /// a connect with an address too short to hold a sockaddr is EINVAL rather than
     /// a read past the end of what the guest wrote.
