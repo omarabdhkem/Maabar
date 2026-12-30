@@ -57,6 +57,26 @@ which closes the host descriptor. A guest that exits with a socket open leaves n
 either side - proved by `a_socket_open_when_the_process_ends_leaves_no_host_descriptor_behind`, which
 counts the host's own descriptors around a run that binds a listener and never closes it.
 
+### `connect` does not wait, and `SO_ERROR` says how it ended
+
+The one call in this engine whose duration used to depend on the network no longer has one. `connect`
+opens the stream non-blocking and answers the guest the way a kernel does: `0` when the handshake
+finished at once, `-EINPROGRESS` when it is still going. The guest polls for writability and asks
+`getsockopt(SO_ERROR)`, which answers `0` for a connection that completed and the pending error for one
+that failed, clearing it as it reports. `read` and `write` on a socket that is not connected answer
+`EAGAIN` rather than reaching a stream with no peer. `CONNECT_TIMEOUT` and its 200-millisecond guess
+are deleted, not kept as a fallback.
+
+The cost is the first hand-written FFI in the core: `socket`, `connect`, `poll` and `getsockopt` in
+`crates/maabar-core/src/host.rs`. The consequence is the one worth knowing before running a guest that
+does not retry: the moment the descriptor is non-blocking, every operation on that socket can answer
+`EAGAIN`, and a program that does not retry its read will see an empty result rather than a wait. The
+`tcp_echo` fixture is that program, and it is what caught the change - it now does the poll-and-
+`SO_ERROR` protocol itself.
+
+Measured at `048a9f3`: core lib 83 passed, census 190, clippy clean, and the files suite 14 tests in
+two filtered halves (`-- guest` 9, `-- --skip guest` 5) that partition it.
+
 ## Getting this branch from a bundle
 
 The branch is also carried as a git bundle, `maabar-kernel-gate-prot-none.bundle`, because a branch

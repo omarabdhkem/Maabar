@@ -6,16 +6,19 @@ descriptor whose other end is not in this process.
 
 ## Read this first: four limits, and none of them is a bug to be found later
 
-**Nothing here blocks, with one exception, and the exception is named.** Every call in this engine
-completes or refuses, and a socket call that would have waited answers `EAGAIN` instead - except
-`connect`. `std` has no non-blocking connect, so `connect` asks the host and waits for the answer for at
-most `CONNECT_TIMEOUT`, 200 milliseconds, and then answers `ETIMEDOUT`. That is a bounded wait and not a
-hang, but it is the one call whose duration depends on the network, and the number is a guess.
+**Nothing here blocks, and that includes `connect`.** Every call in this engine completes or
+refuses, and a socket call that would have waited answers `EAGAIN` instead. Until step 5 the exception
+was `connect`: `std` has no non-blocking connect, so it asked the host and waited at most
+`CONNECT_TIMEOUT` - 200 milliseconds - and answered `ETIMEDOUT`. That was a bounded wait rather than a
+hang, but it was the one call whose duration depended on the network and the number was a guess, and
+off loopback it could report a reachable host as down.
 
-The guess has a cost worth writing down: on loopback - where every test here connects - a connection
-completes or is refused in microseconds, so 200 ms cannot produce a false negative; off loopback it can,
-and a host that is reachable but slow will be reported as down. Whoever debugs that will see a guest
-deciding a service is unavailable rather than a connection cut short. Step 5 removes the guess.
+Step 5 removed the guess, and this paragraph is kept for why it had to go. `connect` now makes the
+socket non-blocking, answers the guest `0` when the handshake finished at once and `-EINPROGRESS` when
+it is still going, and the outcome arrives through `getsockopt(SO_ERROR)` after a poll reports
+writable - which is what every program that does a non-blocking connect already does. `CONNECT_TIMEOUT`
+is deleted, not left as a fallback. The cost is the first hand-written FFI in the core: `socket`,
+`connect`, `poll` and `getsockopt` in `crates/maabar-core/src/host.rs`.
 
 A guest that expects `read` on a socket to sit there until data arrives will get `EAGAIN` and has to
 cope. That is the decision this plan makes, argued below, and it is the limit that decides which
@@ -121,6 +124,41 @@ does not pretend to have them.
    in the core - `socket`, `connect` and a poll - and a `SocketAddr` that is built from bytes this
    engine lays out rather than from `std`. It is written down here so nobody rediscovers it as a
    surprise in the middle of the number map.
+
+## Step 5, landed at `048a9f3`
+
+The steps above are the plan as it was written. This is what the tree does now.
+
+`connect` makes the stream non-blocking with `SOCK_NONBLOCK` and answers `0` or `-EINPROGRESS`. A
+second `connect` on a connected or connecting socket is `EISCONN`. `read` and `write` on a host socket
+that is not connected answer `EAGAIN` rather than touching a stream with no peer. `ppoll` reports
+`POLLOUT` for a connecting socket only once the handshake has finished - only `POLLOUT`, because an
+error bit would be the poll claiming to know how the connect ended, which is what `SO_ERROR` is for.
+`getsockopt(SO_ERROR)` answers `0` and promotes the descriptor to connected, or answers `-errno` and
+leaves it alone; `SO_REUSEADDR` answers `0`; everything else keeps refusing by level and name.
+
+`EINPROGRESS` is matched by its number and not by `ErrorKind`. The kind for it is `InProgress`, not
+`WouldBlock`, so the first version fell through to `EIO` (-5) and two tests failed - the red run that
+put the comment at that line.
+
+The three proofs, each with what would have to go wrong for it to fail:
+
+- `a_connect_that_fails_is_reported_through_so_error`: a connect to a port nobody listens on answers
+  `-EINPROGRESS`, the poll reports writable within two seconds, and `SO_ERROR` answers
+  `-ECONNREFUSED`. It fails if `SO_ERROR` answers zero for a connection that failed - a program
+  believes it is connected and every later call fails somewhere else - or if the poll never reports
+  writable. Red run recorded: with `SO_ERROR` answering zero, the assertion fails with `left: 0,
+  right: -111`.
+- The `tcp_echo` fixture now does the protocol itself - connect, `cbz` for immediate success, require
+  `-115`, poll `POLLOUT` with a one-second bound and twenty tries, then `SO_ERROR` - because a fixture
+  that treats any non-zero connect return as a refusal is exactly the program this shape breaks. It
+  went red at exit status 6 before the change, which is that prediction arriving on the first run.
+- `a_guest_connects_to_the_host_and_reads_its_echo` is the same connection end to end through a guest:
+  a real non-blocking connect, a real poll, a real echo.
+
+Measured at `048a9f3`: core lib 83 passed; census 190 tests, all in the census; clippy clean with
+`-D warnings`; the files suite 14 tests in two filtered halves, `-- guest` 9 passed and
+`-- --skip guest` 5 passed, which partition it - 9 plus 5 is 14.
 
 ## Step 5 in detail: the connect that does not wait, and `SO_ERROR` with it
 
