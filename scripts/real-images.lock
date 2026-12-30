@@ -1,0 +1,27 @@
+# A real AArch64 program, pinned the way a dependency is pinned.
+#
+# Everything in `guest/` is written by us, and a program written to fit proves only
+# that it fits. This is the other kind: a distribution's own static binary, fetched
+# from the archive that built it and checked against that archive's own checksum.
+#
+# `scripts/fetch-real-image.sh` reads this file, downloads, verifies and extracts;
+# it refuses to write a binary whose sha256 does not match the one here, and it
+# never consults another source.
+#
+# To move to a new version, edit the version and the checksum together, from the
+# archive's own `Packages` entry for the suite named here. A checksum from a blog, a
+# mirror's index or a guess is not a pin.
+
+suite bookworm
+archive https://deb.debian.org/debian
+packages dists/bookworm/main/binary-arm64/Packages.gz
+package busybox-static
+version 1:1.35.0-4+deb12u1+b1
+architecture arm64
+filename pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_arm64.deb
+size 822236
+sha256 732c9135564fc71337e0e05fb4da4d11e6c28c1834bce3e405e575afef2a52f5
+# The member of the .deb that is the program, and what it is: 1,846,504 bytes,
+# e_machine 183 (AArch64), statically linked, stripped.
+member ./bin/busybox
+binary_sha256 61781806ad3650b0b9d2b3fc6971e2bffdca967af1a95375abd0578bafff14fb

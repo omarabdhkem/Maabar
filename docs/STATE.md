@@ -112,6 +112,30 @@ document that the engine runs something nobody wrote to fit it. The binary lives
 repository, so the path and the hash are the identity; a copy built reproducibly inside the tree would
 be better than either.
 
+## The loader needs a symbol table, and that is the next breadth item
+
+A real AArch64 program was fetched and pinned to find out where the engine stops on something nobody
+here wrote: Debian's `busybox-static` for arm64, suite `bookworm`, version `1:1.35.0-4+deb12u1+b1`,
+`.deb` sha256 `732c9135...` checked against the archive's own `Packages` entry and nothing else.
+`scripts/fetch-real-image.sh` reproduces it byte for byte from `scripts/real-images.lock`.
+
+**It does not run, and it does not get as far as a syscall.** The loader refuses it:
+
+```
+maabar: the guest image has no function bodies in an executable segment
+```
+
+The cause is the shape of the loader rather than a missing call: function bodies come from the image's
+static symbol table, and a distribution binary is stripped - this one has no `.symtab` and no
+`.dynsym`, only the executable sections `.init`, `.plt`, `.text`, `__libc_freeres_fn` and `.fini`.
+`maabar-census` agrees from the other side: `0 bodies, 0 words, 0 refused`.
+
+So the gap between "runs our fixtures" and "runs a real program" is not `SOCK_DGRAM`, `select` or
+`sendmsg`. Every one of those is a call a program makes after it starts. This is the loader: until a
+body can be found without a symbol table - from the entry point and the PLT, or by sweeping the
+executable segments - no binary from a distribution loads at all, and `sh`, `coreutils` and `busybox`
+are all in that set. That is what breadth means here, and it is now measured rather than guessed.
+
 ## Getting this branch from a bundle
 
 The branch is also carried as a git bundle, `maabar-kernel-gate-prot-none.bundle`, because a branch
