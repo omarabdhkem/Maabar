@@ -95,6 +95,11 @@ read and nothing more.
    absolute address and checks the byte the loader put there. If the loader already places at `vaddr`,
    this test passes the first time it runs, and that is the point: it turns "already there" from a
    reading of the code into something the suite would notice if it stopped being true.
+   **A note for whoever writes the next TLS fixture, because it cost a red run here:** the linker
+   garbage-collects TLS sections nothing references, and an image without `PT_TLS` gets no block, so a
+   guest reading `TPIDR_EL0` reads zero - the same symptom as a broken thread pointer, in the wrong
+   repository. `guest/tls_from_tpidr.rs` needs `--no-gc-sections`, and the commit that added it says so.
+
 3. **The TLS proof, in the same shape.** A fixture with a `PT_TLS` block of busybox's size (40 bytes of
    image in a 152-byte block) that writes a thread-local, forks, writes it again in the child, and
    checks the parent's value is unchanged - and that the thread pointer is set before the first guest
