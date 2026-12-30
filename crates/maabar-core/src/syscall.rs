@@ -55,6 +55,14 @@ pub const EAFNOSUPPORT: u64 = 97;
 pub const EOPNOTSUPP: u64 = 95;
 /// Linux's `EMFILE`: the descriptor table is full.
 pub const EMFILE: u64 = 24;
+/// Linux's `ECONNREFUSED`: the host was reached and said no.
+pub const ECONNREFUSED: u64 = 111;
+/// Linux's `ETIMEDOUT`: the host did not answer in time.
+pub const ETIMEDOUT: u64 = 110;
+/// Linux's `ENOTCONN`: the socket is not connected to anything.
+pub const ENOTCONN: u64 = 107;
+/// Linux's `EISCONN`: the socket is already connected.
+pub const EISCONN: u64 = 106;
 
 /// `AT_FDCWD`, the working directory as a descriptor.
 pub const AT_FDCWD: u64 = (-100i64) as u64;
@@ -84,7 +92,9 @@ pub fn call(number: u64) -> Option<Call> {
         38 => "renameat",
         49 => "chdir",
         59 => "pipe2",
+        198 => "socket",
         199 => "socketpair",
+        203 => "connect",
         56 => "openat",
         61 => "getdents64",
         62 => "lseek",
@@ -206,16 +216,44 @@ pub const PIPE_CAPACITY: usize = 64 * 1024;
 /// read it: a write here appends to this queue, and a read here drains the peer's.
 /// That is the whole of the pair's plumbing, and it is why neither end needs to
 /// know what the other one is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Socket {
-    /// The other end, when it is in this run. `None` is a socket whose peer is the
-    /// host, which is step 2 and not a shape this step can make.
-    pub peer: Option<usize>,
-    /// Bytes written at this end and not yet read at the other.
+    /// What this end is: one end of a pair in this run, or a handle the host owns.
+    pub kind: SocketKind,
+    /// Bytes written at this end and not yet read at the other. Only a pair uses
+    /// it: a host socket's bytes sit in the host's buffer and this engine keeps no
+    /// copy of them.
     pub outbound: Vec<u8>,
     /// Whether this end is still open. A closed end is what its peer reads as end
     /// of file once the bytes already sent are gone.
     pub open: bool,
+}
+
+/// What kind of socket an end is.
+#[derive(Debug)]
+pub enum SocketKind {
+    /// One end of a pair whose other end is in this run, by index into the table.
+    Pair { peer: usize },
+    /// A stream socket whose peer is the host.
+    Host(HostStream),
+}
+
+/// A socket the host holds.
+///
+/// `std` has no unbound socket, so a descriptor made by `socket()` owns only its
+/// declaration and the host handle appears when there is something to point it at.
+/// That is the one place this model differs from the file model, where `open` is
+/// what creates the object.
+#[derive(Debug)]
+pub enum HostStream {
+    /// Declared by `socket()` and not yet connected: it owns its family and
+    /// nothing else.
+    Declared {
+        /// The address family the guest asked for.
+        family: u16,
+    },
+    /// Connected to the host, and non-blocking from the moment it exists.
+    Connected(std::net::TcpStream),
 }
 
 /// The largest a socket's queue grows before a write has to wait.
@@ -726,6 +764,31 @@ impl Process {
         Some((read, write))
     }
 
+    /// Declare a stream socket whose peer will be the host, and answer with the
+    /// descriptor.
+    ///
+    /// The descriptor owns its declaration and nothing else until something gives
+    /// it a host handle, which is what `connect` does for a stream.
+    fn make_host_socket(&mut self, family: u16) -> Option<u64> {
+        let index = {
+            let mut objects = self.objects.borrow_mut();
+            let index = match objects.sockets.iter().position(Option::is_none) {
+                Some(index) => index,
+                None => {
+                    objects.sockets.push(None);
+                    objects.sockets.len() - 1
+                }
+            };
+            objects.sockets[index] = Some(Socket {
+                kind: SocketKind::Host(HostStream::Declared { family }),
+                outbound: Vec::new(),
+                open: true,
+            });
+            index
+        };
+        self.descriptors.insert(Stream::Socket(index), 3)
+    }
+
     /// Make a pair of connected sockets, and answer with the two descriptors in
     /// the lowest free slots.
     ///
@@ -745,7 +808,7 @@ impl Process {
                     }
                 };
                 objects.sockets[index] = Some(Socket {
-                    peer: None,
+                    kind: SocketKind::Pair { peer: 0 },
                     outbound: Vec::new(),
                     open: true,
                 });
@@ -753,8 +816,10 @@ impl Process {
             };
             let first = slot();
             let second = slot();
-            objects.sockets[first].as_mut().expect("just made").peer = Some(second);
-            objects.sockets[second].as_mut().expect("just made").peer = Some(first);
+            for (index, peer) in [(first, second), (second, first)] {
+                objects.sockets[index].as_mut().expect("just made").kind =
+                    SocketKind::Pair { peer };
+            }
             (first, second)
         };
         let first_descriptor = self.descriptors.insert(Stream::Socket(first), 3)?;
@@ -786,8 +851,23 @@ impl Process {
         if !end.open {
             return negated(EBADF);
         }
-        let Some(peer) = end.peer else {
-            return negated(EBADF);
+        let peer = match end.kind {
+            SocketKind::Pair { peer } => peer,
+            SocketKind::Host(_) => {
+                let Some(Socket {
+                    kind: SocketKind::Host(HostStream::Connected(stream)),
+                    ..
+                }) = objects.sockets[index].as_mut()
+                else {
+                    return negated(ENOTCONN);
+                };
+                return match std::io::Write::write(stream, bytes) {
+                    Ok(written) => written as u64,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => negated(EAGAIN),
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => negated(EPIPE),
+                    Err(error) => errno_of(&error),
+                };
+            }
         };
         let peer_open = objects
             .sockets
@@ -819,8 +899,32 @@ impl Process {
         if !end.open {
             return Err(negated(EBADF));
         }
-        let Some(peer) = end.peer else {
-            return Err(negated(EBADF));
+        let peer = match end.kind {
+            SocketKind::Pair { peer } => peer,
+            SocketKind::Host(_) => {
+                let Some(Socket {
+                    kind: SocketKind::Host(HostStream::Connected(stream)),
+                    ..
+                }) = objects
+                    .sockets
+                    .get_mut(index)
+                    .and_then(|slot| slot.as_mut())
+                else {
+                    return Err(negated(ENOTCONN));
+                };
+                let mut chunk = vec![0u8; count];
+                return match std::io::Read::read(stream, &mut chunk) {
+                    Ok(0) => Ok(None),
+                    Ok(read) => {
+                        chunk.truncate(read);
+                        Ok(Some(chunk))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(negated(EAGAIN))
+                    }
+                    Err(error) => Err(errno_of(&error)),
+                };
+            }
         };
         let Some(Some(other)) = objects.sockets.get(peer) else {
             return Ok(None);
@@ -942,7 +1046,10 @@ impl Process {
                     .and_then(|slot| slot.as_mut())
                     .and_then(|socket| {
                         socket.open = false;
-                        socket.peer
+                        match socket.kind {
+                            SocketKind::Pair { peer } => Some(peer),
+                            SocketKind::Host(_) => None,
+                        }
                     });
                 // The last end closed takes the pair with it, and with it the bytes
                 // nobody can read.
@@ -1164,7 +1271,9 @@ pub fn answer(
         38 => Ok(Answer::Return(renameat(arguments, memory, process))),
         49 => Ok(Answer::Return(chdir(arguments, memory, process))),
         59 => Ok(Answer::Return(pipe2(arguments, memory, process))),
+        198 => Ok(Answer::Return(socket(arguments, process))),
         199 => Ok(Answer::Return(socketpair(arguments, memory, process))),
+        203 => Ok(Answer::Return(connect(arguments, memory, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -1826,16 +1935,32 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
             // open. Both are objects this process holds, so both are known rather
             // than guessed.
             Some(Stream::Socket(index)) => match process.socket(index) {
-                Some(socket) => {
-                    let peer = socket.peer.and_then(|peer| process.socket(peer));
-                    let readable = peer
-                        .as_ref()
-                        .is_some_and(|peer| !peer.outbound.is_empty() || !peer.open);
-                    let writable = peer.as_ref().is_some_and(|peer| peer.open)
-                        && socket.outbound.len() < SOCKET_CAPACITY;
-                    (if readable { asked & POLLIN } else { 0 })
-                        | (if writable { asked & POLLOUT } else { 0 })
-                }
+                Some(socket) => match &socket.kind {
+                    SocketKind::Pair { peer } => {
+                        let peer = process.socket(*peer);
+                        let readable = peer
+                            .as_ref()
+                            .is_some_and(|peer| !peer.outbound.is_empty() || !peer.open);
+                        let writable = peer.as_ref().is_some_and(|peer| peer.open)
+                            && socket.outbound.len() < SOCKET_CAPACITY;
+                        (if readable { asked & POLLIN } else { 0 })
+                            | (if writable { asked & POLLOUT } else { 0 })
+                    }
+                    // A host stream is readable when a peek finds bytes or the end
+                    // of the stream, and writable while it is connected: a stream
+                    // with buffer room is the common case, and this is the one
+                    // readiness that is a claim rather than a measurement.
+                    SocketKind::Host(HostStream::Connected(stream)) => {
+                        let mut probe = [0u8; 1];
+                        let readable = match stream.peek(&mut probe) {
+                            Ok(_) => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                            Err(_) => true,
+                        };
+                        (if readable { asked & POLLIN } else { 0 }) | (asked & POLLOUT)
+                    }
+                    SocketKind::Host(HostStream::Declared { .. }) => 0,
+                },
                 None => POLLNVAL,
             },
             // A pipe is ready for what it can do now: readable when it holds
@@ -2397,10 +2522,14 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
         // read.
         Stream::Socket(index) => match process.socket(index) {
             Some(socket) => {
-                let waiting = socket
-                    .peer
-                    .and_then(|peer| process.socket(peer))
-                    .map_or(0, |peer| peer.outbound.len() as u64);
+                let waiting = match socket.kind {
+                    SocketKind::Pair { peer } => process
+                        .socket(peer)
+                        .map_or(0, |peer| peer.outbound.len() as u64),
+                    // A host socket's bytes are the host's, and this engine has no
+                    // number for them that a guest may rely on.
+                    SocketKind::Host(_) => 0,
+                };
                 (waiting, StatKind::Socket)
             }
             None => return negated(EBADF),
@@ -2716,6 +2845,139 @@ fn guest_form(root: &std::path::Path, path: &std::path::Path) -> String {
         "/".to_owned()
     } else {
         format!("/{text}")
+    }
+}
+
+/// `socket(domain, type, protocol)`: a stream socket whose peer will be the host.
+///
+/// `AF_INET` and `AF_INET6` with `SOCK_STREAM`, and nothing else: a datagram
+/// socket has message boundaries this descriptor model has nowhere to put, and a
+/// socket pair comes from `socketpair` rather than from a family the host would
+/// have to be asked about.
+fn socket(arguments: &[u64; 6], process: &mut Process) -> u64 {
+    const AF_INET: u64 = 2;
+    const AF_INET6: u64 = 10;
+    const SOCK_STREAM: u64 = 1;
+    // The two flags a guest may pass in the type. Both are accepted and ignored:
+    // every socket here is non-blocking from the moment it exists, and a
+    // descriptor is close-on-exec only when the guest asks for it.
+    const SOCK_CLOEXEC: u64 = 0x8_0000;
+    const SOCK_NONBLOCK: u64 = 0x800;
+    let (domain, kind, protocol) = (arguments[0], arguments[1], arguments[2]);
+    let family = match domain {
+        AF_INET => 2u16,
+        AF_INET6 => 10u16,
+        _ => return negated(EAFNOSUPPORT),
+    };
+    if kind & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != SOCK_STREAM {
+        return negated(EOPNOTSUPP);
+    }
+    if protocol != 0 {
+        return negated(EOPNOTSUPP);
+    }
+    match process.make_host_socket(family) {
+        Some(descriptor) => descriptor,
+        None => negated(EMFILE),
+    }
+}
+
+/// The host address a guest's `sockaddr` names, when it names one this emulator
+/// can reach.
+fn sockaddr_of(
+    memory: &GuestMemory,
+    address: u64,
+    length: u64,
+    family: u16,
+) -> Option<std::net::SocketAddr> {
+    use crate::layout::{SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_UN, field};
+    let (fields, size) = match family {
+        2 => (SOCKADDR_IN, 16u64),
+        10 => (SOCKADDR_IN6, 28u64),
+        _ => (SOCKADDR_UN, 110u64),
+    };
+    if length < size {
+        return None;
+    }
+    let port_at = field(fields, "sin_port")
+        .or_else(|| field(fields, "sin6_port"))?
+        .offset as u64;
+    let address_at = field(fields, "sin_addr")
+        .or_else(|| field(fields, "sin6_addr"))?
+        .offset as u64;
+    let bytes = guest_bytes(memory, address, size)?;
+    let port = u16::from_be_bytes(
+        bytes[port_at as usize..port_at as usize + 2]
+            .try_into()
+            .ok()?,
+    );
+    match family {
+        2 => {
+            let octets: [u8; 4] = bytes[address_at as usize..address_at as usize + 4]
+                .try_into()
+                .ok()?;
+            Some(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::from(octets),
+                port,
+            )))
+        }
+        10 => {
+            let octets: [u8; 16] = bytes[address_at as usize..address_at as usize + 16]
+                .try_into()
+                .ok()?;
+            Some(std::net::SocketAddr::from((
+                std::net::Ipv6Addr::from(octets),
+                port,
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// `connect(fd, address, length)`: the one call here that waits.
+///
+/// `std` has no non-blocking connect, so this asks the host to connect and waits
+/// for the answer, for at most 200 ms. That is a bounded wait and not the "nothing
+/// blocks" the rest of the engine keeps: a guest that connects to something that
+/// does not answer gets `ETIMEDOUT` after that, rather than an `EAGAIN` it could
+/// poll for. The bound is short enough that a run is never a property of the
+/// network, and the honest widening is a raw socket and `EINPROGRESS`, which needs
+/// an FFI call this engine does not have yet.
+fn connect(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    use std::time::Duration;
+    let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    let family = {
+        let Some(socket) = process.socket(index) else {
+            return negated(EBADF);
+        };
+        match socket.kind {
+            SocketKind::Host(HostStream::Declared { family }) => family,
+            SocketKind::Host(HostStream::Connected(_)) => return negated(EISCONN),
+            SocketKind::Pair { .. } => return negated(EISCONN),
+        }
+    };
+    let Some(target) = sockaddr_of(memory, address, length, family) else {
+        return negated(EINVAL);
+    };
+    match std::net::TcpStream::connect_timeout(&target, Duration::from_millis(200)) {
+        Ok(stream) => {
+            if stream.set_nonblocking(true).is_err() {
+                return negated(EIO);
+            }
+            let mut objects = process.objects.borrow_mut();
+            let Some(Some(socket)) = objects.sockets.get_mut(index) else {
+                return negated(EBADF);
+            };
+            socket.kind = SocketKind::Host(HostStream::Connected(stream));
+            0
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            negated(ECONNREFUSED)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => negated(ETIMEDOUT),
+        Err(error) => errno_of(&error),
     }
 }
 
@@ -4472,6 +4734,103 @@ mod tests {
         assert_eq!(mode & 0o170000, 0o140000, "S_IFSOCK");
         let size = memory.read_width(0x1300 + 48, 8).expect("the size");
         assert_eq!(size, 7, "the bytes waiting to be read at this end");
+    }
+
+    /// A guest socket reaching the host: the test process listens on loopback,
+    /// the guest connects, writes a line and reads the echo back.
+    ///
+    /// What would have to go wrong for this to fail: a sockaddr read with the port
+    /// in the wrong byte order (the connection goes to a port nobody is on), a
+    /// host stream left blocking (the read never returns EAGAIN and the loop below
+    /// times out), or a read draining the wrong buffer.
+    #[test]
+    fn a_guest_connects_to_the_host_and_reads_its_echo() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = listener.local_addr().expect("an address").port();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let mut buffer = [0u8; 16];
+            let read = stream.read(&mut buffer).expect("the guest's bytes");
+            stream.write_all(&buffer[..read]).expect("the echo");
+        });
+
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(3)),
+            "socket(AF_INET, SOCK_STREAM, 0) is the first free descriptor"
+        );
+        let mut address = [0u8; 16];
+        address[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert!(write_guest(&mut memory, 0x1100, &address));
+        assert_eq!(
+            answer(203, &[3, 0x1100, 16, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "connect to the loopback listener"
+        );
+        assert!(write_guest(&mut memory, 0x1200, b"hello"));
+        assert_eq!(
+            answer(64, &[3, 0x1200, 5, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(5))
+        );
+
+        // The echo comes back on the host's schedule, so this is the retry loop a
+        // guest that polls would run: EAGAIN means "nothing yet", not an error.
+        let mut echoed = None;
+        for _ in 0..400 {
+            match answer(63, &[3, 0x1300, 16, 0, 0, 0], &mut memory, &mut process) {
+                Ok(Answer::Return(5)) => {
+                    echoed = Some(5);
+                    break;
+                }
+                Ok(Answer::Return(value)) if value == negated(EAGAIN) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => panic!("the read answered {other:?}"),
+            }
+        }
+        assert_eq!(echoed, Some(5), "the echo arrived within two seconds");
+        assert_eq!(guest_bytes(&memory, 0x1300, 5).expect("the echo"), b"hello");
+        peer.join().expect("the peer thread");
+    }
+
+    /// The families and types this emulator does not make are refused by name, and
+    /// a connect with an address too short to hold a sockaddr is EINVAL rather than
+    /// a read past the end of what the guest wrote.
+    ///
+    /// What would have to go wrong for this to fail: a datagram socket accepted as
+    /// if it were a stream, or a short address parsed from whatever followed it in
+    /// guest memory.
+    #[test]
+    fn the_socket_families_this_emulator_does_not_make_are_refused_by_name() {
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(198, &[1, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EAFNOSUPPORT))),
+            "AF_UNIX is a pair, and a pair comes from socketpair"
+        );
+        assert_eq!(
+            answer(198, &[2, 2, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EOPNOTSUPP))),
+            "SOCK_DGRAM has message boundaries this model has nowhere to put"
+        );
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(3))
+        );
+        assert_eq!(
+            answer(203, &[3, 0x1100, 8, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EINVAL))),
+            "eight bytes is not a sockaddr_in"
+        );
+        assert_eq!(
+            answer(203, &[4, 0x1100, 16, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EBADF))),
+            "and a descriptor that names no socket is EBADF"
+        );
     }
 
     #[test]
