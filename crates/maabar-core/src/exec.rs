@@ -384,6 +384,7 @@ pub fn run_image_observed(
         None,
         false,
         None,
+        true,
     )
 }
 
@@ -412,6 +413,38 @@ pub fn run_image_with_root(
         None,
         false,
         root,
+        true,
+    )
+}
+
+/// Run an image with a root and with the network allowed or refused.
+///
+/// A run with `network` false makes `socket` and `socketpair` answer `EACCES` by
+/// name. That is the escape hatch for the first capability here that leaves the
+/// directory the run was given: a guest that asks for a network the run has
+/// switched off is refused rather than timing out against a host it cannot reach.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn run_image_with_root_and_network(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    root: Option<&std::path::Path>,
+    network: bool,
+) -> Result<Run, MaabarError> {
+    run_image_watching(
+        image,
+        entry_symbol,
+        arguments,
+        &[],
+        None,
+        &[],
+        None,
+        false,
+        root,
+        network,
     )
 }
 
@@ -435,9 +468,11 @@ pub fn run_image_watching(
     watched_register: Option<u8>,
     diverge: bool,
     root: Option<&std::path::Path>,
+    network: bool,
 ) -> Result<Run, MaabarError> {
     let mut process = syscall::Process::new(0, 0);
     process.set_root(root.map(std::path::Path::to_path_buf));
+    process.set_network(network);
     // The image the process is running, which is a different one after an exec.
     // The first is the caller's; every later one is parsed from the request that
     // asked for it, so `held` owns what `current` borrows.

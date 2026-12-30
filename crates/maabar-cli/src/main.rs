@@ -8,7 +8,7 @@ use maabar_core::{
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
-              [--slot SLOT=SYMBOL]... [--root DIR] [--layout] [--stats] [--trace N]
+              [--slot SLOT=SYMBOL]... [--root DIR] [--no-network] [--layout] [--stats] [--trace N]
               [--peek ADDRESS]...
 
 Runs the image's function bodies as one translation unit through the engine.
@@ -51,6 +51,7 @@ fn main() -> ExitCode {
     let mut trace = None;
     let mut watch: Option<u8> = None;
     let mut diverge = false;
+    let mut network = true;
     let mut interpret = false;
     let mut peeks: Vec<u64> = Vec::new();
     let mut pending: Vec<Argument> = Vec::new();
@@ -110,6 +111,7 @@ fn main() -> ExitCode {
                 None => return fail("--root needs a directory"),
             },
             "--diverge" => diverge = true,
+            "--no-network" => network = false,
             "--interpret" => interpret = true,
             "--watch" => match arguments.next() {
                 Some(value) => match value.parse::<u8>() {
@@ -213,6 +215,7 @@ fn main() -> ExitCode {
         watch,
         diverge,
         root.as_deref(),
+        network,
     ) {
         Ok(run) => run,
         Err(error) => {

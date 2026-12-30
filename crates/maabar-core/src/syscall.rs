@@ -624,6 +624,14 @@ pub struct Process {
     sigprocmask: u64,
     /// The processes this one forked, in the order it forked them.
     children: Vec<Child>,
+    /// Whether this process may open a socket.
+    ///
+    /// On by default, because an emulator that cannot run a networked program is
+    /// missing the point. A run can switch it off, and then `socket` and
+    /// `socketpair` answer `EACCES` by name: this is the first capability in this
+    /// engine that leaves the directory the run was given, so it is the first one
+    /// that needs a switch.
+    network: bool,
 }
 
 impl Process {
@@ -643,7 +651,19 @@ impl Process {
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
             sigprocmask: 0,
             children: Vec::new(),
+            network: true,
         }
+    }
+
+    /// Say whether this process may open a socket.
+    pub fn set_network(&mut self, enabled: bool) {
+        self.network = enabled;
+    }
+
+    /// Whether this process may open a socket.
+    #[must_use]
+    pub fn network(&self) -> bool {
+        self.network
     }
 
     /// Close every descriptor marked close-on-exec, the way an exec does.
@@ -1169,6 +1189,9 @@ impl Process {
             // A child starts with no children of its own: the parent's are its
             // siblings, not its.
             children: Vec::new(),
+            // The run's setting, not the process's: a fork does not give a child a
+            // capability its parent did not have.
+            network: self.network,
         }
     }
 
@@ -2903,6 +2926,9 @@ fn guest_form(root: &std::path::Path, path: &std::path::Path) -> String {
 /// socket pair comes from `socketpair` rather than from a family the host would
 /// have to be asked about.
 fn socket(arguments: &[u64; 6], process: &mut Process) -> u64 {
+    if !process.network() {
+        return negated(EACCES);
+    }
     const AF_INET: u64 = 2;
     const AF_INET6: u64 = 10;
     const SOCK_STREAM: u64 = 1;
@@ -3265,6 +3291,9 @@ fn shutdown(arguments: &[u64; 6], process: &Process) -> u64 {
 /// rather than approximated: a datagram socket has message boundaries this
 /// descriptor model has nowhere to put, and half of one is worse than none.
 fn socketpair(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    if !process.network() {
+        return negated(EACCES);
+    }
     const AF_UNIX: u64 = 1;
     const SOCK_STREAM: u64 = 1;
     let (domain, kind, protocol, array) = (arguments[0], arguments[1], arguments[2], arguments[3]);
@@ -5237,6 +5266,35 @@ mod tests {
         assert_eq!(
             after, before,
             "the host descriptor count was {before} before the run and {after} after it: a handle outlived the process"
+        );
+    }
+
+    /// A run with the network switched off refuses a socket by name, and one with it
+    /// on makes one: the switch is the escape hatch for the first capability in this
+    /// engine that leaves the run's directory.
+    ///
+    /// What would have to go wrong for this to fail: the switch read from the wrong
+    /// place (a socket made anyway), or a refusal that names the wrong call.
+    #[test]
+    fn a_run_with_the_network_off_refuses_a_socket_by_name() {
+        let (mut memory, mut process) = page();
+        process.set_network(false);
+        assert!(!process.network());
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EACCES))),
+            "socket with the network off"
+        );
+        assert_eq!(
+            answer(199, &[1, 1, 0, 0x1100, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EACCES))),
+            "socketpair with the network off"
+        );
+        process.set_network(true);
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(3)),
+            "and with it on, the socket is made"
         );
     }
 
