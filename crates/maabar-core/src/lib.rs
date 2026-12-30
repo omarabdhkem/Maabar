@@ -14,6 +14,7 @@
 pub mod elf;
 pub mod error;
 pub mod exec;
+pub mod host;
 pub mod layout;
 pub mod report;
 pub mod space;

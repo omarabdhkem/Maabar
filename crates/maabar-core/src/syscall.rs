@@ -65,6 +65,8 @@ pub const ENOTCONN: u64 = 107;
 pub const EISCONN: u64 = 106;
 /// Linux's `EADDRINUSE`: the host already has something on that address.
 pub const EADDRINUSE: u64 = 98;
+/// Linux's `EINPROGRESS`: the connection is being made and has not finished.
+pub const EINPROGRESS: u64 = 115;
 
 /// `AT_FDCWD`, the working directory as a descriptor.
 pub const AT_FDCWD: u64 = (-100i64) as u64;
@@ -320,6 +322,9 @@ pub enum HostStream {
     },
     /// Connected to the host, and non-blocking from the moment it exists.
     Connected(std::net::TcpStream),
+    /// A connect that answered `EINPROGRESS`: the handshake is running, and
+    /// `getsockopt(SO_ERROR)` is what says how it ended.
+    Connecting(std::net::TcpStream),
     /// Bound and listening, non-blocking from the moment it exists.
     ///
     /// A kernel's `bind` does not listen; this one does, because `std` has no way to
@@ -992,7 +997,10 @@ impl Process {
                     ..
                 }) = objects.sockets[index].as_mut()
                 else {
-                    return negated(ENOTCONN);
+                    // A connect still running has nowhere to write yet, and a
+                    // declared socket has nothing at all: both answer the way a
+                    // non-blocking socket does rather than inventing an error.
+                    return negated(EAGAIN);
                 };
                 return match std::io::Write::write(stream, bytes) {
                     Ok(written) => written as u64,
@@ -1043,7 +1051,8 @@ impl Process {
                     .get_mut(index)
                     .and_then(|slot| slot.as_mut())
                 else {
-                    return Err(negated(ENOTCONN));
+                    // A connect still running has nothing to read yet.
+                    return Err(negated(EAGAIN));
                 };
                 let mut chunk = vec![0u8; count];
                 return match std::io::Read::read(stream, &mut chunk) {
@@ -2120,6 +2129,18 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
                     // progress and one that polls and stops on the first answer
                     // sees a connection that is not there yet.
                     SocketKind::Host(HostStream::Listener(_)) => asked & POLLIN,
+                    // A connect still running reports writable the moment the
+                    // handshake ends - well or badly - and that is what the poll is
+                    // for: the guest asks, then asks SO_ERROR how it went.
+                    SocketKind::Host(HostStream::Connecting(stream)) => {
+                        let finished =
+                            crate::host::wait_writable(stream, std::time::Duration::from_millis(0))
+                                .unwrap_or(false);
+                        // Only POLLOUT: a poll that reports an error bit as well
+                        // would be claiming to know how the connect ended, and the
+                        // guest finds that out by asking SO_ERROR.
+                        if finished { asked & POLLOUT } else { 0 }
+                    }
                     SocketKind::Host(HostStream::Declared { .. }) => 0,
                 },
                 None => POLLNVAL,
@@ -3112,17 +3133,6 @@ fn sockaddr_of(
     }
 }
 
-/// How long `connect` may wait for the host before answering `ETIMEDOUT`.
-///
-/// The number is a guess and it is worth saying so. On loopback - which is where
-/// every test here connects - a connection completes or is refused in microseconds,
-/// so 200 ms cannot produce a false negative. Off loopback it can: a host that is
-/// reachable and slow will be reported as down after 200 ms, and whoever debugs it
-/// will see a guest deciding a service is unavailable rather than a connection that
-/// was cut short. `docs/MILESTONE-16.md` names the step that removes the guess: a
-/// raw socket, `EINPROGRESS` and a poll.
-pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
-
 /// `connect(fd, address, length)`: the one call here that waits.
 ///
 /// `std` has no non-blocking connect, so this asks the host to connect and waits
@@ -3146,34 +3156,48 @@ fn connect(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) ->
         };
         match socket.kind {
             SocketKind::Host(HostStream::Declared { family }) => family,
-            SocketKind::Host(HostStream::Connected(_)) => return negated(EISCONN),
+            SocketKind::Host(HostStream::Connected(_) | HostStream::Connecting(_)) => {
+                return negated(EISCONN);
+            }
             // A listener is already bound to something: connecting it would be a
             // second meaning for one descriptor.
             SocketKind::Host(HostStream::Listener(_)) => return negated(EINVAL),
             SocketKind::Pair { .. } => return negated(EISCONN),
         }
     };
-    let Some(target) = sockaddr_of(memory, address, length, family) else {
+    // The address is checked by parsing it, and the guest's own bytes are what goes
+    // to the host: one conversion fewer, and one fewer place for a byte order to be
+    // got wrong twice.
+    if sockaddr_of(memory, address, length, family).is_none() {
         return negated(EINVAL);
-    };
-    match std::net::TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) {
-        Ok(stream) => {
-            if stream.set_nonblocking(true).is_err() {
-                return negated(EIO);
-            }
-            let mut objects = process.objects.borrow_mut();
-            let Some(Some(socket)) = objects.sockets.get_mut(index) else {
-                return negated(EBADF);
-            };
-            socket.kind = SocketKind::Host(HostStream::Connected(stream));
-            0
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-            negated(ECONNREFUSED)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => negated(ETIMEDOUT),
-        Err(error) => errno_of(&error),
     }
+    let Some(bytes) = guest_bytes(memory, address, length.min(128)) else {
+        return negated(EFAULT);
+    };
+    let stream = match crate::host::nonblocking_stream(family) {
+        Ok(stream) => stream,
+        Err(error) => return errno_of(&error),
+    };
+    let connecting = match crate::host::connect_stream(&stream, bytes) {
+        Ok(()) => false,
+        // A non-blocking connect answers `EINPROGRESS` while the handshake runs: the
+        // guest polls for writability and then asks SO_ERROR how it ended. It is
+        // matched by number and not by `ErrorKind`, because the kind for it is
+        // `InProgress` rather than `WouldBlock` and a match on the kind would fall
+        // through to `EIO` - which is what it did the first time.
+        Err(error) if error.raw_os_error() == Some(EINPROGRESS as i32) => true,
+        Err(error) => return errno_of(&error),
+    };
+    let mut objects = process.objects.borrow_mut();
+    let Some(Some(socket)) = objects.sockets.get_mut(index) else {
+        return negated(EBADF);
+    };
+    socket.kind = SocketKind::Host(if connecting {
+        HostStream::Connecting(stream)
+    } else {
+        HostStream::Connected(stream)
+    });
+    if connecting { negated(EINPROGRESS) } else { 0 }
 }
 
 /// Write a host address into the guest's `sockaddr`, and its length into the
@@ -3331,7 +3355,9 @@ fn getsockname(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process
     };
     let local = match &socket.kind {
         SocketKind::Host(HostStream::Listener(listener)) => listener.local_addr(),
-        SocketKind::Host(HostStream::Connected(stream)) => stream.local_addr(),
+        SocketKind::Host(HostStream::Connected(stream) | HostStream::Connecting(stream)) => {
+            stream.local_addr()
+        }
         SocketKind::Host(HostStream::Declared { .. }) | SocketKind::Pair { .. } => {
             return negated(EINVAL);
         }
@@ -3411,22 +3437,64 @@ fn setsockopt(
 fn getsockopt(
     arguments: &[u64; 6],
     memory: &GuestMemory,
-    process: &Process,
+    process: &mut Process,
 ) -> Result<u64, Unanswered> {
+    const SOL_SOCKET: u64 = 1;
+    const SO_REUSEADDR: u64 = 2;
     let (descriptor, level, name) = (arguments[0], arguments[1], arguments[2]);
     let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
         return Ok(negated(EBADF));
     };
-    if process.socket(index).is_none() {
+    let Some(socket) = process.socket(index) else {
         return Ok(negated(EBADF));
+    };
+    const SO_ERROR: u64 = 4;
+    if level == SOL_SOCKET && name == SO_ERROR {
+        let (answer, finished) = match &socket.kind {
+            SocketKind::Host(HostStream::Connecting(stream)) => {
+                match crate::host::take_error(stream) {
+                    // Zero means the handshake completed; anything else is the error
+                    // that ended it, and SO_ERROR clears as it reports.
+                    Ok(0) => (0, true),
+                    Ok(error) => (negated(error as u64), false),
+                    Err(error) => return Ok(errno_of(&error)),
+                }
+            }
+            // An established connection has nothing pending, and a socket that never
+            // started has nothing to report.
+            _ => (0, false),
+        };
+        drop(socket);
+        if finished {
+            // The connection is up: the descriptor is a stream from here on, and a
+            // program that asks again gets what a connected socket answers.
+            let mut objects = process.objects.borrow_mut();
+            if let Some(Some(socket)) = objects.sockets.get_mut(index)
+                && let SocketKind::Host(HostStream::Connecting(stream)) = std::mem::replace(
+                    &mut socket.kind,
+                    SocketKind::Host(HostStream::Declared { family: 0 }),
+                )
+            {
+                let _ = stream;
+                if let Some(Some(socket)) = objects.sockets.get_mut(index) {
+                    socket.kind = SocketKind::Host(HostStream::Connected(stream));
+                }
+            }
+        }
+        let _ = memory;
+        return Ok(answer);
+    }
+    if level == SOL_SOCKET && name == SO_REUSEADDR {
+        // Nothing was kept, so what it reports is what was set: nothing.
+        let _ = memory;
+        return Ok(0);
     }
     let _ = memory;
     Err(Unanswered {
         number: 209,
         detail: Some(format!(
-            "getsockopt level {level} option {name}: nothing is reportable yet, because connect \
-             here is a bounded wait rather than a non-blocking one; step 5 makes connect answer \
-             EINPROGRESS and brings SO_ERROR with it"
+            "getsockopt level {level} option {name}: this emulator sets no other option it can \
+             report"
         )),
     })
 }
@@ -4160,6 +4228,63 @@ mod tests {
             .map_region(0x1000, vec![0x11; PAGE_SIZE as usize])
             .expect("region");
         (memory, Process::new(0x2000, 0x8000))
+    }
+
+    /// Drive a connect to its answer the way a program does: poll for writability,
+    /// then ask `SO_ERROR`. Answers the value `connect` gave, so a test can assert
+    /// what the call itself said before the handshake finished.
+    ///
+    /// Every wait is bounded and the bound says what it waited for, because a poll
+    /// that never reports writable would hang the suite rather than fail it.
+    fn finish_connect(
+        memory: &mut GuestMemory,
+        process: &mut Process,
+        descriptor: u64,
+        address: u64,
+        port: u16,
+    ) -> u64 {
+        let mut wire = [0u8; 16];
+        wire[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        wire[2..4].copy_from_slice(&port.to_be_bytes());
+        wire[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert!(write_guest(memory, address, &wire));
+        let answered = match answer(203, &[descriptor, address, 16, 0, 0, 0], memory, process) {
+            Ok(Answer::Return(value)) => value,
+            other => panic!("connect answered {other:?}"),
+        };
+        if answered == 0 {
+            return answered;
+        }
+        assert_eq!(
+            answered,
+            negated(EINPROGRESS),
+            "a connect that did not complete answers EINPROGRESS"
+        );
+        let mut watch = [0u8; 8];
+        watch[0..4].copy_from_slice(&(descriptor as u32).to_le_bytes());
+        watch[4..6].copy_from_slice(&4u16.to_le_bytes()); // POLLOUT
+        assert!(write_guest(memory, 0x1F00, &watch));
+        let mut timeout = [0u8; 16];
+        timeout[0..8].copy_from_slice(&2u64.to_le_bytes()); // two seconds
+        assert!(write_guest(memory, 0x1F20, &timeout));
+        let mut ready = 0;
+        for _ in 0..200 {
+            match answer(73, &[0x1F00, 1, 0x1F20, 0, 0, 0], memory, process) {
+                Ok(Answer::Return(1)) => {
+                    ready = 1;
+                    break;
+                }
+                Ok(Answer::Return(0)) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                other => panic!("the poll answered {other:?}"),
+            }
+        }
+        assert_eq!(ready, 1, "the connect became writable within two seconds");
+        let error = match answer(209, &[descriptor, 1, 4, 0x1F40, 0x1F50, 0], memory, process) {
+            Ok(Answer::Return(value)) => value,
+            other => panic!("getsockopt answered {other:?}"),
+        };
+        assert_eq!(error, 0, "SO_ERROR after a completed connect");
+        answered
     }
 
     /// A root of this test's own, holding a 64-byte AArch64 ELF header at `second`.
@@ -5254,16 +5379,9 @@ mod tests {
             Ok(Answer::Return(3)),
             "socket(AF_INET, SOCK_STREAM, 0) is the first free descriptor"
         );
-        let mut address = [0u8; 16];
-        address[0..2].copy_from_slice(&2u16.to_ne_bytes());
-        address[2..4].copy_from_slice(&port.to_be_bytes());
-        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
-        assert!(write_guest(&mut memory, 0x1100, &address));
-        assert_eq!(
-            answer(203, &[3, 0x1100, 16, 0, 0, 0], &mut memory, &mut process),
-            Ok(Answer::Return(0)),
-            "connect to the loopback listener"
-        );
+        // The connect answers EINPROGRESS on this host and is finished the way a
+        // program finishes one: poll for writability, then ask SO_ERROR.
+        finish_connect(&mut memory, &mut process, 3, 0x1100, port);
         // A connected socket is non-blocking, so a read with nothing there answers
         // EAGAIN - not an error a guest has never heard of. That is the whole
         // contract a non-blocking descriptor changes, and it changes it for every
@@ -5468,6 +5586,103 @@ mod tests {
         );
     }
 
+    /// A connect that fails is reported through `SO_ERROR`, not by the connect call
+    /// and not by an error the guest has to guess at.
+    ///
+    /// The port is one nobody listens on: a non-blocking connect to it answers
+    /// `EINPROGRESS`, the handshake ends with a refusal, the poll reports writable,
+    /// and `SO_ERROR` is `ECONNREFUSED` - which is the path every program that does a
+    /// non-blocking connect runs, and the reason `SO_ERROR` belongs to the same step
+    /// as `EINPROGRESS`.
+    ///
+    /// What would have to go wrong for this to fail: a `SO_ERROR` that answers zero
+    /// for a connection that failed (a program believes it is connected and every
+    /// later call fails somewhere else), or a poll that never reports writable (the
+    /// guest waits for a handshake that already ended).
+    #[test]
+    fn a_connect_that_fails_is_reported_through_so_error() {
+        // A listener that is dropped before the guest connects: the port is free and
+        // nothing is listening on it.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+            listener.local_addr().expect("an address").port()
+        };
+        let (mut memory, mut process) = page();
+        process.set_permissions(Permissions::network());
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(3))
+        );
+        let mut wire = [0u8; 16];
+        wire[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        wire[2..4].copy_from_slice(&port.to_be_bytes());
+        wire[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert!(write_guest(&mut memory, 0x1100, &wire));
+        let answered = match answer(203, &[3, 0x1100, 16, 0, 0, 0], &mut memory, &mut process) {
+            Ok(Answer::Return(value)) => value,
+            other => panic!("connect answered {other:?}"),
+        };
+        assert!(
+            answered == 0 || answered == negated(EINPROGRESS),
+            "connect answers zero or EINPROGRESS, not {answered}"
+        );
+        if answered == 0 {
+            // The host refused at once; SO_ERROR still has to carry the reason.
+            let error = match answer(
+                209,
+                &[3, 1, 4, 0x1200, 0x1300, 0],
+                &mut memory,
+                &mut process,
+            ) {
+                Ok(Answer::Return(value)) => value,
+                other => panic!("getsockopt answered {other:?}"),
+            };
+            assert_eq!(
+                error,
+                negated(ECONNREFUSED),
+                "the refusal, through SO_ERROR"
+            );
+            return;
+        }
+        // The pending path: poll for writability, bounded, then ask SO_ERROR.
+        let mut watch = [0u8; 8];
+        watch[0..4].copy_from_slice(&3u32.to_le_bytes());
+        watch[4..6].copy_from_slice(&4u16.to_le_bytes()); // POLLOUT
+        assert!(write_guest(&mut memory, 0x1400, &watch));
+        let mut timeout = [0u8; 16];
+        timeout[0..8].copy_from_slice(&2u64.to_le_bytes());
+        assert!(write_guest(&mut memory, 0x1420, &timeout));
+        let mut ready = 0;
+        for _ in 0..200 {
+            match answer(73, &[0x1400, 1, 0x1420, 0, 0, 0], &mut memory, &mut process) {
+                Ok(Answer::Return(1)) => {
+                    ready = 1;
+                    break;
+                }
+                Ok(Answer::Return(0)) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                other => panic!("the poll answered {other:?}"),
+            }
+        }
+        assert_eq!(
+            ready, 1,
+            "the refused handshake became writable within two seconds"
+        );
+        let error = match answer(
+            209,
+            &[3, 1, 4, 0x1200, 0x1300, 0],
+            &mut memory,
+            &mut process,
+        ) {
+            Ok(Answer::Return(value)) => value,
+            other => panic!("getsockopt answered {other:?}"),
+        };
+        assert_eq!(
+            error,
+            negated(ECONNREFUSED),
+            "SO_ERROR after a handshake that ended in a refusal"
+        );
+    }
+
     /// A run with the network switched off refuses a socket by name, and one with it
     /// on makes one: the switch is the escape hatch for the first capability in this
     /// engine that leaves the run's directory.
@@ -5581,16 +5796,7 @@ mod tests {
             answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(3))
         );
-        let mut address = [0u8; 16];
-        address[0..2].copy_from_slice(&2u16.to_ne_bytes());
-        address[2..4].copy_from_slice(&port.to_be_bytes());
-        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
-        assert!(write_guest(&mut memory, 0x1600, &address));
-        assert_eq!(
-            answer(203, &[3, 0x1600, 16, 0, 0, 0], &mut memory, &mut process),
-            Ok(Answer::Return(0)),
-            "the first connect"
-        );
+        finish_connect(&mut memory, &mut process, 3, 0x1600, port);
         assert_eq!(
             answer(203, &[3, 0x1600, 16, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(negated(EISCONN))),

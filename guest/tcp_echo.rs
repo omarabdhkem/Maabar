@@ -10,10 +10,16 @@
 //! do in this engine: the echo comes back on the host's schedule, and a read that
 //! would have waited answers `EAGAIN` instead of waiting.
 //!
+//! The connect is the non-blocking protocol, because that is what the engine's
+//! `connect` is: it answers `EINPROGRESS` rather than waiting for the handshake, the
+//! guest polls for `POLLOUT`, and then asks `getsockopt(SO_ERROR)` how it ended. A
+//! program that expects a waiting connect would treat `EINPROGRESS` as a failure.
+//!
 //! Exit status: 0 when the echo came back, 3 when the port file could not be opened,
 //! 4 when it could not be read, 5 when the socket was not made, 6 when the connect
 //! was refused, 7 when the write was short, 8 when the read gave up after twenty thousand
-//! EAGAINs or was short, 9 when the output write failed.
+//! EAGAINs or was short, 9 when the output write failed, 10 when a pending connect never
+//! settled or `SO_ERROR` could not be asked.
 
 #![no_std]
 #![no_main]
@@ -90,7 +96,58 @@ global_asm!(
     "  mov x2, #16",
     "  mov x8, #203",
     "  svc #0",
-    "  cbnz x0, fail6",
+    // A non-blocking connect answers 0 when the handshake finished at once and
+    // -EINPROGRESS when it is still going; the outcome arrives through SO_ERROR
+    // after a poll says the socket is writable.
+    "  cbz x0, connected",
+    "  cmp x0, #-115",
+    "  b.ne fail6",
+    "  mov x23, #0",
+    "wait:",
+    "  adrp x0, pollfd",
+    "  add x0, x0, :lo12:pollfd",
+    "  str w19, [x0]",
+    "  mov w1, #4",
+    "  strh w1, [x0, #4]",
+    "  mov w1, #0",
+    "  strh w1, [x0, #6]",
+    "  adrp x2, timeout",
+    "  add x2, x2, :lo12:timeout",
+    "  mov x5, #1",
+    "  str x5, [x2]",
+    "  mov x5, #0",
+    "  str x5, [x2, #8]",
+    "  mov x1, #1",
+    "  mov x3, #0",
+    "  mov x4, #0",
+    "  mov x8, #73",
+    "  svc #0",
+    "  cmp x0, #0",
+    "  b.gt settled",
+    "  b.lt fail10",
+    "  add x23, x23, #1",
+    "  mov x5, #20",
+    "  cmp x23, x5",
+    "  b.hs fail10",
+    "  b wait",
+    "settled:",
+    // getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length): zero means the
+    // connection is up, anything else is the error that ended it.
+    "  mov x0, x19",
+    "  mov x1, #1",
+    "  mov x2, #4",
+    "  adrp x3, error",
+    "  add x3, x3, :lo12:error",
+    "  adrp x4, length",
+    "  add x4, x4, :lo12:length",
+    "  mov x8, #209",
+    "  svc #0",
+    "  cbnz x0, fail10",
+    "  adrp x5, error",
+    "  add x5, x5, :lo12:error",
+    "  ldr w5, [x5]",
+    "  cbnz w5, fail6",
+    "connected:",
     // write(fd, "ping\n", 5)
     "  mov x0, x19",
     "  adrp x1, message",
@@ -152,6 +209,9 @@ global_asm!(
     "fail9:",
     "  mov x0, #9",
     "  b done",
+    "fail10:",
+    "  mov x0, #10",
+    "  b done",
     "done:",
     "  mov x8, #93",
     "  svc #0",
@@ -169,6 +229,14 @@ global_asm!(
     ".zero 16",
     "buffer:",
     ".zero 16",
+    "pollfd:",
+    ".zero 8",
+    "timeout:",
+    ".zero 16",
+    "error:",
+    ".zero 4",
+    "length:",
+    ".word 4",
 );
 
 #[panic_handler]
