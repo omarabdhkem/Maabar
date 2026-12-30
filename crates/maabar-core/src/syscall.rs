@@ -466,6 +466,14 @@ impl FileDescriptors {
             .and_then(|index| self.slots.get(index).copied().flatten())
     }
 
+    /// Every stream a descriptor names, in descriptor order.
+    ///
+    /// A fork copies the table and a `dup` copies an entry, and both add a holder of
+    /// whatever the stream is; this is what lets the copy count itself.
+    pub fn streams(&self) -> impl Iterator<Item = Stream> + '_ {
+        self.slots.iter().flatten().copied()
+    }
+
     /// Close a descriptor. `true` when a slot was open there.
     pub fn close(&mut self, descriptor: u64) -> bool {
         self.close_on_exec.retain(|marked| *marked != descriptor);
@@ -1156,6 +1164,28 @@ impl Process {
     }
 
     /// Drop what a stream held, which is what closing a descriptor does.
+    /// Count one more descriptor holding `stream`.
+    ///
+    /// A pipe's reader and writer counts are what say whether the other side is still
+    /// there: `write` answers `EPIPE` when no reader is left, `read` answers end of file
+    /// when no writer is, and `ppoll` reports `POLLHUP` off the same numbers. So every
+    /// descriptor that comes to hold a pipe end has to be counted, not only the two that
+    /// `pipe2` made - a `dup` adds one, and a fork's copy of the table adds one for every
+    /// end the child inherits. Without that the counts only ever fall, and a child that
+    /// closes its own copy of the read end tells the parent's write that nobody is
+    /// reading.
+    fn acquire(&mut self, stream: Stream) {
+        if let Stream::Pipe { index, end } = stream {
+            let mut objects = self.objects.borrow_mut();
+            if let Some(Some(pipe)) = objects.pipes.get_mut(index) {
+                match end {
+                    PipeEnd::Read => pipe.readers += 1,
+                    PipeEnd::Write => pipe.writers += 1,
+                }
+            }
+        }
+    }
+
     fn release(&mut self, stream: Stream) {
         let mut objects = self.objects.borrow_mut();
         match stream {
@@ -1262,7 +1292,7 @@ impl Process {
     /// process's.
     #[must_use]
     pub fn forked(&self) -> Self {
-        Self {
+        let mut child = Self {
             descriptors: self.descriptors.clone(),
             io: StandardIo::default(),
             inaccessible: self.inaccessible.clone(),
@@ -1280,7 +1310,14 @@ impl Process {
             // capability its parent did not have.
             permissions: self.permissions,
             notes: self.notes.clone(),
+        };
+        // The child holds its own copy of every descriptor, so every pipe end it
+        // inherits is counted again: a child that closes its copy is one holder fewer,
+        // not the last one.
+        for stream in child.descriptors.streams().collect::<Vec<_>>() {
+            child.acquire(stream);
         }
+        child
     }
 
     /// First address of the heap.
@@ -2571,10 +2608,13 @@ fn dup(arguments: &[u64; 6], process: &mut Process, minimum: u64) -> u64 {
     let Some(stream) = process.descriptors.stream(arguments[0]) else {
         return negated(EBADF);
     };
-    process
-        .descriptors
-        .insert(stream, minimum)
-        .unwrap_or(negated(EBADF))
+    match process.descriptors.insert(stream, minimum) {
+        Some(descriptor) => {
+            process.acquire(stream);
+            descriptor
+        }
+        None => negated(EBADF),
+    }
 }
 
 /// `dup3(old, new, flags)`: put the stream of `old` in the slot `new`.
@@ -2588,6 +2628,7 @@ fn dup3(arguments: &[u64; 6], process: &mut Process) -> u64 {
         return negated(EBADF);
     };
     if process.descriptors.install(new, stream) {
+        process.acquire(stream);
         if flags & O_CLOEXEC != 0 {
             process.descriptors.mark_close_on_exec(new);
         }
@@ -2663,10 +2704,13 @@ fn fcntl(arguments: &[u64; 6], process: &mut Process) -> Result<u64, Unanswered>
             // for one.
             Stream::Socket(_) => 2, // O_RDWR
         },
-        F_DUPFD => process
-            .descriptors
-            .insert(stream, argument)
-            .unwrap_or(negated(EBADF)),
+        F_DUPFD => match process.descriptors.insert(stream, argument) {
+            Some(descriptor) => {
+                process.acquire(stream);
+                descriptor
+            }
+            None => negated(EBADF),
+        },
         _ => negated(EINVAL),
     })
 }
