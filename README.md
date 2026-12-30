@@ -145,6 +145,12 @@ cargo test -p maabar-tests --test files --no-run
 target/debug/build/maabar-tests/*/out/files-* a_guest_connects_to_a_host_listener
 ```
 
+Two things about that command that cost an evening between them. The binary needs the same environment
+a `cargo test` run has, `PATH` included: without `rustc` on it the fixture build fails in a hundredth of
+a second with `guest fixture build failed`, which reads like a broken build and is a missing path. And
+`ls -t target/debug/build/maabar-tests/*/out/files-*` matches the object files beside the binary as
+well, so filter names containing a dot or the shell will try to execute a `.rcgu.o`.
+
 `docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
