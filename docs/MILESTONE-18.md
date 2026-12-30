@@ -132,6 +132,57 @@ cut. It buys functions that never ran before, and it makes block chaining worth 
 assumed, because most of those dispatches are a chain that could be a jump. The next performance
 work should start there, with that ratio in hand rather than an intuition.
 
+## The discovery case: a musl binary names almost nothing
+
+The seam covers glibc: the pinned busybox image names 23,518 bodies from its unwind tables. It does
+not cover musl, and the corpus now has the measurement in six kilobytes - `guest/corpus/hello-nosym`,
+a four-line C program whose correct behaviour is known (`hello from arm64`, exit 42):
+
+```
+$ ./target/debug/maabar-census guest/corpus/hello-nosym
+2 bodies, 5 words, 0 refused (0.00%)
+$ cargo run -q -p maabar-core --example codemap -- guest/corpus/hello-nosym
+base 0x0 | fde ranges 1 | symbols 0
+bodies 2
+```
+
+**Five words named out of a 4,184-byte executable segment** - about 1,046 words - and the entry point
+at `0x1010280` is not one of them, which is why the run stops before its first instruction. musl
+registers one FDE range for unwinding; glibc registers 1,796 for a much larger program. So body
+discovery from an entry point is not an optimisation for musl, it is the only thing that will ever
+make one of its static binaries run.
+
+### The three strategies, measured before any is chosen
+
+`maabar-census` grows a mode that reports, for one image, what each strategy finds:
+
+1. **Entry point and `.plt`.** Start at the image's entry, decode forward, and follow direct branches
+   and calls to new starts until nothing new is reached. A `.plt` stub is a start of its own: its
+   branch is through a register, so nothing else will find it.
+2. **Symbols and unwind tables**, which is what the loader does today: 2 bodies here, 23,518 on the
+   pinned busybox.
+3. **A linear sweep** of the executable segments, decoding from each aligned offset, with the count of
+   how many of its entry points are reachable from another body by a direct branch or call. A body no
+   path reaches and no symbol names is the one a sweep invents, and the raw count alone cannot tell a
+   real function from a word in the middle of one.
+
+The numbers for `hello-nosym` go into this document before the strategy is chosen. If following the
+entry reaches the same starts a sweep finds, the sweep adds nothing and the cheaper strategy wins; if
+it reaches far fewer, the sweep is guessing and the difference is the guess.
+
+### What the plan is, in order
+
+1. **The census mode, and the numbers.** No behaviour change: three counts per image, on
+   `hello-nosym` and on the pinned busybox.
+2. **Entry-following**, behind the same seam the unwind tables use: `Image::function_bodies` asks the
+   engine, then the symbols, then this. `hello-nosym`'s run gets past its entry.
+3. **The refusal names the case.** A call to an address with no body says whether it is inside a known
+   body's range, between two of them, or past the last - three different bugs that today read the same.
+4. **`hello_from_arm64_without_symbols` un-ignored** when it prints. That test is the acceptance
+   number for the whole strategy, and it is a program whose right answer was written down before the
+   work started.
+5. **The sweep only if the numbers ask for it**, with its reachability count reported beside it.
+
 ## What this invalidates
 
 **Every body count in the tree.** `docs/STATE.md` records `bodies=4263 translations=212` for
