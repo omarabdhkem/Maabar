@@ -768,7 +768,13 @@ fn run_loop(
                             });
                         };
                         let resume = address + 4;
-                        if !bodies.iter().any(|body| body.address == resume) {
+                        // The map's entries, not the function list: the map is split at
+                        // every address the run can be handed back to, and the two do not
+                        // agree - a return address inside a function is a map entry and is
+                        // not a body start. Asking the function list refused a resume the
+                        // map could serve, which is how the musl fixture stopped at the
+                        // instruction after the call at 0x1010888.
+                        if !segments.iter().any(|(start, _)| *start == resume) {
                             return Err(MaabarError::CannotResume { address });
                         }
                         if syscalls >= MAX_SYSCALLS {
@@ -798,7 +804,13 @@ fn run_loop(
                             });
                         };
                         let resume = address + 4;
-                        if !bodies.iter().any(|body| body.address == resume) {
+                        // The map's entries, not the function list: the map is split at
+                        // every address the run can be handed back to, and the two do not
+                        // agree - a return address inside a function is a map entry and is
+                        // not a body start. Asking the function list refused a resume the
+                        // map could serve, which is how the musl fixture stopped at the
+                        // instruction after the call at 0x1010888.
+                        if !segments.iter().any(|(start, _)| *start == resume) {
                             return Err(MaabarError::CannotResume { address });
                         }
                         let pid = 2 + process.children().len() as u64;
@@ -1194,7 +1206,17 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
     for body in bodies {
         for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
             let pc = body.address + index as u64 * 4;
-            let Some(target) = branch_target(u32::from_le_bytes(*chunk), pc) else {
+            let word = u32::from_le_bytes(*chunk);
+            // The word after a conditional branch is an entry too, and for a reason the
+            // engine states: a unit ends at a branch, and the dispatcher resumes at the
+            // fall-through. When the branch's target leaves this region the fall-through
+            // is where the run comes back to, so the map has to hold a body there or the
+            // run stops with `NoBodyAtAddress` on an address it was about to execute -
+            // the musl fixture's second stop, at `0x10104b4`, was exactly this.
+            if resumes_after(word) && holds(pc + 4) {
+                starts.push(pc + 4);
+            }
+            let Some(target) = branch_target(word, pc) else {
                 continue;
             };
             // The target is taken when it lands inside *some* body, not only the
@@ -1213,6 +1235,12 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
             if target % 4 == 0 && holds(target) {
                 starts.push(target);
             }
+            // The word after a conditional branch is an entry too, and for a reason the
+            // engine states: a unit ends at a branch, and the dispatcher resumes at the
+            // fall-through. When the branch's target leaves this region the fall-through
+            // is where the run comes back to, so the map has to hold a body there or the
+            // run stops with `NoBodyAtAddress` on an address it was about to execute -
+            // the musl fixture's second stop, at `0x10104b4`, was exactly this.
         }
     }
     starts.sort_unstable();
@@ -1238,6 +1266,19 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
         ));
     }
     segments
+}
+
+/// Whether control comes back to the word after this one, so that word is an entry.
+///
+/// `b` leaves and never comes back. A conditional branch resumes at its fall-through. A
+/// call resumes there too, after the callee returns, and the engine hands the run back at
+/// that address rather than inside a unit. A `ret` or a register branch names no
+/// fall-through at all: the address it returns to is not in the code.
+fn resumes_after(word: u32) -> bool {
+    word & 0xff00_0010 == 0x5400_0000       // b.cond
+        || word & 0x7e00_0000 == 0x3400_0000 // cbz / cbnz
+        || word & 0x7e00_0000 == 0x3600_0000 // tbz / tbnz
+        || word & 0xfc00_0000 == 0x9400_0000 // bl
 }
 
 /// The guest address a branch at `pc` targets, when the word is a branch this
@@ -1569,10 +1610,11 @@ mod map_tests {
 
     #[test]
     fn a_target_in_the_middle_of_straight_line_code_is_an_entry_too() {
-        // 0x1004 falls through into 0x1008. The cut is still made: the engine
-        // hands the body's end back to the chain when the map holds a body at
-        // the address after it, so the fall-through dispatches instead of
-        // running off the end.
+        // Both ends of a conditional branch are entries. The target is one because a
+        // branch names it; the word after it is one because the engine ends a unit at
+        // the branch and resumes the run at the fall-through, so the map has to hold a
+        // body there - `NoBodyAtAddress` on an address the run was about to execute is
+        // how the musl fixture stopped at 0x10104b4 before this rule.
         let bodies = [body(0x1000, &[b_eq(0x1000, 0x1008), NOP, NOP, RET])];
         let segments = entry_segments(&bodies);
         assert_eq!(
@@ -1580,10 +1622,11 @@ mod map_tests {
                 .iter()
                 .map(|(address, _)| *address)
                 .collect::<Vec<_>>(),
-            vec![0x1000, 0x1008]
+            vec![0x1000, 0x1004, 0x1008]
         );
-        assert_eq!(segments[0].1.len(), 8, "0x1000 up to the new entry");
-        assert_eq!(segments[1].1.len(), 8, "0x1008 to the end of the body");
+        assert_eq!(segments[0].1.len(), 4, "the branch alone");
+        assert_eq!(segments[1].1.len(), 4, "the fall-through to the target");
+        assert_eq!(segments[2].1.len(), 8, "0x1008 to the end of the body");
     }
 
     #[test]

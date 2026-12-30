@@ -239,3 +239,23 @@ What it does not do yet: the walk stops at a register branch, so a body reached 
 through a PLT slot or a jump table stays unnamed. On the musl fixture the run now enters
 the entry body and stops at a branch to `0x10102a0`, eight instructions in - a target the
 walk did not name. That is the next thing to read, not a loader question.
+
+## What the walk still misses
+
+The first green step of discovery moved the musl fixture's stop four times, and each stop
+named one thing the walk had dropped:
+
+| stop | what it was | fix |
+| --- | --- | --- |
+| `0x10102a0` | target of a `tbz` at `0x101048c` | follow `TestBitBranch`, which the walk's match was missing |
+| `0x10104b4` | fall-through after a `cbz`, inside a run another body had already walked | every start gets its own body, cut at the next start |
+| `0x10105b4` | fall-through after a `cbz` that the engine hands back to | a map entry at the word after any branch that comes back (`b.cond`, `cbz`, `tbz`, `bl`) |
+| `0x101088c` | the instruction after the call at `0x1010888` | not fixed: the walk never covered that address |
+
+The first three are fixed with tests. The fourth is the shape of the remaining work and it
+is not a walk bug of the same kind: the address is one the *engine* hands the run back to,
+and a static walk cannot know it without walking the callee and coming back. That is what
+lazy discovery at the refusal site is for - the runtime names the exact address it is
+missing, so the loader can discover that one body then, instead of trying to predict every
+address in advance. The static walk is the cheap half that gets a binary started; the lazy
+path is the half that gets it finished.

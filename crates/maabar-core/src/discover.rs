@@ -26,8 +26,10 @@ use crate::elf::{FunctionBody, Segment};
 /// Every body reachable from `entry` by decoding and following direct branches.
 ///
 /// Bodies are returned in address order, each one running from its first word to the word
-/// before the walk stopped: a terminator (`ret`, `br`), a word that does not decode, or a
-/// word an earlier body already covered, which is how a shared tail is charged once.
+/// before whichever comes first: the next body's start, a terminator (`ret`, `br`), or a
+/// word that does not decode. A start is kept even when another body's straight-line run
+/// passed through it, because the dispatcher can only enter an address the map holds a
+/// body at - a branch into the middle of a run is how a cold path is written.
 pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionBody> {
     let code: Vec<(u64, &[u8])> = segments
         .iter()
@@ -49,8 +51,7 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
     let target = |address: u64, displacement: i64| (address as i64 + displacement) as u64;
 
     let mut starts: BTreeSet<u64> = BTreeSet::new();
-    let mut covered: BTreeSet<u64> = BTreeSet::new();
-    let mut bodies: Vec<FunctionBody> = Vec::new();
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
     let mut queue: VecDeque<u64> = VecDeque::new();
     queue.push_back(entry);
     while let Some(start) = queue.pop_front() {
@@ -58,12 +59,10 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
             continue;
         }
         let mut address = start;
-        let mut end = start;
         while let Some(word) = word_at(address) {
-            if !covered.insert(address) {
+            if !visited.insert(address) {
                 break;
             }
-            end = address + 4;
             let Ok(instruction) = decode(word, 0) else {
                 break;
             };
@@ -85,10 +84,14 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
                     }
                 }
                 // Both arms are followed and the walk carries on: the fall-through is a
-                // path like any other, and the target is a body in its own right.
+                // path like any other, and the target is a body in its own right. `tbz`
+                // and `tbnz` are in this arm because a real image uses them: the musl
+                // fixture's first stop was a `tbz` at `0x101048c` naming `0x10104a0`,
+                // which this walk dropped while it was missing from the list.
                 Arm64Instruction::BranchCondition { displacement, .. }
                 | Arm64Instruction::CompareBranch { displacement, .. }
-                | Arm64Instruction::CompareBranch32 { displacement, .. } => {
+                | Arm64Instruction::CompareBranch32 { displacement, .. }
+                | Arm64Instruction::TestBitBranch { displacement, .. } => {
                     let to = target(address, *displacement);
                     if word_at(to).is_some() {
                         queue.push_back(to);
@@ -104,6 +107,42 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
                 _ => {}
             }
             if !falls_through {
+                break;
+            }
+            address += 4;
+        }
+    }
+
+    // A start is a start even when another body's straight-line run passed through it: a
+    // branch into the middle of a run is how a cold path and a size-class helper are
+    // written, and the dispatcher can only enter an address the map holds a body at. So
+    // each start is walked again for its own extent, which ends at the next start, at a
+    // terminator, or at a word that does not decode - whichever comes first.
+    let ordered: Vec<u64> = starts.iter().copied().collect();
+    let mut bodies: Vec<FunctionBody> = Vec::new();
+    for (index, start) in ordered.iter().copied().enumerate() {
+        let next_start = ordered.get(index + 1).copied();
+        let mut address = start;
+        let mut end = start;
+        while let Some(word) = word_at(address) {
+            if Some(address) == next_start {
+                break;
+            }
+            end = address + 4;
+            let Ok(instruction) = decode(word, 0) else {
+                break;
+            };
+            if matches!(
+                instruction,
+                // A `b` leaves and does not come back, so the words after it are not
+                // this body's: they are dead unless something else names them. A call
+                // and a conditional branch both come back, so the run carries on.
+                Arm64Instruction::Branch { .. }
+                    | Arm64Instruction::BranchRegister { .. }
+                    | Arm64Instruction::BranchLinkRegister { .. }
+                    | Arm64Instruction::Return
+                    | Arm64Instruction::Exception { .. }
+            ) {
                 break;
             }
             address += 4;
@@ -174,6 +213,36 @@ mod tests {
             8,
             "the fall-through stays in the first body"
         );
+    }
+
+    /// `tbz` is a direct branch like `cbz`: its target is a body. Without this arm the
+    /// walk silently drops the target and the dispatcher refuses it at run time, which is
+    /// how the musl fixture stopped.
+    #[test]
+    fn a_test_bit_branch_names_its_target() {
+        // `tbz w2, #2, .+8` at 0x1000, `ret` at 0x1004, `ret` at 0x1008.
+        let words = [0x3610_0040, 0xd65f_03c0, 0xd65f_03c0];
+        let bodies = entry_following_bodies(&[segment(0x1000, &words)], 0x1000);
+        let starts: Vec<u64> = bodies.iter().map(|body| body.address).collect();
+        assert_eq!(starts, vec![0x1000, 0x1008]);
+    }
+
+    /// A start another body's straight-line run passed through is still a body. The musl
+    /// fixture's second stop was exactly this: a `cbz` fell through a run that a `tbz`
+    /// had already walked, and the map held no body where the dispatcher had to enter.
+    #[test]
+    fn a_start_inside_a_run_gets_its_own_body() {
+        // `cbz x0, .+8` at 0x1000, `nop` at 0x1004, `ret` at 0x1008.
+        let words = [0xb400_0040, 0xd503_201f, 0xd65f_03c0];
+        let bodies = entry_following_bodies(&[segment(0x1000, &words)], 0x1000);
+        let starts: Vec<u64> = bodies.iter().map(|body| body.address).collect();
+        assert_eq!(starts, vec![0x1000, 0x1008]);
+        assert_eq!(
+            bodies[0].bytes.len(),
+            8,
+            "the first body stops where the second starts"
+        );
+        assert_eq!(bodies[1].bytes.len(), 4);
     }
 
     /// A register branch names nothing: the walk stops, and the word after it is not
