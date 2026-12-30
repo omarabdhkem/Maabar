@@ -940,11 +940,10 @@ impl Process {
                     .sockets
                     .get_mut(index)
                     .and_then(|slot| slot.as_mut())
-                    .map(|socket| {
+                    .and_then(|socket| {
                         socket.open = false;
                         socket.peer
-                    })
-                    .flatten();
+                    });
                 // The last end closed takes the pair with it, and with it the bytes
                 // nobody can read.
                 let both_closed = peer
