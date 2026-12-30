@@ -6,11 +6,20 @@ descriptor whose other end is not in this process.
 
 ## Read this first: four limits, and none of them is a bug to be found later
 
-**Nothing here blocks.** Every call in this engine completes or refuses, and a socket call that would
-have waited answers `EAGAIN` instead. A guest that expects `read` on a socket to sit there until data
-arrives will get `EAGAIN` and has to cope. That is the decision this plan makes, argued below, and it
-is the limit that decides which programs can run: one that polls and retries works, one that assumes
-blocking does not.
+**Nothing here blocks, with one exception, and the exception is named.** Every call in this engine
+completes or refuses, and a socket call that would have waited answers `EAGAIN` instead - except
+`connect`. `std` has no non-blocking connect, so `connect` asks the host and waits for the answer for at
+most `CONNECT_TIMEOUT`, 200 milliseconds, and then answers `ETIMEDOUT`. That is a bounded wait and not a
+hang, but it is the one call whose duration depends on the network, and the number is a guess.
+
+The guess has a cost worth writing down: on loopback - where every test here connects - a connection
+completes or is refused in microseconds, so 200 ms cannot produce a false negative; off loopback it can,
+and a host that is reachable but slow will be reported as down. Whoever debugs that will see a guest
+deciding a service is unavailable rather than a connection cut short. Step 5 removes the guess.
+
+A guest that expects `read` on a socket to sit there until data arrives will get `EAGAIN` and has to
+cope. That is the decision this plan makes, argued below, and it is the limit that decides which
+programs can run: one that polls and retries works, one that assumes blocking does not.
 
 **Streams only.** `SOCK_STREAM` in `AF_UNIX` and `AF_INET`/`AF_INET6`. `SOCK_DGRAM` is refused by name
 rather than approximated: a datagram socket has message boundaries this descriptor model has nowhere to
@@ -108,6 +117,13 @@ does not pretend to have them.
    `accept4` with flags; a second `connect` on a connected socket (`EISCONN`); `close` on a socket with
    unread data; a peer that closes (read is end of file, write is `EPIPE`); and `getsockopt` answering
    only what it can answer.
+5. **`connect` without the wait.** A raw socket opened through a hand-written `extern "C"`, `connect`
+   answering `EINPROGRESS`, and the guest polling for writability the way a non-blocking connect
+   expects. This is the step that makes `connect` honest with the rest of the engine: it removes
+   `CONNECT_TIMEOUT` and the false negative it can produce, at the cost of the first hand-written FFI
+   in the core - `socket`, `connect` and a poll - and a `SocketAddr` that is built from bytes this
+   engine lays out rather than from `std`. It is written down here so nobody rediscovers it as a
+   surprise in the middle of the number map.
 
 ## What would make this the wrong plan
 

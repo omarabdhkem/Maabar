@@ -63,6 +63,8 @@ pub const ETIMEDOUT: u64 = 110;
 pub const ENOTCONN: u64 = 107;
 /// Linux's `EISCONN`: the socket is already connected.
 pub const EISCONN: u64 = 106;
+/// Linux's `EADDRINUSE`: the host already has something on that address.
+pub const EADDRINUSE: u64 = 98;
 
 /// `AT_FDCWD`, the working directory as a descriptor.
 pub const AT_FDCWD: u64 = (-100i64) as u64;
@@ -94,7 +96,13 @@ pub fn call(number: u64) -> Option<Call> {
         59 => "pipe2",
         198 => "socket",
         199 => "socketpair",
+        200 => "bind",
+        201 => "listen",
+        202 => "accept",
         203 => "connect",
+        204 => "getsockname",
+        205 => "getpeername",
+        210 => "shutdown",
         56 => "openat",
         61 => "getdents64",
         62 => "lseek",
@@ -254,6 +262,12 @@ pub enum HostStream {
     },
     /// Connected to the host, and non-blocking from the moment it exists.
     Connected(std::net::TcpStream),
+    /// Bound and listening, non-blocking from the moment it exists.
+    ///
+    /// A kernel's `bind` does not listen; this one does, because `std` has no way to
+    /// bind without listening. `listen` afterwards is answered as the no-op it is
+    /// here, and the backlog is the host's.
+    Listener(std::net::TcpListener),
 }
 
 /// The largest a socket's queue grows before a write has to wait.
@@ -789,6 +803,27 @@ impl Process {
         self.descriptors.insert(Stream::Socket(index), 3)
     }
 
+    /// Put a connected host stream in a descriptor slot, and answer with it.
+    fn add_host_stream(&mut self, stream: std::net::TcpStream) -> Option<u64> {
+        let index = {
+            let mut objects = self.objects.borrow_mut();
+            let index = match objects.sockets.iter().position(Option::is_none) {
+                Some(index) => index,
+                None => {
+                    objects.sockets.push(None);
+                    objects.sockets.len() - 1
+                }
+            };
+            objects.sockets[index] = Some(Socket {
+                kind: SocketKind::Host(HostStream::Connected(stream)),
+                outbound: Vec::new(),
+                open: true,
+            });
+            index
+        };
+        self.descriptors.insert(Stream::Socket(index), 3)
+    }
+
     /// Make a pair of connected sockets, and answer with the two descriptors in
     /// the lowest free slots.
     ///
@@ -1273,7 +1308,13 @@ pub fn answer(
         59 => Ok(Answer::Return(pipe2(arguments, memory, process))),
         198 => Ok(Answer::Return(socket(arguments, process))),
         199 => Ok(Answer::Return(socketpair(arguments, memory, process))),
+        200 => Ok(Answer::Return(bind(arguments, memory, process))),
+        201 => Ok(Answer::Return(listen(arguments, process))),
+        202 => Ok(Answer::Return(accept(arguments, memory, process))),
         203 => Ok(Answer::Return(connect(arguments, memory, process))),
+        204 => Ok(Answer::Return(getsockname(arguments, memory, process))),
+        205 => Ok(Answer::Return(getpeername(arguments, memory, process))),
+        210 => Ok(Answer::Return(shutdown(arguments, process))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -1959,6 +2000,13 @@ fn ppoll(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> O
                         };
                         (if readable { asked & POLLIN } else { 0 }) | (asked & POLLOUT)
                     }
+                    // A listener has no readiness this engine can measure: `std`
+                    // has no peek for one. It is reported readable, which is a claim
+                    // rather than a measurement - an accept that finds nothing
+                    // answers EAGAIN, so a guest that polls and retries makes
+                    // progress and one that polls and stops on the first answer
+                    // sees a connection that is not there yet.
+                    SocketKind::Host(HostStream::Listener(_)) => asked & POLLIN,
                     SocketKind::Host(HostStream::Declared { .. }) => 0,
                 },
                 None => POLLNVAL,
@@ -2933,6 +2981,17 @@ fn sockaddr_of(
     }
 }
 
+/// How long `connect` may wait for the host before answering `ETIMEDOUT`.
+///
+/// The number is a guess and it is worth saying so. On loopback - which is where
+/// every test here connects - a connection completes or is refused in microseconds,
+/// so 200 ms cannot produce a false negative. Off loopback it can: a host that is
+/// reachable and slow will be reported as down after 200 ms, and whoever debugs it
+/// will see a guest deciding a service is unavailable rather than a connection that
+/// was cut short. `docs/MILESTONE-16.md` names the step that removes the guess: a
+/// raw socket, `EINPROGRESS` and a poll.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// `connect(fd, address, length)`: the one call here that waits.
 ///
 /// `std` has no non-blocking connect, so this asks the host to connect and waits
@@ -2943,7 +3002,6 @@ fn sockaddr_of(
 /// network, and the honest widening is a raw socket and `EINPROGRESS`, which needs
 /// an FFI call this engine does not have yet.
 fn connect(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
-    use std::time::Duration;
     let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
     let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
         return negated(EBADF);
@@ -2955,13 +3013,16 @@ fn connect(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) ->
         match socket.kind {
             SocketKind::Host(HostStream::Declared { family }) => family,
             SocketKind::Host(HostStream::Connected(_)) => return negated(EISCONN),
+            // A listener is already bound to something: connecting it would be a
+            // second meaning for one descriptor.
+            SocketKind::Host(HostStream::Listener(_)) => return negated(EINVAL),
             SocketKind::Pair { .. } => return negated(EISCONN),
         }
     };
     let Some(target) = sockaddr_of(memory, address, length, family) else {
         return negated(EINVAL);
     };
-    match std::net::TcpStream::connect_timeout(&target, Duration::from_millis(200)) {
+    match std::net::TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) {
         Ok(stream) => {
             if stream.set_nonblocking(true).is_err() {
                 return negated(EIO);
@@ -2977,6 +3038,223 @@ fn connect(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) ->
             negated(ECONNREFUSED)
         }
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => negated(ETIMEDOUT),
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// Write a host address into the guest's `sockaddr`, and its length into the
+/// guest's length word, the way a kernel reports where a connection came from.
+fn write_sockaddr(
+    memory: &mut GuestMemory,
+    address: u64,
+    length: u64,
+    peer: std::net::SocketAddr,
+) -> bool {
+    use crate::layout::{SOCKADDR_IN, SOCKADDR_IN6, field};
+    let (fields, size) = match peer {
+        std::net::SocketAddr::V4(_) => (SOCKADDR_IN, 16u64),
+        std::net::SocketAddr::V6(_) => (SOCKADDR_IN6, 28u64),
+    };
+    let family = if matches!(peer, std::net::SocketAddr::V4(_)) {
+        2u16
+    } else {
+        10u16
+    };
+    let mut image = vec![0u8; size as usize];
+    image[0..2].copy_from_slice(&family.to_ne_bytes());
+    let port_at = field(fields, "sin_port")
+        .or_else(|| field(fields, "sin6_port"))
+        .map_or(2, |field| field.offset);
+    let address_at = field(fields, "sin_addr")
+        .or_else(|| field(fields, "sin6_addr"))
+        .map_or(4, |field| field.offset);
+    match peer {
+        std::net::SocketAddr::V4(peer) => {
+            image[port_at..port_at + 2].copy_from_slice(&peer.port().to_be_bytes());
+            image[address_at..address_at + 4].copy_from_slice(&peer.ip().octets());
+        }
+        std::net::SocketAddr::V6(peer) => {
+            image[port_at..port_at + 2].copy_from_slice(&peer.port().to_be_bytes());
+            image[address_at..address_at + 16].copy_from_slice(&peer.ip().octets());
+            let scope_at = field(fields, "sin6_scope_id").map_or(24, |field| field.offset);
+            image[scope_at..scope_at + 4].copy_from_slice(&peer.scope_id().to_ne_bytes());
+        }
+    }
+    let copied = if address == 0 {
+        true
+    } else {
+        write_guest(memory, address, &image)
+    };
+    // The length word is written whether or not the address was: a kernel updates it
+    // in place, and a guest that passed a short buffer relies on the real length.
+    copied && (length == 0 || write_guest(memory, length, &(size as u32).to_le_bytes()))
+}
+
+/// `bind(fd, address, length)`: give a declared socket a host listener.
+///
+/// `std` has no bind without listen, so this binds and listens in one call and
+/// `listen` afterwards is a no-op that succeeds. The backlog is the host's.
+fn bind(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    let family = {
+        let Some(socket) = process.socket(index) else {
+            return negated(EBADF);
+        };
+        match socket.kind {
+            SocketKind::Host(HostStream::Declared { family }) => family,
+            SocketKind::Host(_) | SocketKind::Pair { .. } => return negated(EINVAL),
+        }
+    };
+    let Some(target) = sockaddr_of(memory, address, length, family) else {
+        return negated(EINVAL);
+    };
+    match std::net::TcpListener::bind(target) {
+        Ok(listener) => {
+            if listener.set_nonblocking(true).is_err() {
+                return negated(EIO);
+            }
+            let mut objects = process.objects.borrow_mut();
+            let Some(Some(socket)) = objects.sockets.get_mut(index) else {
+                return negated(EBADF);
+            };
+            socket.kind = SocketKind::Host(HostStream::Listener(listener));
+            0
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => negated(EADDRINUSE),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => negated(EACCES),
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// `listen(fd, backlog)`: a socket bound here is already listening.
+///
+/// Answered as the no-op it is, rather than refused: a guest that binds and then
+/// listens is doing what a program does, and the backlog is the host's.
+fn listen(arguments: &[u64; 6], process: &Process) -> u64 {
+    let Some(Stream::Socket(index)) = process.descriptors.stream(arguments[0]) else {
+        return negated(EBADF);
+    };
+    match process.socket(index) {
+        Some(socket) => match socket.kind {
+            SocketKind::Host(HostStream::Listener(_)) => 0,
+            _ => negated(EINVAL),
+        },
+        None => negated(EBADF),
+    }
+}
+
+/// `accept(fd, address, length)`: the next connection a listener has.
+///
+/// Non-blocking, so a listener with nothing waiting answers `EAGAIN` and the guest
+/// polls. The connection that is taken becomes a descriptor of its own, which is
+/// what a kernel does with it.
+fn accept(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    let accepted = {
+        let Some(socket) = process.socket(index) else {
+            return negated(EBADF);
+        };
+        let SocketKind::Host(HostStream::Listener(listener)) = &socket.kind else {
+            return negated(EINVAL);
+        };
+        listener.accept()
+    };
+    match accepted {
+        Ok((stream, peer)) => {
+            if stream.set_nonblocking(true).is_err() {
+                return negated(EIO);
+            }
+            let Some(new_descriptor) = process.add_host_stream(stream) else {
+                return negated(EMFILE);
+            };
+            if !write_sockaddr(memory, address, length, peer) {
+                return negated(EFAULT);
+            }
+            new_descriptor
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => negated(EAGAIN),
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// `getsockname(fd, address, length)`: what this end is bound or connected to.
+fn getsockname(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u64 {
+    let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    let Some(socket) = process.socket(index) else {
+        return negated(EBADF);
+    };
+    let local = match &socket.kind {
+        SocketKind::Host(HostStream::Listener(listener)) => listener.local_addr(),
+        SocketKind::Host(HostStream::Connected(stream)) => stream.local_addr(),
+        SocketKind::Host(HostStream::Declared { .. }) | SocketKind::Pair { .. } => {
+            return negated(EINVAL);
+        }
+    };
+    match local {
+        Ok(local) => {
+            if write_sockaddr(memory, address, length, local) {
+                0
+            } else {
+                negated(EFAULT)
+            }
+        }
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// `getpeername(fd, address, length)`: who the other end is.
+fn getpeername(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u64 {
+    let (descriptor, address, length) = (arguments[0], arguments[1], arguments[2]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    let Some(socket) = process.socket(index) else {
+        return negated(EBADF);
+    };
+    let SocketKind::Host(HostStream::Connected(stream)) = &socket.kind else {
+        return negated(ENOTCONN);
+    };
+    match stream.peer_addr() {
+        Ok(peer) => {
+            if write_sockaddr(memory, address, length, peer) {
+                0
+            } else {
+                negated(EFAULT)
+            }
+        }
+        Err(error) => errno_of(&error),
+    }
+}
+
+/// `shutdown(fd, how)`: half-close a connected stream.
+fn shutdown(arguments: &[u64; 6], process: &Process) -> u64 {
+    let (descriptor, how) = (arguments[0], arguments[1]);
+    let Some(Stream::Socket(index)) = process.descriptors.stream(descriptor) else {
+        return negated(EBADF);
+    };
+    let Some(socket) = process.socket(index) else {
+        return negated(EBADF);
+    };
+    let SocketKind::Host(HostStream::Connected(stream)) = &socket.kind else {
+        return negated(ENOTCONN);
+    };
+    let how = match how {
+        0 => std::net::Shutdown::Read,
+        1 => std::net::Shutdown::Write,
+        2 => std::net::Shutdown::Both,
+        _ => return negated(EINVAL),
+    };
+    match stream.shutdown(how) {
+        Ok(()) => 0,
         Err(error) => errno_of(&error),
     }
 }
@@ -4794,6 +5072,126 @@ mod tests {
         }
         assert_eq!(echoed, Some(5), "the echo arrived within two seconds");
         assert_eq!(guest_bytes(&memory, 0x1300, 5).expect("the echo"), b"hello");
+        peer.join().expect("the peer thread");
+    }
+
+    /// A guest listener: it binds, learns its own port from `getsockname`, listens,
+    /// and accepts a connection the host makes to it.
+    ///
+    /// What would have to go wrong for this to fail: a listener reported as
+    /// something else (the accept answers EINVAL), a port read back in the wrong
+    /// byte order (the host connects to nothing and the accept loop never succeeds),
+    /// or an accepted connection not becoming a descriptor of its own (the read
+    /// finds nothing).
+    #[test]
+    fn a_guest_listens_and_accepts_a_connection_from_the_host() {
+        use std::io::Write;
+        let (mut memory, mut process) = page();
+        assert_eq!(
+            answer(198, &[2, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(3))
+        );
+        // 127.0.0.1:0 - the port is the host's to choose.
+        let mut address = [0u8; 16];
+        address[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&0u16.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert!(write_guest(&mut memory, 0x1100, &address));
+        assert_eq!(
+            answer(200, &[3, 0x1100, 16, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "bind"
+        );
+        assert_eq!(
+            answer(
+                204,
+                &[3, 0x1200, 0x1300, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "getsockname"
+        );
+        let port = u16::from_be_bytes(
+            guest_bytes(&memory, 0x1202, 2)
+                .expect("the port")
+                .try_into()
+                .expect("two bytes"),
+        );
+        assert_ne!(port, 0, "the host chose a port and the guest can read it");
+        assert_eq!(
+            answer(201, &[3, 16, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "listen on a socket that is already bound"
+        );
+
+        let peer = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))
+                .expect("the host connects to the guest's listener");
+            stream.write_all(b"hi").expect("the host writes");
+        });
+
+        let mut accepted = None;
+        for _ in 0..400 {
+            match answer(
+                202,
+                &[3, 0x1400, 0x1500, 0, 0, 0],
+                &mut memory,
+                &mut process,
+            ) {
+                // The EAGAIN arm has to come first: a negated errno is a huge
+                // unsigned number, so `descriptor >= 4` would match it and the test
+                // would go on to read a descriptor that does not exist.
+                Ok(Answer::Return(value)) if value == negated(EAGAIN) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(Answer::Return(descriptor)) if descriptor >= 4 => {
+                    accepted = Some(descriptor);
+                    break;
+                }
+                other => panic!("accept answered {other:?}"),
+            }
+        }
+        let connection = accepted.expect("the connection was accepted");
+        let mut read = None;
+        for _ in 0..400 {
+            match answer(
+                63,
+                &[connection, 0x1600, 8, 0, 0, 0],
+                &mut memory,
+                &mut process,
+            ) {
+                Ok(Answer::Return(2)) => {
+                    read = Some(2);
+                    break;
+                }
+                Ok(Answer::Return(value)) if value == negated(EAGAIN) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => panic!("the read answered {other:?}"),
+            }
+        }
+        assert_eq!(
+            read,
+            Some(2),
+            "the host's bytes came through the accepted end"
+        );
+        assert_eq!(guest_bytes(&memory, 0x1600, 2).expect("the bytes"), b"hi");
+        assert_eq!(
+            answer(
+                205,
+                &[connection, 0x1700, 0x1800, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "getpeername on the accepted connection"
+        );
+        assert_eq!(
+            answer(210, &[connection, 1, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "shutdown of the writing half"
+        );
         peer.join().expect("the peer thread");
     }
 
