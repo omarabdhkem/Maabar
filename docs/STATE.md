@@ -77,6 +77,41 @@ does not retry: the moment the descriptor is non-blocking, every operation on th
 Measured at `048a9f3`: core lib 83 passed, census 190, clippy clean, and the files suite 14 tests in
 two filtered halves (`-- guest` 9, `-- --skip guest` 5) that partition it.
 
+## One process runs at a time, and that is the next milestone
+
+`fork` runs the child to its exit inside the call, and only then does the parent continue. That is
+enough for fork-work-wait, which is the shape of almost every program that forks, and it is not enough
+for a program whose child has to make progress alongside it. `docs/MILESTONE-14.md` says it in its own
+words: "a program that expects its child to make progress alongside it will behave differently here,
+and that difference is the one thing in this milestone that a working program can trip over". A limit
+the tree itself calls a known wrong behaviour for a working program is a defect to fix, not a scope to
+document.
+
+The counter-example is in the tree: `guest/pipe_fork_flow.rs`, a parent and a child moving 128 KiB
+through one pipe that holds 64 KiB, so neither can finish alone. It is the shape of `cat big | wc -c`,
+and its test is `a_parent_and_child_move_more_than_a_pipe_holds`, ignored with the reason naming
+milestone 17. It fails today with a bound rather than hanging - both loops give up after a set number
+of `EAGAIN` answers and the parent reports the bytes it read, the turns it took and the child's status
+word - so today's failure is a printed "the child never ran" and not a dead test binary.
+`docs/MILESTONE-17.md` is the plan that turns it green.
+
+## The engine runs a real program
+
+Not a fixture written to fit: `/workspace/probe/hello_aarch64` is a statically linked Rust binary with
+`std` behind it, 5,130,736 bytes, sha256 `6e0d1975b8304e80e39b5e2c...`, built from an 89-byte
+`hello.rs` that sums 1..=10, prints and exits 3. Run through the engine at `246e706`:
+
+```
+hello 55
+bodies=4263 translations=212 entries=15 syscalls=15 steps=3552
+```
+
+It printed, and it exited with the status the source asked for. 212 translations over a code map of
+4,263 bodies is a real program's whole startup and shutdown, which is the strongest evidence in this
+document that the engine runs something nobody wrote to fit it. The binary lives outside this
+repository, so the path and the hash are the identity; a copy built reproducibly inside the tree would
+be better than either.
+
 ## Getting this branch from a bundle
 
 The branch is also carried as a git bundle, `maabar-kernel-gate-prot-none.bundle`, because a branch

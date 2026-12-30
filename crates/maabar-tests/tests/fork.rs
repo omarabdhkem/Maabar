@@ -99,3 +99,41 @@ fn a_wait_for_a_pid_that_is_not_a_child_answers_echild() {
         "the wait answered ECHILD for a pid it does not have"
     );
 }
+
+/// The acceptance test for milestone 17, and it is ignored because the milestone is
+/// not built: today a child cannot run while its parent does, so a parent and a child
+/// that must both make progress on one pipe cannot.
+///
+/// The fixture moves 128 KiB through a pipe that holds 64 KiB: the child writes, the
+/// parent drains, and neither can finish alone. Both loops are bounded, so this fails
+/// with numbers instead of hanging - a deadlock in a test binary stops the run rather
+/// than failing it, which is the defect the leak test was rewritten to avoid.
+///
+/// What would have to go wrong for this to fail: the parent's read loop runs out of
+/// turns before the bytes arrive (the child never ran), the child's write loop runs out
+/// of turns (the parent never drained), or the child exits with a status of its own.
+/// Today the message says which, with the bytes read, the turns taken and the child's
+/// status word.
+#[test]
+#[ignore = "milestone 17: a child cannot run while its parent does, so the parent cannot drain the pipe the child is filling"]
+fn a_parent_and_child_move_more_than_a_pipe_holds() {
+    let image = Image::parse(&guest("pipe_fork_flow")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("the run ends");
+    let number = |at: usize| -> u64 {
+        match run.stdout.get(at..at + 8) {
+            Some(bytes) => u64::from_le_bytes(bytes.try_into().expect("eight bytes")),
+            None => u64::MAX,
+        }
+    };
+    let (read, turns, status) = (number(0), number(8), number(16));
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "the parent read {read} of 131072 bytes after {turns} EAGAIN turns, the child's \
+         status word was {status}, and the parent exited with {:?} (24 bytes of report \
+         expected, {} written)",
+        run.exit,
+        run.stdout.len()
+    );
+    assert_eq!(read, 131072, "every byte the child wrote");
+}
