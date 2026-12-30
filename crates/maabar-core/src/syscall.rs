@@ -213,10 +213,13 @@ pub struct OpenDir {
     pub path: String,
     /// The host directory it names, for the listing each call takes.
     pub host: std::path::PathBuf,
-    /// The last name this descriptor handed to the guest. The next call reads the
-    /// directory again and starts after it, which is what makes the listing live
-    /// and what keeps the position when entries come and go underneath.
-    pub last: Option<String>,
+    /// How far into the sorted listing this descriptor has read, in bytes: the
+    /// offset of the next record, which is the number `getdents64` reports as
+    /// `d_off`. The listing is read from the host on every call, so this is a
+    /// position in the listing as it is now rather than a cookie from the past - a
+    /// directory that changed under the guest can move the entry a saved position
+    /// lands on, and that is the price of a live listing.
+    pub position: u64,
 }
 
 /// What kind of thing a `stat` describes.
@@ -1182,7 +1185,7 @@ fn openat(
                 let Some(descriptor) = process.open_dir(OpenDir {
                     path: text,
                     host: path,
-                    last: None,
+                    position: 0,
                 }) else {
                     return Err(Unanswered {
                         number: 56,
@@ -1821,6 +1824,23 @@ fn lseek(arguments: &[u64; 6], process: &mut Process) -> u64 {
                 Err(error) => errno_of(&error),
             }
         }
+        Some(Stream::Dir(index)) => {
+            let Some(mut dir) = process.dir_mut(index) else {
+                return negated(EBADF);
+            };
+            // A directory's position is a byte offset into the listing the way a
+            // kernel's is, so a seek to zero rewinds it and a seek to a `d_off` the
+            // guest saved goes back to the record that came after it. `SEEK_END` has
+            // no meaning here: the end of a listing is a byte count the guest can
+            // find by reading it, and inventing one would be a guess.
+            let position = match whence {
+                0 => offset.max(0) as u64,
+                1 => (dir.position as i64 + offset).max(0) as u64,
+                _ => return negated(EINVAL),
+            };
+            dir.position = position;
+            position
+        }
         Some(Stream::Pipe { .. }) | Some(_) => negated(ESPIPE),
         None => negated(EBADF),
     }
@@ -2223,6 +2243,22 @@ fn read_listing(path: &std::path::Path) -> std::io::Result<Vec<DirEntry>> {
     Ok(entries)
 }
 
+/// Where each record of a listing starts, in the bytes `getdents64` writes.
+///
+/// The offsets are the sum of the records before each entry, which is what makes a
+/// position a number a guest can hold on to and come back to: a record's own offset
+/// depends on the names before it and on nothing else.
+fn record_offsets(entries: &[DirEntry]) -> Vec<u64> {
+    let mut offsets = Vec::with_capacity(entries.len());
+    let mut at = 0u64;
+    for entry in entries {
+        offsets.push(at);
+        let length = DIRENT64_NAME as usize + entry.name.len() + 1;
+        at += (length.div_ceil(8) * 8) as u64;
+    }
+    offsets
+}
+
 /// `getdents64(fd, buffer, count)`: the bytes written, 0 at the end, or a
 /// negative errno.
 ///
@@ -2247,31 +2283,33 @@ fn getdents64(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
     let Ok(entries) = read_listing(&dir.host) else {
         return negated(EBADF);
     };
-    let start = match &dir.last {
-        None => 0,
-        Some(last) => entries.partition_point(|entry| entry.name.as_str() <= last.as_str()),
-    };
+    // Where each record starts, so the position the guest was given is the position
+    // it gets: the offset of a record is the sum of the records before it, and the
+    // seek below is the same arithmetic.
+    let offsets = record_offsets(&entries);
+    let start = offsets.partition_point(|offset| *offset < dir.position);
     let mut written: Vec<u8> = Vec::new();
-    let mut offset = 0i64;
-    for entry in &entries[start..] {
+    for (index, entry) in entries.iter().enumerate().skip(start) {
         let name = entry.name.as_bytes();
         let length = DIRENT64_NAME as usize + name.len() + 1;
         let record = length.div_ceil(8) * 8;
         if written.len() + record > count as usize {
             break;
         }
-        offset += record as i64;
         let mut bytes = vec![0u8; record];
         bytes[DIRENT64_INO as usize..DIRENT64_INO as usize + 8]
             .copy_from_slice(&entry.ino.to_le_bytes());
+        // `d_off` is where the next record starts, which is what a caller saves to
+        // come back here.
+        let next = offsets[index] + record as u64;
         bytes[DIRENT64_OFF as usize..DIRENT64_OFF as usize + 8]
-            .copy_from_slice(&offset.to_le_bytes());
+            .copy_from_slice(&next.to_le_bytes());
         bytes[DIRENT64_RECLEN as usize..DIRENT64_RECLEN as usize + 2]
             .copy_from_slice(&(record as u16).to_le_bytes());
         bytes[DIRENT64_TYPE as usize] = entry.kind;
         bytes[DIRENT64_NAME as usize..DIRENT64_NAME as usize + name.len()].copy_from_slice(name);
         written.extend_from_slice(&bytes);
-        dir.last = Some(entry.name.clone());
+        dir.position = next;
     }
     if written.is_empty() {
         return 0;
@@ -3074,6 +3112,121 @@ mod tests {
         header[18..20].copy_from_slice(&183u16.to_le_bytes());
         std::fs::write(root.join("second"), &header).expect("the image");
         root
+    }
+
+    #[test]
+    fn a_directory_stream_can_be_rewound_and_seeked_to_a_saved_position() {
+        // A directory's position is a byte offset into its listing, so a guest that
+        // saves the `d_off` a record reported comes back to the record after it, and a
+        // seek to zero rewinds. Without that, `rewinddir` is ESPIPE and a program that
+        // reads a listing twice cannot.
+        let root = std::env::temp_dir().join(format!("maabar-dirent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("a.txt"), b"").expect("a");
+        std::fs::write(root.join("b.txt"), b"").expect("b");
+
+        let mut region = vec![0u8; 0x200];
+        region[0] = b'/';
+        let mut memory = GuestMemory::new().expect("memory");
+        memory.map_region(0x1000, region).expect("region");
+        let mut process = Process::new(0x2000, 0x8000);
+        process.set_root(Some(root.clone()));
+
+        // openat(AT_FDCWD, "/", O_DIRECTORY, 0)
+        let opened = answer(
+            56,
+            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        )
+        .expect("openat is answered");
+        let Answer::Return(descriptor) = opened else {
+            panic!("expected a descriptor, got {opened:?}");
+        };
+
+        // One record at a time: 32 bytes holds a name of five characters.
+        let name_at = |memory: &GuestMemory| -> String {
+            let mut bytes = Vec::new();
+            for offset in 0..32u64 {
+                let byte = memory
+                    .read_width(0x1100 + DIRENT64_NAME + offset, 1)
+                    .expect("a name byte") as u8;
+                if byte == 0 {
+                    break;
+                }
+                bytes.push(byte);
+            }
+            String::from_utf8(bytes).expect("utf8")
+        };
+        let next = |memory: &GuestMemory| -> u64 {
+            memory.read_width(0x1100 + DIRENT64_OFF, 8).expect("d_off")
+        };
+
+        assert_eq!(
+            answer(
+                61,
+                &[descriptor, 0x1100, 32, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(32)),
+            "one record fits"
+        );
+        assert_eq!(name_at(&memory), "a.txt");
+        let saved = next(&memory);
+        assert_eq!(saved, 32, "the next record starts where this one ends");
+
+        assert_eq!(
+            answer(
+                61,
+                &[descriptor, 0x1100, 32, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(32)),
+            "the second record"
+        );
+        assert_eq!(name_at(&memory), "b.txt");
+
+        // Rewind, and the first record comes back.
+        assert_eq!(
+            answer(62, &[descriptor, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "SEEK_SET to zero is a rewind, not ESPIPE"
+        );
+        assert_eq!(
+            answer(
+                61,
+                &[descriptor, 0x1100, 32, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(32))
+        );
+        assert_eq!(name_at(&memory), "a.txt", "the same first record");
+
+        // And the saved position goes back to the record that followed it.
+        assert_eq!(
+            answer(
+                62,
+                &[descriptor, saved, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(saved))
+        );
+        assert_eq!(
+            answer(
+                61,
+                &[descriptor, 0x1100, 32, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(32))
+        );
+        assert_eq!(name_at(&memory), "b.txt", "the record after the saved one");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -30,8 +30,8 @@ The slices, in the order they landed:
 - execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
   outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy.
 
-166 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
-clean, with the real image present. `scripts/test-census.sh` prints `166 test(s), all in the census`.
+167 tests, `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean, with the real image present. `scripts/test-census.sh` prints `167 test(s), all in the census`.
 
 ## Getting this branch from a bundle
 
@@ -202,6 +202,27 @@ carried on rather than stopping the run.
 Step 5 is the edges, written down rather than built: `kill` and `tgkill` stay refused by name, signals
 stay accepted and ignored, a child that faults stops the run instead of reporting a signal status, and a
 grandchild is not in the run's report.
+
+## Milestone 15: directories, as far as step 1
+
+A directory stream has a position a guest can use. `OpenDir` keeps a byte offset into the sorted
+listing rather than the last name it handed out, `getdents64` starts at the first record at or after it
+and reports the next record's offset as `d_off`, and `lseek` on a directory answers and sets that
+position instead of `ESPIPE` - so `rewinddir` works, and a guest that saved a `d_off` comes back to the
+record after it. `SEEK_END` on a directory is `EINVAL`: the end of a listing is a byte count a guest can
+find by reading it, and inventing one would be a guess.
+
+The price of a live listing is written into the type: the position is a position in the listing *as it
+is now*, not a cookie from the past, so a directory that changed under the guest can move the entry a
+saved position lands on. `docs/MILESTONE-15.md` says so at the top, next to the other limit - nothing in
+the file model follows a symlink.
+
+What the test shows: read a record, take its `d_off`, read the next, rewind with `lseek(fd, 0, SEEK_SET)`
+and get the first record again, then seek to the saved offset and get the one that followed it.
+Reverting the directory seek to `ESPIPE` fails it, which is what says the test is about the position.
+
+Steps 2 to 4 are not built: `.` and `..` with a `d_type` for a link, `chdir` tested where it bites, and
+the edges.
 
 ## Still open
 

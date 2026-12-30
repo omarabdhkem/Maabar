@@ -1,6 +1,6 @@
 # Milestone 15: directories that behave like directories, planned
 
-**Planned 30 December 2026. No code for it is in the tree.**
+**Planned 30 December 2026. Step 1 is built; steps 2 to 4 are not.**
 
 ## Read this first: the listing is live, and nothing follows a link
 
@@ -45,7 +45,7 @@ each.
 
 ## The steps, in the order I would take them
 
-1. **A position a guest can use.** `OpenDir` keeps a byte offset rather than the last name it handed
+1. **A position a guest can use.** Done. `OpenDir` keeps a byte offset rather than the last name it handed
    out, `getdents64` starts at the first record at or after it and reports the next record's offset in
    `d_off`, and `lseek` on a directory answers and sets the position instead of `ESPIPE`. A pure
    addition to what works: every existing test and the golden record must stay green.
