@@ -114,6 +114,24 @@ read and nothing more.
    binary that prints anything has already proved the thread pointer and the initial block. The next
    target after that is `busybox sh -c 'echo hi'`, which needs milestone 17's scheduler as well.
 
+## What the body count buys, and what it costs
+
+When the engine's map took an FDE range only if the body it sliced decoded to a terminator, the
+pinned busybox image gave **9,368** bodies. With the FDE authoritative for a function's start and
+length - and with a body cut at its call sites naming the target of every direct branch the cut
+separated from its target - the same image gives **23,518**.
+
+The rise is not the loader: bodies that were silently missing are now named, which is the difference
+between a function that did not run at all and one that runs. 85 FDE ranges that used to be dropped
+are now bodies, and the rest of the rise is cuts: a function whose loop contains a call is now a
+handful of pieces that dispatch to each other.
+
+That is the cost worth writing down with the number: **23,518 regions over 1,796 functions is about
+thirteen pieces per function**, and each piece is its own translated block with a dispatch at every
+cut. It buys functions that never ran before, and it makes block chaining worth more than this plan
+assumed, because most of those dispatches are a chain that could be a jump. The next performance
+work should start there, with that ratio in hand rather than an intuition.
+
 ## What this invalidates
 
 **Every body count in the tree.** `docs/STATE.md` records `bodies=4263 translations=212` for
