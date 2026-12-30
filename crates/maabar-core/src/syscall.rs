@@ -5264,6 +5264,15 @@ mod tests {
             Ok(Answer::Return(0)),
             "connect to the loopback listener"
         );
+        // A connected socket is non-blocking, so a read with nothing there answers
+        // EAGAIN - not an error a guest has never heard of. That is the whole
+        // contract a non-blocking descriptor changes, and it changes it for every
+        // call on the socket, not only for connect.
+        assert_eq!(
+            answer(63, &[3, 0x1300, 16, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EAGAIN))),
+            "a connected socket with nothing to read"
+        );
         assert!(write_guest(&mut memory, 0x1200, b"hello"));
         assert_eq!(
             answer(64, &[3, 0x1200, 5, 0, 0, 0], &mut memory, &mut process),
