@@ -1,7 +1,8 @@
 # The chain model
 
-Written before changing the dispatcher, because the change is a change to this
-model and the model was never written down.
+Written before the dispatcher changed, because the change was a change to this
+model and the model had never been written down; updated afterwards to record
+what the change turned out to be.
 
 ## What a chain is
 
@@ -41,57 +42,58 @@ continuation of that root.
   - **after a discovery**, resumed at a call or branch target the map did not
     hold, once a body for it has been found and added.
 
-## Where busybox ends, and why it is wrong
+## Where busybox ended, and what it was
 
-From `MAABAR_DISCOVERY_DEBUG=1` on the pinned image:
+From `MAABAR_DISCOVERY_DEBUG=1` and the engine's chain trace on the pinned
+image, at engine `6211db0`:
 
 ```
-entry 20 at 0x44a7cc (syscalls 18, x0 0x3, x30 0x4ba534)
-call-target refusal: InvalidBranchTarget { target: 0x55f8e4 }, entry_point 0x44a7cc, x30 0x4048b8, x0 0x1
-entry 21 at 0x55f8e4 (syscalls 18, x0 0x1, x30 0x4048b8)
-ended lr=0x4048b8 reason=returned
+chain: 0x4048b8 -> next 0x4048c0 (pc 0x4048b8, x19 0x0)
+call-target refusal: InvalidBranchTarget { target: 0x55f8e4 }, entry_point 0x44a7cc, x30 0x4048b8
+entry 21 at 0x55f8e4 (x30 0x4048b8)
+chain: 0x55f8e4 -> next 0x4048b8
+chain: 0x4048b8 -> next 0x0
 ```
 
-The guest's atexit loop calls a handler through `blr x0` at `0x4048b4`; the
-target `0x55f8e4` has no body, so the engine refuses it and the emulator
-discovers a body there and resumes it - entry 21 - with the guest's `X30` still
-pointing at `0x4048b8`, the instruction after the call.
+The atexit loop at `0x4048a0` finishes with `X19` at zero and falls through to
+its epilogue at `0x4048c0`, which restores `X29` and `X30` and tail-calls the
+stub at `0x55f8e4` with `b`. The stub is real code - `nop; stp; mov; ldp; ret` -
+but no symbol covers it, so the map holds no body there.
 
-The handler returns, and the chain ends **cleanly**. That is the defect: a
-return to `0x4048b8` is a return into the middle of the caller's body, and
-ending (3) is what should have happened - the engine's own rule is that a chain
-may enter only an address the map names as a body.
+The dispatch to `0x4048c0` was correct and the map held it; what failed was the
+translation of the unit at `0x4048c0`, because a unit was refused outright when
+any branch in it named an address the map did not hold. So the epilogue never
+ran, `X30` was never restored, and the value left in it was the `blr`'s own
+return address `0x4048b8`. The emulator discovered the stub, resumed it with
+that stale state, the stub returned to `0x4048b8`, the finished loop re-entered
+with `X19` at zero, wrapped its counter, and eventually branched through a
+register holding zero - which the chain reported as a clean end.
 
-The open question, and it is one question: why the return from entry 21 came
-back as `outcome.next == 0` rather than as a `NoBodyAtAddress` refusal. Either
-the guest's `X30` was zero inside the engine by the time the handler's `ret`
-ran - which would mean a `call` was made between the refusal and the resume -
-or `body_at(0x4048b8)` answers with the region that starts at `0x4048b0` and the
-unit ended for another reason. The two have different fixes, so this gets
-answered before either is made.
+The lesson generalizes: a function is not untranslatable because of where one of
+its tail branches happens to point. The address belongs to the dispatcher, which
+names it with the guest state that existed when the branch ran.
 
-## The invariant the fix has to establish
+## The invariant
 
 **A chain may end cleanly only when its root returns to zero.** Every other
 ending is a fault or a refusal that names an address.
 
-If that invariant holds, then a discovered callee whose return address has no
-body cannot silently finish the run: it refuses at the return address, which is
-the same shape as any other branch to an address with no body, and the fix
-becomes a map question - does every post-call instruction need to be a body
-start? - rather than a dispatcher question.
+**And a branch out of every body a unit carries is the dispatcher's question,
+not the translator's.** The dispatcher is the only place that can answer an
+address the map does not hold: it names it, with the state the guest had, and
+the run's discovery is what moves past it. A branch that stays inside a carried
+body is still refused at translation time unless it names an instruction the
+unit emits.
 
-## What the fix must decide
+The two together are what closed the exit path: the epilogue is translated, it
+restores `X30`, the stub is discovered and entered with the state the program
+really had, and the run reaches `exit_group` and ends with `exit 0`.
 
-1. Whether the map must carry a body at every instruction a call can return to,
-   including after an indirect call whose target was discovered. If it must, the
-   change is in body discovery and the dispatcher is left alone.
-2. Or whether the dispatcher should enter a discovered callee with `call` and,
-   on a clean return, resume the caller at the guest's `X30`. That keeps the map
-   as it is, and it makes the emulator responsible for a return the engine
-   cannot express.
+## A padding note
 
-The first is a map that says what the program can do; the second is a
-dispatcher that reconstructs a call frame the engine never had. The model above
-says the first is the honest one, and the second is a workaround for a map that
-is missing an entry.
+A body that begins with a `nop` before its prologue is a padding convention, not
+an instruction the function needs. A body finder that starts a unit at the `nop`
+produces a unit that runs one instruction and falls into the real prologue. That
+is harmless - the `nop` retires and the prologue runs - but it is worth knowing
+when a body count moves for no visible reason: the count follows the padding,
+not the code.
