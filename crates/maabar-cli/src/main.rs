@@ -174,7 +174,7 @@ fn main() -> ExitCode {
         Err(error) => return fail(&format!("{image_path}: {error}")),
     };
     if layout {
-        return match print_layout(&image) {
+        return match print_layout(&image, &guest_argv) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(&format!("{error}")),
         };
@@ -568,8 +568,22 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_layout(image: &Image) -> Result<(), MaabarError> {
-    let space = AddressSpace::from_image(image)?;
+/// Print the address space the image produces.
+///
+/// It builds the space the same way the run does, arguments included: a layout
+/// that says `argc 1` while the run has three is a second path, and a second
+/// path is where the next surprise comes from.
+fn print_layout(image: &Image, argv: &[Vec<u8>]) -> Result<(), MaabarError> {
+    let space = if argv.is_empty() {
+        AddressSpace::from_image(image)?
+    } else {
+        AddressSpace::from_image_with_arguments(
+            image,
+            argv,
+            &[],
+            std::str::from_utf8(&argv[0]).unwrap_or("maabar"),
+        )?
+    };
     let layout = space.layout();
     eprintln!("entry 0x{:x}", layout.entry);
     for region in &layout.regions {
