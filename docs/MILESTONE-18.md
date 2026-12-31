@@ -331,3 +331,33 @@ busybox and re-translates what the run had already executed, which is why the bo
 Still to do, in order: the equivalence test (the same guest with the bound at 1 and at a
 bound that never binds must end in the same registers, memory and status - the counts may
 differ, the result may not), and the reentrancy test written before its guard.
+
+## The last 16 bytes before the exit status
+
+`hello-nosym` prints its line through six discoveries and exits 1 instead of 42. The value
+on the exit path is wrong because `main`'s frame is wrong, and the frame is wrong by one
+16-byte push. Measured by comparing the run's own entry log against a map that already
+holds every decodable word (a temporary diagnostic, never shipped):
+
+| | discovery | map holds everything |
+| --- | --- | --- |
+| entry into `main` | `0x1010afc`, sp `0x7ffeffffffd0` | `0x1010b00`, sp `0x7ffeffffff90` |
+| entries before the first syscall | 4 | 2 |
+
+Two facts make this narrow. `0x1010a04` and `0x1010afc` both open with
+`str x30,[sp,#-48]!`, so the entry address is not the difference; the caller's stack is.
+And the chain entered at `0x101088c` - the instruction after the `svc` at `0x1010888` -
+ends its part of the run with `sp = 0x7fff00000000`, which is the value `main` is then
+entered with, while the uninterrupted path reaches `main` with that value minus 64.
+
+So between the end of that chain and the call into `main`, 64 bytes of stack are reserved
+in one path and not the other. Discovery treats every refusal target as a function entry;
+that is right for a call target, and wrong for a continuation - a return address after a
+supervisor call, or a branch into the middle of a body - because the enclosing frame's
+arithmetic belongs to a body whose extent the walk may not know yet.
+
+**A correction worth keeping:** the engine's `--trace` is reset by every discovery, because
+a fresh `TranslationRuntime` starts with no trace buffer. A trace read at the end of a run
+covers only the entries since the last discovery, so it cannot be compared across
+configurations. The entry log Maabar keeps itself is the thing to compare, and that is what
+the table above uses.

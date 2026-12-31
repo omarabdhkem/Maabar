@@ -1137,8 +1137,8 @@ fn run_loop(
                 // run - because the map this rebuilds is the map those checks read.
                 if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
                     eprintln!(
-                        "call-target refusal: {:?}, entry_point {entry_point:#x}, x30 {:#x}, x0 {:#x}",
-                        error, context.registers[30], context.registers[0]
+                        "call-target refusal: {:?}, entry_point {entry_point:#x}, sp {:#x}, x30 {:#x}, x0 {:#x}",
+                        error, context.sp, context.registers[30], context.registers[0]
                     );
                 }
                 if let Some(target) = discoverable_target(&error) {
