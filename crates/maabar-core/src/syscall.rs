@@ -28,6 +28,8 @@ pub const EFAULT: u64 = 14;
 pub const ENOMEM: u64 = 12;
 /// Linux's `EINVAL`: the argument is not one this call takes.
 pub const EINVAL: u64 = 22;
+/// Linux's `ENOSYS`: the call is not one this kernel has.
+pub const ENOSYS: u64 = 38;
 /// Linux's `EPERM`: the caller is not allowed to do this.
 pub const EPERM: u64 = 1;
 /// Linux's `ENOTTY`: the descriptor is not a terminal.
@@ -1498,6 +1500,14 @@ pub fn answer(
             ),
         }),
         242 => Ok(Answer::Return(accept4(arguments, memory, process))),
+        // `rseq` is answered the way a kernel built without `CONFIG_RSEQ` answers
+        // it, which is the case both glibc and musl handle: the guest reads the
+        // refusal as "this kernel has no restartable sequences", turns the feature
+        // off and carries on. Answering success would tell the guest it holds a
+        // guarantee the emulator cannot keep - a registered area that is never
+        // restarted - and the failure would surface somewhere else, in a program
+        // that had done nothing wrong.
+        293 => Ok(Answer::Return(negated(ENOSYS))),
         78 => Ok(Answer::Return(negated(ENOENT))),
         73 => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
@@ -1589,6 +1599,7 @@ fn refusal_name(number: u64) -> Option<&'static str> {
         285 => "connect",
         289 => "sendto",
         291 => "recvfrom",
+        293 => "rseq",
         _ => return None,
     };
     Some(name)
@@ -4347,6 +4358,26 @@ mod tests {
         // The image ends one byte into the region, so the heap starts at the
         // next page, and an anonymous mapping grows down from 0x8000.
         (memory, Process::new(0x1001, 0x8000))
+    }
+
+    #[test]
+    fn rseq_answers_the_way_a_kernel_without_it_does() {
+        // A guest that registers a restartable-sequence area and is told ENOSYS
+        // turns the feature off and carries on, which is what glibc and musl do
+        // on a kernel built without CONFIG_RSEQ. What this pins is the answer and
+        // that the process is still usable afterwards: answering success would
+        // promise a guarantee the emulator cannot keep, and the failure would
+        // surface somewhere else entirely.
+        let (mut memory, mut process) = setup(&[]);
+        let registered = answer(293, &[0x1000, 0x20, 0, 0, 0, 0], &mut memory, &mut process)
+            .expect("rseq is answered, not left unanswered");
+        assert_eq!(registered, Answer::Return(negated(ENOSYS)));
+        assert_eq!(negated(ENOSYS), (-38i64) as u64, "ENOSYS is 38 on aarch64");
+
+        // The call changed nothing: the next call answers for itself.
+        let after = answer(113, &[0, 0x1000, 0, 0, 0, 0], &mut memory, &mut process)
+            .expect("the guest can carry on");
+        assert!(matches!(after, Answer::Return(_)));
     }
 
     /// A memory with one whole page at `0x1000`, so a protection change has a
