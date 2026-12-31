@@ -107,8 +107,21 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
                 // A register holds the target and this walk cannot read a register - for
                 // `ret`, that register is x30. The engine reports a call to an unnamed
                 // address; it does not guess one here.
+                // A register call names no callee, but it does come back: the word after
+                // it is reachable, so it is a start even though this body ends here. The
+                // engine hands the run back at that address when the callee is the last
+                // body it can enter, and `run_chain` writes the callee's return value into
+                // X0 only when the chain ends (runtime.rs:830) - so an address that is not
+                // an entry drops it, which is how the musl fixture printed its line and
+                // exited 1 instead of 42.
+                Arm64Instruction::BranchLinkRegister { .. } => {
+                    let returns_to = address + 4;
+                    if word_at(returns_to).is_some() {
+                        queue.push_back(returns_to);
+                    }
+                    falls_through = false;
+                }
                 Arm64Instruction::BranchRegister { .. }
-                | Arm64Instruction::BranchLinkRegister { .. }
                 | Arm64Instruction::Return
                 | Arm64Instruction::Exception { .. } => falls_through = false,
                 _ => {}
@@ -250,6 +263,18 @@ mod tests {
             "the first body stops where the second starts"
         );
         assert_eq!(bodies[1].bytes.len(), 4);
+    }
+
+    /// A `blr` comes back, so the word after it is a body even though the walk cannot
+    /// name the callee. Without it the return address is a gap, and the engine hands the
+    /// run back there with the callee's return value already dropped.
+    #[test]
+    fn a_register_call_comes_back_to_a_body() {
+        // `blr x21` at 0x1000, `ret` at 0x1004.
+        let words = [0xd63f_02a0, 0xd65f_03c0];
+        let bodies = entry_following_bodies(&[segment(0x1000, &words)], 0x1000);
+        let starts: Vec<u64> = bodies.iter().map(|body| body.address).collect();
+        assert_eq!(starts, vec![0x1000, 0x1004]);
     }
 
     /// A register branch names nothing: the walk stops, and the word after it is not

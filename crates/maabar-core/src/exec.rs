@@ -816,8 +816,8 @@ fn run_loop(
         // exited 1 instead of 42.
         if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
             eprintln!(
-                "entry {engine_entries} at {entry_point:#x} (syscalls {syscalls}, x30 {:#x})",
-                context.registers[30]
+                "entry {engine_entries} at {entry_point:#x} (syscalls {syscalls}, sp {:#x}, x0 {:#x}, x30 {:#x})",
+                context.sp, context.registers[0], context.registers[30]
             );
         }
         if engine_entries == 1 {
@@ -1407,6 +1407,16 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
         for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
             let pc = body.address + index as u64 * 4;
             let word = u32::from_le_bytes(*chunk);
+            // The fall-through check comes first, because a register call names no
+            // target at all and `continue` below would skip it: `blr`'s return address is
+            // an entry, and the encoding cannot say where the callee is.
+            if resumes_after(word) && holder(pc + 4).is_some() {
+                let leaves = branch_target(word, pc)
+                    .is_none_or(|target| target < body.address || target >= end);
+                if leaves {
+                    starts.push(pc + 4);
+                }
+            }
             let Some(target) = branch_target(word, pc) else {
                 continue;
             };
@@ -1419,17 +1429,6 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
             // a function and is not mapped; the dispatcher refuses it.
             if target % 4 == 0 && holder(target).is_some() {
                 starts.push(target);
-            }
-            // The word after a branch that comes back is an entry too, when the branch
-            // leaves this body: that is when the engine ends the unit at the branch and
-            // hands the run back at the fall-through. A branch whose target stays inside
-            // the body is a block edge the unit carries, and splitting there turned a
-            // caller and its callee from one unit into three on the milestone fixtures.
-            if resumes_after(word)
-                && holder(pc + 4).is_some()
-                && (target < body.address || target >= end)
-            {
-                starts.push(pc + 4);
             }
         }
     }
@@ -1467,6 +1466,16 @@ fn resumes_after(word: u32) -> bool {
         || word & 0x7e00_0000 == 0x3400_0000 // cbz / cbnz
         || word & 0x7e00_0000 == 0x3600_0000 // tbz / tbnz
         || word & 0xfc00_0000 == 0x9400_0000 // bl
+        // `blr`: a call through a register, whose return address is the next word. Its
+        // target is not in the encoding, so the walk cannot name the callee - but the
+        // return address is where the chain comes back to, and the engine hands the run
+        // back there when the callee's body is the last thing it can enter. Without this
+        // the hand-back loses the callee's return value: `run_chain` writes
+        // `outcome.result` into X0 only when the chain ends (runtime.rs:830), so a
+        // hand-back at a return address that is not a body start drops it. That is how
+        // the musl fixture printed its line and exited 1 instead of 42 - the `blr x21`
+        // that calls `main` returns to 0x1010a34, which was not an entry.
+        || word & 0xffff_fc1f == 0xd63f_0000
 }
 
 /// The guest address a branch at `pc` targets, when the word is a branch this
@@ -1848,6 +1857,23 @@ mod map_tests {
             "busybox: {} bodies, one map rebuild {:.3} ms (best of 5)",
             bodies.len(),
             best.as_secs_f64() * 1000.0
+        );
+    }
+
+    /// A `blr`'s return address is an entry even though the encoding does not name the
+    /// callee: the chain comes back there, and the engine hands the run back there when
+    /// the callee is the last body it can enter - dropping the return value unless the
+    /// map holds an entry at it.
+    #[test]
+    fn a_register_call_makes_its_return_address_an_entry() {
+        // `blr x21` at 0x1000, `ret` at 0x1004, `ret` at 0x1008.
+        let bodies = [body(0x1000, &[0xd63f_02a0, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        let starts: Vec<u64> = segments.iter().map(|(address, _)| *address).collect();
+        assert_eq!(
+            starts,
+            vec![0x1000, 0x1004],
+            "the return address is an entry"
         );
     }
 
