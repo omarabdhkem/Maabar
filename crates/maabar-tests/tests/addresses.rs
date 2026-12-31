@@ -18,7 +18,15 @@ fn an_image_is_mapped_where_its_headers_say() {
     let image = Image::parse(&guest("fixed_addresses")).expect("parse");
     let space = AddressSpace::from_image(&image).expect("the image maps");
 
-    let mut said: Vec<u64> = image.segments.iter().map(|segment| segment.vaddr).collect();
+    // A kernel maps pages, so the region a segment lands in starts at the page
+    // boundary at or below its own address. What the test says is unchanged: the
+    // base is the image's, not one the loader picked.
+    let page = |address: u64| address & !(maabar_core::PAGE_SIZE - 1);
+    let mut said: Vec<u64> = image
+        .segments
+        .iter()
+        .map(|segment| page(segment.vaddr))
+        .collect();
     said.sort_unstable();
     said.dedup();
     let mut mapped: Vec<u64> = space
@@ -30,7 +38,7 @@ fn an_image_is_mapped_where_its_headers_say() {
 
     assert_eq!(
         mapped, said,
-        "the mapped bases are the image's own vaddrs, not a base the loader picked"
+        "the mapped bases are the image's own pages, not a base the loader picked"
     );
     assert_eq!(image.entry, 0x400000, "the fixture is linked where it says");
     assert!(

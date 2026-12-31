@@ -296,7 +296,7 @@ impl AddressSpace {
         let guard_base = stack_base - PAGE_SIZE;
 
         let tls = place_thread_local(image, guard_base)?;
-        let runs = merge_segments(image)?;
+        let runs = page_align(merge_segments(image)?)?;
         let mut regions = Vec::with_capacity(runs.len() + 2);
         for run in runs {
             let end = run.base + run.bytes.len() as u64;
@@ -718,6 +718,81 @@ fn merge_segments(image: &Image) -> Result<Vec<Run>, MaabarError> {
         }
     }
     Ok(runs)
+}
+
+/// The page boundary at or below `address`.
+fn page_floor(address: u64) -> u64 {
+    address & !(PAGE_SIZE - 1)
+}
+
+/// The first page boundary at or after `address`.
+fn page_ceil(address: u64) -> u64 {
+    let last = address.saturating_add(PAGE_SIZE - 1);
+    page_floor(last)
+}
+
+/// Widen each run to the pages its bytes fall in, and fold together the runs
+/// that then share a page.
+///
+/// A kernel maps pages. This emulator maps regions, and the supervisor-call
+/// layer reads them a page at a time: `mprotect` refuses a page the engine holds
+/// only part of, which is how busybox's RELRO pass met `ENOMEM` on a page a
+/// segment started in the middle of. So what the loader maps is the pages the
+/// image's bytes land in, not the bytes themselves. The padding a page picks up
+/// is zero, so a byte just past a segment but inside its last page reads zero
+/// where a byte in the next page still faults.
+///
+/// Two runs that share a page become one region carrying the union of their
+/// permissions, which is what a page holds when two program headers describe
+/// parts of it, and the segments they came from are kept in image order.
+fn page_align(runs: Vec<Run>) -> Result<Vec<Run>, MaabarError> {
+    let mut aligned: Vec<Run> = Vec::with_capacity(runs.len());
+    for run in runs {
+        let base = page_floor(run.base);
+        let end = page_ceil(run.base + run.bytes.len() as u64);
+        match aligned.last_mut() {
+            Some(previous) if base <= previous.base + previous.bytes.len() as u64 => {
+                let previous_end = previous.base + previous.bytes.len() as u64;
+                if end > previous_end {
+                    previous.bytes.resize((end - previous.base) as usize, 0);
+                }
+                // Only the bytes this run describes are copied: its own page
+                // padding is zero and must not overwrite a byte an earlier
+                // segment put in the same page.
+                let offset = (run.base - previous.base) as usize;
+                let reach = offset + run.bytes.len();
+                if reach > previous.bytes.len() {
+                    previous.bytes.resize(reach, 0);
+                }
+                previous.bytes[offset..reach].copy_from_slice(&run.bytes);
+                previous.executable |= run.executable;
+                previous.writable |= run.writable;
+                previous.segments.extend(run.segments);
+            }
+            _ => {
+                let mut bytes = vec![0u8; (run.base - base) as usize];
+                bytes.extend_from_slice(&run.bytes);
+                bytes.resize((end - base) as usize, 0);
+                aligned.push(Run {
+                    base,
+                    bytes,
+                    executable: run.executable,
+                    writable: run.writable,
+                    segments: run.segments,
+                });
+            }
+        }
+    }
+    for region in &aligned {
+        if region.bytes.len() > ENGINE_REGION_LIMIT {
+            return Err(MaabarError::SegmentTooLarge {
+                address: region.base,
+                size: region.bytes.len(),
+                limit: ENGINE_REGION_LIMIT,
+            });
+        }
+    }
+    Ok(aligned)
 }
 
 /// How many loadable segments start before the end of the segment in front of

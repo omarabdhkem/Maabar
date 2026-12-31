@@ -28,9 +28,21 @@ fn every_loadable_segment_is_mapped_and_none_is_dropped() {
     );
     assert_eq!(layout.joined, 0, "these segments do not touch");
     assert_eq!(layout.merged, 0, "these segments do not overlap");
-    for (region, segment) in image_regions.iter().zip(&image.segments) {
-        assert_eq!(region.base, segment.vaddr);
-        assert_eq!(region.size, segment.bytes.len() as u64);
+    for segment in &image.segments {
+        let region = layout
+            .region_at(segment.vaddr)
+            .expect("the segment's first byte is inside a region");
+        assert_eq!(
+            region.base,
+            segment.vaddr & !(PAGE_SIZE - 1),
+            "a segment lands in the page at or below its own address"
+        );
+        assert_eq!(region.base % PAGE_SIZE, 0, "regions start on a page");
+        assert_eq!(region.size % PAGE_SIZE, 0, "regions are whole pages");
+        assert!(
+            region.end() >= segment.vaddr + segment.bytes.len() as u64,
+            "the region holds every byte the segment describes"
+        );
     }
 
     let code = layout
@@ -140,7 +152,7 @@ fn zero_filled_memory_starts_at_zero_and_covers_the_declared_size() {
     assert_eq!(segment.bytes.len(), 32, "the segment declares 32 bytes");
     assert_eq!(space.memory().read_u64(slot).expect("read slot"), 0);
     let region = space.layout().region_at(slot).expect("mapped");
-    assert_eq!(region.size, 32);
+    assert_eq!(region.size, PAGE_SIZE, "32 bytes in the page they fall in");
 }
 
 #[test]
@@ -261,8 +273,8 @@ fn overlapping_segments_are_merged_and_the_later_bytes_win() {
     assert_eq!(regions.len(), 1, "one region carries both segments");
     assert_eq!(regions[0].base, 0x1000);
     assert_eq!(
-        regions[0].size, 0x10,
-        "the union, not just the first segment"
+        regions[0].size, PAGE_SIZE,
+        "the union of both segments, mapped as the page they fall in"
     );
     assert_eq!(regions[0].segments, vec![0, 1]);
     assert_eq!(
@@ -611,4 +623,184 @@ fn the_entry_block_hands_the_guest_an_auxiliary_vector_it_can_read() {
         1,
         "a PT_LOAD in that table covers the entry, so the four numbers agree"
     );
+}
+
+#[test]
+fn a_byte_past_a_segments_page_aligned_end_reads_zero() {
+    // The loader maps the page a segment's last byte falls in, so the rest of
+    // that page is mapped and zero. busybox's RELRO pass is the case that found
+    // this: it asked for a page a segment started in the middle of, and the
+    // page-at-a-time layer refused it with ENOMEM.
+    let bytes = elf(
+        0x1000,
+        &[Load {
+            vaddr: 0x1000,
+            offset: 0x200,
+            file_bytes: &[7, 7, 7, 7],
+            memory_size: 4,
+            flags: PF_R | PF_X,
+            align: 0,
+        }],
+        None,
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let space = AddressSpace::from_image(&image).expect("space");
+    let region = space.layout().region_at(0x1000).expect("mapped");
+    assert_eq!(region.base, 0x1000);
+    assert_eq!(
+        region.end(),
+        0x2000,
+        "one page, because the bytes are in one"
+    );
+    assert_eq!(byte(&space, 0x1000), 7, "the file's first byte");
+    assert_eq!(byte(&space, 0x1003), 7, "the file's last byte");
+    for address in [0x1004, 0x1008, 0x1fff] {
+        assert_eq!(
+            byte(&space, address),
+            0,
+            "0x{address:x} is inside the mapped page and was never written"
+        );
+    }
+}
+
+#[test]
+fn a_byte_past_that_page_still_faults() {
+    // Zero fill ends at the page boundary: the next page is not mapped, and a
+    // store there is a fault with its address, not a silent zero.
+    let bytes = elf(
+        0x1000,
+        &[Load {
+            vaddr: 0x1000,
+            offset: 0x200,
+            file_bytes: &[0, 0, 0, 0],
+            memory_size: 4,
+            flags: PF_R | PF_X,
+            align: 0,
+        }],
+        None,
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let space = AddressSpace::from_image(&image).expect("space");
+    assert!(
+        space.layout().is_mapped(0x1fff),
+        "the last byte of the page"
+    );
+    assert!(
+        !space.layout().is_mapped(0x2000),
+        "the page after it is not mapped"
+    );
+    assert!(
+        space.memory().read_u64(0x2000).is_err(),
+        "a read past the page is an error, not a zero"
+    );
+}
+
+#[test]
+fn the_padding_of_a_read_only_segment_is_not_writable() {
+    // A page picks up padding past the segment it holds, and the padding
+    // inherits that segment's permissions: nothing writable was merged into this
+    // page, so the region is not writable even though the padding was written by
+    // the loader as zero. The engine's memory has no page protection, so this is
+    // what the layout says rather than something a store would hit.
+    let bytes = elf(
+        0x1000,
+        &[Load {
+            vaddr: 0x1000,
+            offset: 0x200,
+            file_bytes: &[1, 2, 3, 4],
+            memory_size: 4,
+            flags: PF_R | PF_X,
+            align: 0,
+        }],
+        None,
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let space = AddressSpace::from_image(&image).expect("space");
+    let region = space
+        .layout()
+        .region_at(0x1f00)
+        .expect("the padding is mapped");
+    assert!(
+        !region.writable,
+        "no writable segment contributed to this page"
+    );
+    assert_eq!(region.permissions(), "r-x");
+    assert_eq!(byte(&space, 0x1f00), 0, "and it reads zero");
+}
+
+#[test]
+fn the_stack_guard_page_still_faults() {
+    // Page-aligning the image must not round the guard page away: it sits
+    // between the image and the stack, and it is the one page that is present in
+    // the layout and not mapped.
+    let image = image("fault_store");
+    let space = AddressSpace::from_image(&image).expect("space");
+    let guard = space.layout().guard_base;
+    assert!(space.layout().is_guard(guard));
+    assert!(
+        !space.layout().is_mapped(guard),
+        "the guard page is not mapped"
+    );
+    assert!(
+        !space.layout().is_mapped(guard + PAGE_SIZE - 1),
+        "not even its last byte"
+    );
+    assert_eq!(
+        space.layout().region_at(guard),
+        None,
+        "no region covers the guard page"
+    );
+    let run = run_image(&image, None, [guard, 0, 0, 0, 0, 0]).expect("run");
+    assert_eq!(run.fault, Fault::GuestFault);
+    assert_eq!(
+        run.guest_fault,
+        Some(maabar_core::GuestFault {
+            address: guard,
+            width: 8
+        })
+    );
+}
+
+#[test]
+fn two_segments_in_one_page_make_one_mapping_with_the_union_of_permissions() {
+    // Two program headers can describe parts of the same page - a text segment
+    // and the read-only data after it, or the last page of one and the first of
+    // another. A kernel maps that page once, with both segments' permissions;
+    // two overlapping mappings would be a shape the page-at-a-time layer cannot
+    // answer for.
+    let bytes = elf(
+        0x1000,
+        &[
+            Load {
+                vaddr: 0x1000,
+                offset: 0x200,
+                file_bytes: &[1, 2, 3, 4],
+                memory_size: 4,
+                flags: PF_R | PF_X,
+                align: 0,
+            },
+            Load {
+                vaddr: 0x1800,
+                offset: 0x220,
+                file_bytes: &[9, 9, 9, 9],
+                memory_size: 4,
+                flags: PF_R | PF_W,
+                align: 0,
+            },
+        ],
+        None,
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let space = AddressSpace::from_image(&image).expect("space");
+    let regions: Vec<&maabar_core::Region> = space.layout().image_regions().collect();
+    assert_eq!(regions.len(), 1, "one page, one mapping");
+    assert_eq!(regions[0].base, 0x1000);
+    assert_eq!(regions[0].size, PAGE_SIZE);
+    assert_eq!(regions[0].segments, vec![0, 1], "both segments are named");
+    assert!(regions[0].executable, "the first segment carries code");
+    assert!(regions[0].writable, "the second segment is writable");
+    assert_eq!(regions[0].permissions(), "rwx", "the union of both");
+    assert_eq!(byte(&space, 0x1000), 1);
+    assert_eq!(byte(&space, 0x1800), 9);
+    assert_eq!(byte(&space, 0x1900), 0, "and the rest of the page is zero");
 }
