@@ -1281,6 +1281,27 @@ fn run_loop(
                     let map_covers = segments.iter().any(|(start, bytes)| {
                         x30 >= *start && x30 < start + bytes.len() as u64
                     });
+                    for probe in [0x4048c0u64, 0x4048b0] {
+                        let entry = segments.iter().any(|(start, _)| *start == probe);
+                        let cover = segments.iter().any(|(start, bytes)| {
+                            probe >= *start && probe < start + bytes.len() as u64
+                        });
+                        eprintln!("probe {probe:#x}: map entry {entry}, map covers {cover}");
+                    }
+                    if let Some((start, bytes)) =
+                        segments.iter().find(|(start, _)| *start == x30)
+                    {
+                        let words: Vec<String> = bytes
+                            .chunks(4)
+                            .take(8)
+                            .map(|word| format!("{:08x}", u32::from_le_bytes(word.try_into().unwrap())))
+                            .collect();
+                        eprintln!(
+                            "unit at x30: {start:#x} {} bytes: {}",
+                            bytes.len(),
+                            words.join(" ")
+                        );
+                    }
                     eprintln!(
                         "chain returned: x30 {:#x}, body start {starts}, inside body {inside:?}, map entry at x30 {map_start}, map covers x30 {map_covers}, discovered this run {}, engine refusal {:?}",
                         x30,
