@@ -123,3 +123,19 @@ The questions that settle it, each answerable in a line:
 
 The third and the fifth are the ones that decide how big this is. A fork that nobody waits for and a
 signal that nothing delivers are both halves of a process model, and half of one is worse than none.
+
+## The two-register `LD1` busybox's `memset` uses: engine work or an honest refusal?
+
+Busybox stops at `0x403030` on `ld1 {v1.16b, v2.16b}, [x1]`, inside its NEON `memset`. The
+engine at `maabar-pin-4` decodes only the one-register form of that class; busybox's text
+carries 24 one-register words and 8 two-register ones. The measurement and the encoding are
+in `docs/MILESTONE-18.md`.
+
+Two ways forward, and the choice is not Maabar's alone:
+
+- **Extend the engine** with the two-register variant and cut a `maabar-pin-5`. This is the
+  only path that gets the applet list printed, because every buffer busybox zeroes goes
+  through this routine.
+- **Refuse it by name** and stay blocked there. The refusal already says the word and the
+  offset; what it cannot say is the instruction, because naming it is the same decoder work.
+

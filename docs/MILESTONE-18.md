@@ -416,3 +416,33 @@ refusal at an address the child added is a repeat that rebuilds the same map. Wh
 break it is a discovery that *removes* or re-extents a body the parent's map already holds,
 and nothing does that today.
 
+## Busybox's next stop is a two-register `LD1`
+
+With the map holding 39,817 bodies, busybox stops at guest `0x403030` on the word
+`0x4c40a021`, twelve entries and 74 translations in, after ten syscalls. The words around it
+are a NEON `memset`: `and x1, x0, #-64` at `0x403024`, a `movz`/`movk` pair building the
+fill constant, then vector duplicate, compare-to-zero and and/or. Busybox's `memset` is a
+NEON routine, so this is on the path of anything that zeroes a buffer.
+
+**What the word is.** The encoding is the no-offset class of `LD1 (multiple structures)`,
+`0 Q 001100 0 L 0 mmmmm opcode size Rn Rt`. ARM's A64 instruction set names opcode `1010`
+the two-register variant, with the second register at `Rt + 1` modulo 32 and `size = 00`
+meaning `.16B`. This word has `Q = 1`, `L = 1` (load), `Rm = 0` (no post-index), `Rn = 1`,
+`Rt = 1`, so it is `ld1 {v1.16b, v2.16b}, [x1]`. Source: the ARM A64 instruction set entry
+for `LD1 (multiple structures)`, "Encoding for the Two registers variant - Applies when
+(opcode == 1010)".
+
+**What the engine has.** At `maabar-pin-4` the decoder takes one register only:
+`word & 0xffff_fc00 == 0x4c40_7000`, which is opcode `0111`, and `VectorLoadStructure`
+carries a single `rt` and `bytes: 16`. The interpreter reads sixteen bytes into one vector
+register; the lowering copies one sixteen-byte helper result into one vector register and
+advances the base by `bytes`. Nothing in the instruction can name a second register.
+
+**How big the gap is.** Counted over busybox's executable segment, 24 words are in the
+one-register form the engine decodes and 8 are in the two-register form it does not.
+
+**What the two-register form needs.** A second register on the instruction, thirty-two bytes
+read (base into `Rt`, base plus sixteen into `Rt + 1` modulo 32), a base that advances by
+thirty-two, and a fault on the second half that must not write the base back. That is engine
+work in `translation-core`, so it is a new Barzek tag and a pin-5, not a Maabar commit.
+
