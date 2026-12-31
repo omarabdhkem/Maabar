@@ -4,12 +4,13 @@ use std::process::ExitCode;
 
 use maabar_core::{
     AddressSpace, Fault, Image, MaabarError, Permissions, RegionKind, interpret_image,
-    run_image_watching,
+    run_image_watching_with_argv,
 };
 
 const USAGE: &str = "\
 usage: maabar <image.elf> [--entry SYMBOL] [--arg N | --arg-symbol SYMBOL | --arg-tls]...
-              [--slot SLOT=SYMBOL]... [--root DIR] [--no-network] [--layout] [--stats] [--trace N]
+              [--slot SLOT=SYMBOL]... [--root DIR] [--no-network] [--layout] [--stats]
+              [--guest-output] [--arg-string VALUE]... [--trace N]
               [--peek ADDRESS]...
 
 Runs the image's function bodies as one translation unit through the engine.
@@ -20,7 +21,12 @@ thread pointer, the way a loader hands a guest an address.
 --slot fills a slot in the code map: the address of the object named on the left
 holds the address of the symbol on the right, which is what makes a PLT-shaped
 call resolve. --layout prints the address space the image produces and does not
-run it. --stats prints one line of counts for the run - bodies in the code map,
+run it. --arg-string gives the guest a word of its own argument vector, in order:
+the first becomes argv[0], the rest follow, and no --arg-string leaves the
+emulator's default of one word naming itself. --guest-output writes the guest's
+own stdout and stderr to the host's streams
+after the summary, so what the program said is quoted rather than counted.
+--stats prints one line of counts for the run - bodies in the code map,
 targets translated, times the emulator entered the engine, supervisor calls
 answered, guest steps - and leaves the rest of the report as it is. --trace keeps the
 last N body entries the engine made and prints them oldest first; it records entries
@@ -49,6 +55,15 @@ fn main() -> ExitCode {
     let mut entry = None;
     let mut layout = false;
     let mut stats = false;
+    // The guest's own bytes, written to the host's streams at the end of the run.
+    // Without it a run that printed nothing and a run whose output went nowhere
+    // look the same, which is how 101 bytes of busybox's stderr were reported as
+    // a count and then guessed at.
+    let mut guest_output = false;
+    // The argument vector the guest starts with. Without it a program that
+    // dispatches on its own name cannot be exercised at all: busybox with no
+    // arguments is busybox being told nothing.
+    let mut guest_argv: Vec<Vec<u8>> = Vec::new();
     let mut trace = None;
     let mut watch: Option<u8> = None;
     let mut diverge = false;
@@ -123,6 +138,14 @@ fn main() -> ExitCode {
             },
             "--layout" => layout = true,
             "--stats" => stats = true,
+            "--guest-output" => guest_output = true,
+            "--arg-string" => match arguments.next() {
+                Some(value) => guest_argv.push(value.into_bytes()),
+                None => {
+                    eprintln!("--arg-string needs a value");
+                    return ExitCode::from(2);
+                }
+            },
             "--trace" => match arguments.next() {
                 Some(value) => match value.parse::<usize>() {
                     Ok(capacity) if capacity > 0 => trace = Some(capacity),
@@ -206,7 +229,7 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let run = match run_image_watching(
+    let run = match run_image_watching_with_argv(
         &image,
         entry.as_deref(),
         registers,
@@ -221,6 +244,7 @@ fn main() -> ExitCode {
         } else {
             Permissions::none()
         },
+        &guest_argv,
     ) {
         Ok(run) => run,
         Err(error) => {
@@ -510,7 +534,8 @@ fn main() -> ExitCode {
         (None, None) => "none".to_owned(),
     };
     eprintln!(
-        "summary {ended} fault_address={fault_address} steps={} translations={} entries={} syscalls={} out_bytes={} err_bytes={}",
+        "summary {ended} engine={} fault_address={fault_address} steps={} translations={} entries={} syscalls={} out_bytes={} err_bytes={}",
+        translation_core::ENGINE_COMMIT,
         run.steps,
         run.translations,
         run.engine_entries,
@@ -518,6 +543,15 @@ fn main() -> ExitCode {
         run.stdout.len(),
         run.stderr.len(),
     );
+    if guest_output {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        out.write_all(&run.stdout).expect("host stdout");
+        out.flush().expect("host stdout");
+        let mut err = std::io::stderr();
+        err.write_all(&run.stderr).expect("host stderr");
+        err.flush().expect("host stderr");
+    }
     match run.exit {
         Some(status) => {
             eprintln!("exit {status}");

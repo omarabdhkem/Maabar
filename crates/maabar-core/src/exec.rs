@@ -501,6 +501,42 @@ pub fn run_image_watching(
     root: Option<&std::path::Path>,
     permissions: syscall::Permissions,
 ) -> Result<Run, MaabarError> {
+    run_image_watching_with_argv(
+        image,
+        entry_symbol,
+        arguments,
+        slots,
+        trace,
+        peeks,
+        watched_register,
+        diverge,
+        root,
+        permissions,
+        &[],
+    )
+}
+
+/// The same, with the argument vector a kernel would have laid out.
+///
+/// A process the emulator starts is given its own name and nothing else, which
+/// is a plausible entry and nothing more. A program that dispatches on its own
+/// name - busybox being the obvious one - cannot be exercised at all until it
+/// can be told what to call itself and what to run, so the caller may supply the
+/// words here: `argv[0]` is the name, the rest are arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_watching_with_argv(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+    watched_register: Option<u8>,
+    diverge: bool,
+    root: Option<&std::path::Path>,
+    permissions: syscall::Permissions,
+    argv: &[Vec<u8>],
+) -> Result<Run, MaabarError> {
     let mut process = syscall::Process::new(0, 0);
     process.set_root(root.map(std::path::Path::to_path_buf));
     process.set_permissions(permissions);
@@ -517,6 +553,7 @@ pub fn run_image_watching(
             entry_symbol,
             arguments,
             slots,
+            argv,
             trace,
             peeks,
             watched_register,
@@ -568,6 +605,7 @@ fn run_one_image(
     entry_symbol: Option<&str>,
     arguments: [u64; 6],
     slots: &[(u64, u64)],
+    argv: &[Vec<u8>],
     trace: Option<usize>,
     peeks: &[u64],
     watched_register: Option<u8>,
@@ -604,7 +642,13 @@ fn run_one_image(
             &request.envp,
             &request.guest_path,
         )?,
-        None => AddressSpace::from_image(image)?,
+        None if argv.is_empty() => AddressSpace::from_image(image)?,
+        None => AddressSpace::from_image_with_arguments(
+            image,
+            argv,
+            &[],
+            std::str::from_utf8(&argv[0]).unwrap_or("maabar"),
+        )?,
     };
     let arguments = if exec.is_some() { [0u64; 6] } else { arguments };
     let (map, mut segments) = code_map(&bodies, slots)?;
@@ -1036,6 +1080,7 @@ fn run_loop(
                                         None,
                                         [0; 6],
                                         slots,
+                                &[],
                                         trace,
                                         peeks,
                                         watched_register,
