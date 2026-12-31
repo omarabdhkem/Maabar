@@ -17,10 +17,22 @@ use maabar_core::Image;
 
 /// The bodies the engine's code map finds in the pinned busybox image.
 ///
-/// Measured at engine `maabar-pin-2` (`63063c2`), whose code map reads FDE starts for an
-/// `ET_EXEC` image. A number that moves without a reason is a finding, which is the whole
-/// point of writing it down here.
-const BUSYBOX_BODIES: usize = 23_518;
+/// Measured at engine `1837cff` (main), which is what `Cargo.toml` pins, and
+/// again at `a4f2dbb` (`maabar-pin-4`): the same 39,817 both times.
+///
+/// The number was 23,518 when the pin was `maabar-pin-2` (`63063c2`). That figure
+/// is **recorded, not reproducible at this head**: this tree does not compile
+/// against `pin-2` or `pin-3` any more (`ExceptionKind::Undefined` postdates them),
+/// so nobody can re-take it here. It is kept because it says what the change did,
+/// and it is labelled because a number nobody can re-take is a claim.
+///
+/// What the change was: body discovery, not a smaller map. `025869c`
+/// (`maabar-pin-3`) made an FDE range a body when it begins with an instruction
+/// (`331378b`) and made a branch target across a call-site cut a body start
+/// (`ed05721`). Both add bodies a symbol-less image could not name before, which is
+/// why the number rose by about 70 percent rather than falling. A number that moves
+/// without a reason is a finding; this one has a reason and the reason is here.
+const BUSYBOX_BODIES: usize = 39_817;
 
 #[test]
 fn the_pinned_busybox_has_the_bodies_the_engine_found() {
