@@ -137,6 +137,10 @@ pub fn call(number: u64) -> Option<Call> {
         132 => "sigaltstack",
         134 => "rt_sigaction",
         167 => "prctl",
+        174 => "getuid",
+        175 => "geteuid",
+        176 => "getgid",
+        177 => "getegid",
         214 => "brk",
         220 => "clone",
         221 => "execve",
@@ -1485,6 +1489,12 @@ pub fn answer(
         169 => Ok(Answer::Return(gettimeofday(arguments, memory))),
         261 => Ok(Answer::Return(prlimit64(arguments, memory))),
         179 => Ok(Answer::Return(sysinfo(arguments, memory))),
+        // The emulator has one identity and no user database: a process it runs
+        // is a plain user, and saying "root" would let a guest take a path this
+        // emulator cannot honour - a privileged applet would run as if it could
+        // do something it cannot. The number is the same for every guest because
+        // there is only one, and `getgroups` is answered from the same place.
+        174..=177 => Ok(Answer::Return(PLAIN_USER)),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         220 => Ok(Answer::Fork),
@@ -3819,6 +3829,14 @@ fn ioctl(arguments: &[u64; 6], process: &mut Process) -> u64 {
         Err(errno) => errno,
     }
 }
+
+/// The user and group id every guest is told it has.
+///
+/// Not root: a guest that believes it is root takes paths the emulator cannot
+/// follow, and the failure then reads as a missing feature rather than as an
+/// answer the emulator gave. Not zero for any of the four either, because a
+/// process with uid 0 is root by definition.
+const PLAIN_USER: u64 = 1000;
 
 /// `prctl(option, ...)`: the options this process can honour, and no others.
 ///
@@ -6519,6 +6537,16 @@ mod tests {
             answer(29, &[9, 0x5401, 0x1000, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(negated(EBADF)))
         );
+        // The identity calls: one plain user, and not root. A guest that is
+        // told it is root takes paths this emulator cannot follow, and the
+        // failure then reads as a missing feature rather than as an answer.
+        for number in [174, 175, 176, 177] {
+            assert_eq!(
+                answer(number, &[0; 6], &mut memory, &mut process),
+                Ok(Answer::Return(1000)),
+                "call {number}"
+            );
+        }
         // The thread id, and the no-ops.
         assert_eq!(
             answer(96, &[0; 6], &mut memory, &mut process),

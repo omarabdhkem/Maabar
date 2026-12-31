@@ -105,7 +105,8 @@ pub enum MaabarError {
     /// The table is explicit: a number it does not hold is refused by number
     /// rather than guessed at.
     #[error(
-        "unimplemented supervisor call {number} at {site}{}",
+        "unimplemented supervisor call {number} at {site} engine={}{}",
+        translation_core::ENGINE_COMMIT,
         .detail.as_ref().map_or_else(String::new, |detail| format!(": {detail}"))
     )]
     UnimplementedSyscall {
@@ -269,6 +270,10 @@ mod tests {
         assert!(
             with.contains("no root was given"),
             "and so is the reason: {with}"
+        );
+        assert!(
+            with.contains(&format!("engine={}", translation_core::ENGINE_COMMIT)),
+            "and the engine that answered it: {with}"
         );
         let without = stop(None).to_string();
         assert!(
