@@ -28,6 +28,8 @@ pub const EFAULT: u64 = 14;
 pub const ENOMEM: u64 = 12;
 /// Linux's `EINVAL`: the argument is not one this call takes.
 pub const EINVAL: u64 = 22;
+/// Linux's `EPERM`: the caller is not allowed to do this.
+pub const EPERM: u64 = 1;
 /// Linux's `ENOTTY`: the descriptor is not a terminal.
 pub const ENOTTY: u64 = 25;
 pub const ESPIPE: u64 = 29;
@@ -141,6 +143,12 @@ pub fn call(number: u64) -> Option<Call> {
         175 => "geteuid",
         176 => "getgid",
         177 => "getegid",
+        142 => "setregid",
+        143 => "setgid",
+        144 => "setreuid",
+        145 => "setuid",
+        146 => "setresuid",
+        148 => "setresgid",
         214 => "brk",
         220 => "clone",
         221 => "execve",
@@ -1495,6 +1503,15 @@ pub fn answer(
         // do something it cannot. The number is the same for every guest because
         // there is only one, and `getgroups` is answered from the same place.
         174..=177 => Ok(Answer::Return(PLAIN_USER)),
+        // The setters, answered the way a kernel answers an unprivileged
+        // process: a request that names the identity the guest already has is a
+        // no-op that succeeds, and anything else is refused. Answering 0 to
+        // everything would tell the guest it had dropped privileges it never
+        // had, and the next thing it did would assume a capability this
+        // emulator does not have.
+        142 | 144 => Ok(Answer::Return(set_identity(arguments, 2))),
+        143 | 145 => Ok(Answer::Return(set_identity(arguments, 1))),
+        146 | 148 => Ok(Answer::Return(set_identity(arguments, 3))),
         167 => Ok(Answer::Return(prctl(arguments))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         220 => Ok(Answer::Fork),
@@ -3837,6 +3854,24 @@ fn ioctl(arguments: &[u64; 6], process: &mut Process) -> u64 {
 /// answer the emulator gave. Not zero for any of the four either, because a
 /// process with uid 0 is root by definition.
 const PLAIN_USER: u64 = 1000;
+
+/// `setreuid`, `setregid`, `setuid` and `setgid`: an identity change this
+/// emulator cannot make.
+///
+/// Each argument is either `-1` for "leave this one alone" or an id the guest
+/// asks to become. Only the id it already has is allowed: the emulator has one
+/// identity and no privilege to hand out, so anything else is `EPERM`, which is
+/// exactly what a kernel says to an unprivileged process asking to be someone
+/// else.
+fn set_identity(arguments: &[u64; 6], count: usize) -> u64 {
+    const UNCHANGED: u64 = u64::MAX;
+    for value in &arguments[..count] {
+        if *value != UNCHANGED && *value != PLAIN_USER {
+            return negated(EPERM);
+        }
+    }
+    0
+}
 
 /// `prctl(option, ...)`: the options this process can honour, and no others.
 ///
@@ -6540,6 +6575,24 @@ mod tests {
         // The identity calls: one plain user, and not root. A guest that is
         // told it is root takes paths this emulator cannot follow, and the
         // failure then reads as a missing feature rather than as an answer.
+        // The setters: the identity the guest already has is a no-op, and any
+        // other identity is refused rather than pretended.
+        assert_eq!(
+            answer(144, &[1000, 1000, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0))
+        );
+        assert_eq!(
+            answer(145, &[u64::MAX, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "leaving the identity alone is allowed"
+        );
+        for number in [142, 143, 144, 145, 146, 148] {
+            assert_eq!(
+                answer(number, &[0, 0, 0, 0, 0, 0], &mut memory, &mut process),
+                Ok(Answer::Return(negated(EPERM))),
+                "becoming root is refused, call {number}"
+            );
+        }
         for number in [174, 175, 176, 177] {
             assert_eq!(
                 answer(number, &[0; 6], &mut memory, &mut process),
