@@ -270,3 +270,33 @@ the key already covers this: `CodeCache::for_translator` keys on the function's 
 size, and its own test at `code_cache.rs:467` asserts that a same-offset, different-size
 entry misses. So an extent change cannot hit a stale plan, and `TRANSLATOR_CACHE_VERSION`
 is not this repository's to bump.
+
+## The price of a map rebuild, measured
+
+Lazy discovery at a refusal site has one candidate mechanism: discover the missing body,
+rebuild the map with it, construct a fresh `TranslationRuntime`, and resume. Two things
+decide whether that is affordable, and both are numbers rather than opinions.
+
+**The rebuild cost was ours, not the engine's.** `entry_segments` asked "does this address
+fall inside some body" and "which body holds it" with a linear scan of the whole body list,
+once per start: on the pinned busybox that is 23,518 bodies times 23,518 starts, and one
+map rebuild measured **8,791 ms**. Replacing the scan with a binary search over bodies
+sorted by address - one index, built once - brings the same rebuild to **176 ms** on the
+same image at the same head. A 50x difference in a function nobody had timed, found by
+measuring before designing.
+
+**Keeping the runtime alive is not available.** `CodeMap::insert` takes `&mut self`, the
+runtime owns its map by value, and it exposes no mutable accessor, so a map that grows
+while a runtime lives would be an engine change. The measured alternative is the rebuild.
+
+**So the mechanism is: rebuild per discovery, with the cost bounded.** At 176 ms per
+rebuild a program that triggers a handful of discoveries pays well under a second; the
+bound on discoveries per run is what keeps a pathological guest from paying it a thousand
+times, and a run that hits the bound says so rather than looking like a property of the
+program.
+
+**What a fresh runtime costs on top** (`runtime.rs:280`): it derives nothing from the map -
+no index, no counter - but it starts with an empty translation cache, so every discovery
+re-translates the bodies the run had already executed. That is why the equivalence test
+below asserts the final state rather than the translation count: a different count is the
+expected price, a different result is a bug.

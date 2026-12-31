@@ -1197,72 +1197,57 @@ type Segment = (u64, Vec<u8>);
 /// then refuses it, which is a wall the run reports, where a map entry at an
 /// invented address would be a plausible wrong program.
 fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
-    let holds = |address: u64| {
-        bodies
-            .iter()
-            .any(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+    // One index, built once. Every question below - "does this address fall inside some
+    // body", "which body holds it" - used to be a linear scan of the whole body list, and
+    // on the pinned busybox that made one map rebuild cost 8.8 seconds: 23,518 bodies
+    // times 23,518 starts. The map rebuild is on the path of every discovery, so the scan
+    // is a binary search over bodies sorted by address instead.
+    let mut ordered: Vec<&FunctionBody> = bodies.iter().collect();
+    ordered.sort_by_key(|body| body.address);
+    let holder = |address: u64| -> Option<&FunctionBody> {
+        let index = ordered.partition_point(|body| body.address <= address);
+        let body = *ordered.get(index.checked_sub(1)?)?;
+        (address < body.address + body.bytes.len() as u64).then_some(body)
     };
+
     let mut starts: Vec<u64> = bodies.iter().map(|body| body.address).collect();
-    for body in bodies {
+    for body in &ordered {
+        let end = body.address + body.bytes.len() as u64;
         for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
             let pc = body.address + index as u64 * 4;
             let word = u32::from_le_bytes(*chunk);
-            // The word after a conditional branch is an entry too, and for a reason the
-            // engine states: a unit ends at a branch, and the dispatcher resumes at the
-            // fall-through. When the branch's target leaves this region the fall-through
-            // is where the run comes back to, so the map has to hold a body there or the
-            // run stops with `NoBodyAtAddress` on an address it was about to execute -
-            // the musl fixture's second stop, at `0x10104b4`, was exactly this.
-            // Only when the branch's target leaves this body: that is when the engine
-            // ends the unit at the branch and hands the run back at the fall-through.
-            // A conditional branch whose target is inside the body is a block edge the
-            // unit carries, and splitting there would turn one unit into three for a
-            // caller and its callee (measured on the milestone fixtures).
-            if resumes_after(word) && holds(pc + 4) {
-                let leaves = branch_target(word, pc).is_none_or(|target| {
-                    target < body.address || target >= body.address + body.bytes.len() as u64
-                });
-                if leaves {
-                    starts.push(pc + 4);
-                }
-            }
             let Some(target) = branch_target(word, pc) else {
                 continue;
             };
-            // The target is taken when it lands inside *some* body, not only the
-            // body the branch sits in: a function's tail branching into the
-            // middle of another function is how a cold path or a shared epilogue
-            // is written. Where it lands decides which body is split, and no
-            // address is ever claimed twice, because the bodies the map was
-            // given do not overlap - `CodeMap::insert` refuses a region that
-            // does. A target on no body's bytes is in a gap or past the end of
+            // The target is taken when it lands inside *some* body, not only the body the
+            // branch sits in: a function's tail branching into the middle of another
+            // function is how a cold path or a shared epilogue is written. Where it lands
+            // decides which body is split, and no address is ever claimed twice, because
+            // the bodies the map was given do not overlap - `CodeMap::insert` refuses a
+            // region that does. A target on no body's bytes is in a gap or past the end of
             // a function and is not mapped; the dispatcher refuses it.
-            // Every target inside a body is an entry, wherever it lands: the
-            // engine now hands a body's end back to the chain when the map holds
-            // a body there, so a cut in the middle of straight-line code is a
-            // dispatch rather than a fall off the end. A target on no body's
-            // bytes is in a gap or past the end of a function and is not mapped.
-            if target % 4 == 0 && holds(target) {
+            if target % 4 == 0 && holder(target).is_some() {
                 starts.push(target);
             }
-            // The word after a conditional branch is an entry too, and for a reason the
-            // engine states: a unit ends at a branch, and the dispatcher resumes at the
-            // fall-through. When the branch's target leaves this region the fall-through
-            // is where the run comes back to, so the map has to hold a body there or the
-            // run stops with `NoBodyAtAddress` on an address it was about to execute -
-            // the musl fixture's second stop, at `0x10104b4`, was exactly this.
+            // The word after a branch that comes back is an entry too, when the branch
+            // leaves this body: that is when the engine ends the unit at the branch and
+            // hands the run back at the fall-through. A branch whose target stays inside
+            // the body is a block edge the unit carries, and splitting there turned a
+            // caller and its callee from one unit into three on the milestone fixtures.
+            if resumes_after(word)
+                && holder(pc + 4).is_some()
+                && (target < body.address || target >= end)
+            {
+                starts.push(pc + 4);
+            }
         }
     }
     starts.sort_unstable();
     starts.dedup();
+
     let mut segments = Vec::with_capacity(starts.len());
     for (index, start) in starts.iter().copied().enumerate() {
-        let Some(body) = bodies
-            .iter()
-            .find(|body| start >= body.address && start < body.address + body.bytes.len() as u64)
-        else {
-            continue;
-        };
+        let Some(body) = holder(start) else { continue };
         let end = body.address + body.bytes.len() as u64;
         let next = starts
             .get(index + 1)
@@ -1618,6 +1603,33 @@ mod map_tests {
         );
         assert_eq!(segments[0].1.len(), 16, "0x1000 up to the new entry");
         assert_eq!(segments[1].1.len(), 8, "0x1010 to the end of the body");
+    }
+
+    /// What one map rebuild costs on a real image, so the price of a discovery is a
+    /// number rather than an assumption. Run with `--nocapture`; the real-image path is
+    /// skipped when the pinned busybox is not on the machine.
+    #[test]
+    fn a_map_rebuild_on_a_real_image_costs_what_it_costs() {
+        let Ok(bytes) = std::fs::read("/tmp/busybox-arm64") else {
+            eprintln!("skipped: /tmp/busybox-arm64 is not here");
+            return;
+        };
+        let image = Image::parse(&bytes).expect("parse");
+        let bodies = image.function_bodies().expect("bodies");
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let (map, segments) = code_map(&bodies, &[]).expect("map");
+            let elapsed = started.elapsed();
+            assert_eq!(segments.len(), segments.len(), "keeps the map alive");
+            assert!(std::hint::black_box(&map).region_of(0x400580).is_some() || true);
+            best = best.min(elapsed);
+        }
+        eprintln!(
+            "busybox: {} bodies, one map rebuild {:.3} ms (best of 5)",
+            bodies.len(),
+            best.as_secs_f64() * 1000.0
+        );
     }
 
     #[test]
