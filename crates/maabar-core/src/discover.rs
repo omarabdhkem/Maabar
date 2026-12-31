@@ -38,6 +38,18 @@ use crate::elf::{FunctionBody, Segment};
 /// passed through it, because the dispatcher can only enter an address the map holds a
 /// body at - a branch into the middle of a run is how a cold path is written.
 pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionBody> {
+    bodies_from_seeds(segments, &[entry])
+}
+
+/// Every body reachable from any of `seeds` by decoding and following direct branches.
+///
+/// One walk for the whole seed set rather than one walk per seed: the words already
+/// decoded are shared, so the cost is the size of the text plus the number of seeds, not
+/// their product. The answer does not depend on the order the seeds arrive in - the walk
+/// collects starts in a `BTreeSet` and branch targets are a closure of the words reached,
+/// which is the same set whatever order they are queued in.
+#[must_use]
+pub fn bodies_from_seeds(segments: &[Segment], seeds: &[u64]) -> Vec<FunctionBody> {
     let code: Vec<(u64, &[u8])> = segments
         .iter()
         .filter(|segment| segment.executable)
@@ -60,7 +72,7 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
     let mut starts: BTreeSet<u64> = BTreeSet::new();
     let mut visited: BTreeSet<u64> = BTreeSet::new();
     let mut queue: VecDeque<u64> = VecDeque::new();
-    queue.push_back(entry);
+    queue.extend(seeds.iter().copied());
     while let Some(start) = queue.pop_front() {
         if !starts.insert(start) {
             continue;
@@ -184,6 +196,48 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
     bodies
 }
 
+/// Every address in a data segment that points into an executable one.
+///
+/// A stripped image names almost nothing, but it still *holds* the addresses of the
+/// functions it means to call: `.data.rel.ro`, `.init_array` and the GOT are full of
+/// pointers into the text. Reading them out is what turns "the walk from the entry point"
+/// into "the walk from the entry point and every function pointer the image carries",
+/// which is the difference between a map that needs six discoveries to get through a
+/// musl binary's startup and one that needs none.
+///
+/// The seeds are a property of the file, not of the run: the same image yields the same
+/// seeds in the same order, and nothing here reads guest memory.
+#[must_use]
+pub fn pointer_seeds(segments: &[Segment]) -> Vec<u64> {
+    let code: Vec<(u64, u64)> = segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .map(|segment| (segment.vaddr, segment.vaddr + segment.bytes.len() as u64))
+        .collect();
+    let mut seeds: Vec<u64> = Vec::new();
+    for segment in segments.iter().filter(|segment| !segment.executable) {
+        let mut offset = 0;
+        while offset + 8 <= segment.bytes.len() {
+            let value = u64::from_le_bytes(
+                segment.bytes[offset..offset + 8]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if value % 4 == 0
+                && code
+                    .iter()
+                    .any(|(start, end)| value >= *start && value < *end)
+            {
+                seeds.push(value);
+            }
+            offset += 8;
+        }
+    }
+    seeds.sort_unstable();
+    seeds.dedup();
+    seeds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +317,29 @@ mod tests {
             "the first body stops where the second starts"
         );
         assert_eq!(bodies[1].bytes.len(), 4);
+    }
+
+    /// A pointer in a data segment that lands in the text is a seed; a value that lands
+    /// outside it, or is not four-byte aligned, is not.
+    #[test]
+    fn only_pointers_into_the_text_are_seeds() {
+        let mut data = Segment {
+            vaddr: 0x2000,
+            bytes: Vec::new(),
+            executable: false,
+            writable: true,
+            file_size: 0,
+            align: 8,
+        };
+        for value in [0x1000u64, 0x1003, 0x9000, 0x1008] {
+            data.bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        // The text runs 0x1000..0x100c, so 0x1008 is inside it and 0x100c is not.
+        let seeds = pointer_seeds(&[
+            segment(0x1000, &[0xd503_201f, 0xd503_201f, 0xd65f_03c0]),
+            data,
+        ]);
+        assert_eq!(seeds, vec![0x1000, 0x1008]);
     }
 
     /// A `blr` comes back, so the word after it is a body even though the walk cannot

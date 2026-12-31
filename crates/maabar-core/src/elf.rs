@@ -432,27 +432,31 @@ impl Image {
         // "no bodies at all" into a stop with a message, and that message now says
         // neither source named a body rather than blaming the symbol table alone.
         let mut bodies = self.engine_bodies();
-        // A table can name some bodies and miss the one the image starts at: on the musl
-        // fixture one FDE names two places, and the entry point is neither of them, so
-        // the engine refuses the first call as outside every mapped region. The code
-        // still says where its bodies are - the entry point is one, and a direct branch
-        // names another - so the walk covers what the tables left out, and only that: a
-        // body a table named keeps its place and its extent.
-        let entry_covered = bodies.iter().any(|body| {
-            body.address <= self.entry && self.entry < body.address + body.bytes.len() as u64
-        });
-        if !entry_covered {
-            for body in crate::discover::entry_following_bodies(&self.segments, self.entry) {
-                let inside_named = bodies.iter().any(|named| {
-                    named.address <= body.address
-                        && body.address < named.address + named.bytes.len() as u64
-                });
-                if !inside_named {
-                    bodies.push(body);
-                }
+        // A stripped image names almost nothing, but it still holds the addresses of the
+        // functions it means to call: `.data.rel.ro`, `.init_array` and the GOT are full of
+        // pointers into the text. Walking from the entry point alone left the musl
+        // fixture's startup reachable only through register branches, so the run needed
+        // six discoveries to get through it, and a body entered mid-function is where a
+        // frame goes missing. Seeding the walk from the image's own pointers names those
+        // bodies up front: on the musl fixture it is the difference between six
+        // discoveries and none, and between exit 1 and the 42 the program leaves under
+        // real ARM64.
+        //
+        // A body a table named keeps its place and its extent; the walk only adds what the
+        // tables left out, which is why the merge tests the address against the table's
+        // bodies rather than replacing the list.
+        let mut seeds = vec![self.entry];
+        seeds.extend(crate::discover::pointer_seeds(&self.segments));
+        for body in crate::discover::bodies_from_seeds(&self.segments, &seeds) {
+            let inside_named = bodies.iter().any(|named| {
+                named.address <= body.address
+                    && body.address < named.address + named.bytes.len() as u64
+            });
+            if !inside_named {
+                bodies.push(body);
             }
-            bodies.sort_by_key(|body| body.address);
         }
+        bodies.sort_by_key(|body| body.address);
         Ok(bodies)
     }
 

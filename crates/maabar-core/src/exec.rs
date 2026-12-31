@@ -1841,20 +1841,21 @@ mod map_tests {
     /// more translations - but the program's own result may not. Asserting the counts would
     /// turn this into a test of how many rebuilds happened, which is exactly what it must
     /// not be.
+    ///
+    /// The tight bound here is four, and four is the number to keep: once the walk starts
+    /// from the entry point and the pointers the image carries, this fixture enters four
+    /// bodies the map does not already hold. It needed six before the pointer seeds were in
+    /// the walk, and six was not enough to reach the program's own end - the run exited 1
+    /// instead of 42. The bound below the fixture's number must still stop the run; that
+    /// assertion is what keeps this test able to fail, and it is checked first.
     #[test]
     fn the_discovery_bound_does_not_change_what_the_program_does() {
         let bytes = corpus("hello-nosym");
         let image = Image::parse(&bytes).expect("the fixture parses");
 
-        // Six is what this fixture needs: a seventh discovery would stop it.
-        DISCOVERY_LIMIT.with(|limit| limit.set(6));
-        let tight = run_image(&image, None, [0; 6]);
-        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
-        let loose = run_image(&image, None, [0; 6]);
-
         // The bound has to be live, or the comparison below proves nothing: one below
         // what this fixture needs must stop the run and name the bound.
-        DISCOVERY_LIMIT.with(|limit| limit.set(5));
+        DISCOVERY_LIMIT.with(|limit| limit.set(3));
         let below = run_image(&image, None, [0; 6]);
         DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
         assert!(
@@ -1862,10 +1863,13 @@ mod map_tests {
             "a bound below what the fixture needs stops the run: {below:?}"
         );
 
-        let (tight, loose) = (
-            tight.expect("the tight run ends"),
-            loose.expect("the loose run ends"),
-        );
+        DISCOVERY_LIMIT.with(|limit| limit.set(4));
+        let tight = run_image(&image, None, [0; 6]);
+        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
+        let loose = run_image(&image, None, [0; 6]);
+
+        let tight = tight.expect("the tight run ends");
+        let loose = loose.expect("the loose run ends");
         assert_eq!(
             tight.stdout, loose.stdout,
             "the same program prints the same bytes"
