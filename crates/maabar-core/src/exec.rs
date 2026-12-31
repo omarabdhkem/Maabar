@@ -62,6 +62,27 @@ pub const MAX_SYSCALLS: usize = 100_000;
 /// construction and the refusal says so rather than looking like a property of the program.
 pub const MAX_DISCOVERIES: usize = 32;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`MAX_DISCOVERIES`].
+    ///
+    /// The equivalence test has to run the same program twice with the bound at a value
+    /// that binds and one that does not, and the shipped constant cannot express that. It
+    /// is a thread local rather than a parameter so the run's public signatures stay as
+    /// they are; nothing outside a test can reach it.
+    static DISCOVERY_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_DISCOVERIES) };
+}
+
+/// The bound this run applies to discoveries.
+fn discovery_limit() -> usize {
+    #[cfg(test)]
+    let limit = DISCOVERY_LIMIT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let limit = MAX_DISCOVERIES;
+    limit
+}
+
 /// How a run left the translated code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
@@ -706,7 +727,7 @@ fn discover_body(
     if !discovered.insert(address) {
         return Err(MaabarError::DiscoveryRepeated { address });
     }
-    if discovered.len() > MAX_DISCOVERIES {
+    if discovered.len() > discovery_limit() {
         return Err(MaabarError::DiscoveryBound {
             count: discovered.len(),
             address,
@@ -1803,6 +1824,83 @@ mod map_tests {
         );
         assert_eq!(segments[0].1.len(), 16, "0x1000 up to the new entry");
         assert_eq!(segments[1].1.len(), 8, "0x1010 to the end of the body");
+    }
+
+    fn corpus(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../guest/corpus")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    /// The bound decides when a run gives up, not what it computes.
+    ///
+    /// A run that hits the bound stops; a run that does not must end in the same state as
+    /// one that never came close. The counts may differ - a discovery rebuilds the map and
+    /// the fresh runtime starts with an empty translation cache, so more discoveries means
+    /// more translations - but the program's own result may not. Asserting the counts would
+    /// turn this into a test of how many rebuilds happened, which is exactly what it must
+    /// not be.
+    #[test]
+    fn the_discovery_bound_does_not_change_what_the_program_does() {
+        let bytes = corpus("hello-nosym");
+        let image = Image::parse(&bytes).expect("the fixture parses");
+
+        // Six is what this fixture needs: a seventh discovery would stop it.
+        DISCOVERY_LIMIT.with(|limit| limit.set(6));
+        let tight = run_image(&image, None, [0; 6]);
+        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
+        let loose = run_image(&image, None, [0; 6]);
+
+        // The bound has to be live, or the comparison below proves nothing: one below
+        // what this fixture needs must stop the run and name the bound.
+        DISCOVERY_LIMIT.with(|limit| limit.set(5));
+        let below = run_image(&image, None, [0; 6]);
+        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
+        assert!(
+            matches!(below, Err(MaabarError::DiscoveryBound { .. })),
+            "a bound below what the fixture needs stops the run: {below:?}"
+        );
+
+        let (tight, loose) = (
+            tight.expect("the tight run ends"),
+            loose.expect("the loose run ends"),
+        );
+        assert_eq!(
+            tight.stdout, loose.stdout,
+            "the same program prints the same bytes"
+        );
+        assert_eq!(tight.exit, loose.exit, "and leaves the same status");
+        assert_eq!(
+            tight.state.registers, loose.state.registers,
+            "and the same registers"
+        );
+        let numbers = |run: &Run| {
+            run.syscall_log
+                .iter()
+                .map(|call| call.number)
+                .collect::<Vec<u64>>()
+        };
+        assert_eq!(
+            numbers(&tight),
+            numbers(&loose),
+            "and asks for the same calls"
+        );
+    }
+
+    /// Two runs of the same image discover the same bodies in the same order, so a refusal
+    /// that names an address reproduces tomorrow. Nothing in the walk or the discovery
+    /// queue iterates a hash map or a hash set.
+    #[test]
+    fn discovery_is_deterministic() {
+        let bytes = corpus("hello-nosym");
+        let image = Image::parse(&bytes).expect("the fixture parses");
+        let first = run_image(&image, None, [0; 6]).expect("the first run ends");
+        let second = run_image(&image, None, [0; 6]).expect("the second run ends");
+        assert_eq!(first.translations, second.translations);
+        assert_eq!(first.stdout, second.stdout);
+        assert_eq!(first.exit, second.exit);
+        assert_eq!(first.state.registers, second.state.registers);
     }
 
     /// What one map rebuild costs on a real image, so the price of a discovery is a
