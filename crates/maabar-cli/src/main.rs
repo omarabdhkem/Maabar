@@ -544,6 +544,21 @@ fn main() -> ExitCode {
         (None, Some(address)) => format!("0x{address:x}"),
         (None, None) => "none".to_owned(),
     };
+    // Why the run ended, in one line and in the emulator's own words: an exit
+    // status, a fault, or neither - which means the engine's call returned
+    // without either, and that is a different fact from a clean exit. The
+    // program counter is printed with it because "returned" from where is the
+    // first question the answer raises.
+    let reason = match (run.exit, run.fault) {
+        (Some(_), _) => "exit",
+        (None, Fault::None) => "returned",
+        (None, _) => "fault",
+    };
+    // The link register at the end is the closest thing to a return address the
+    // context carries: the engine's call returns when a unit returns, and where
+    // it returned to is the question "returned" raises. A zero here is a return
+    // to an address nothing is mapped at, which a kernel would fault on.
+    eprintln!("ended lr=0x{:x} reason={reason}", run.state.registers[30]);
     eprintln!(
         "summary {ended} engine={} fault_address={fault_address} steps={} translations={} entries={} syscalls={} out_bytes={} err_bytes={}",
         translation_core::ENGINE_COMMIT,
