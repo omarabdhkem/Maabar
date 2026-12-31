@@ -336,14 +336,21 @@ fn main() -> ExitCode {
     // The guest's bytes go to the host's own streams and nothing else does, so
     // `maabar image > out` gives exactly what the guest wrote. Everything the
     // emulator says about the run goes to stderr.
+    //
+    // `--guest-output` writes the same bytes again after the summary instead,
+    // and the two must not both run: a run that passed the flag wrote the
+    // guest's `hi` twice, once here and once below, and the summary beside it
+    // counted three bytes. One writer, chosen by the flag.
     use std::io::Write as _;
-    if !run.stdout.is_empty() {
-        let _ = std::io::stdout().write_all(&run.stdout);
-        let _ = std::io::stdout().flush();
-    }
-    if !run.stderr.is_empty() {
-        let _ = std::io::stderr().write_all(&run.stderr);
-        let _ = std::io::stderr().flush();
+    if !guest_output {
+        if !run.stdout.is_empty() {
+            let _ = std::io::stdout().write_all(&run.stdout);
+            let _ = std::io::stdout().flush();
+        }
+        if !run.stderr.is_empty() {
+            let _ = std::io::stderr().write_all(&run.stderr);
+            let _ = std::io::stderr().flush();
+        }
     }
     // What the run has to say about itself, on the emulator's stream rather than the
     // guest's: a capability it was not granted and a call refused because of it. A
