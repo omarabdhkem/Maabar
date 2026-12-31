@@ -148,6 +148,29 @@ pub enum MaabarError {
         address: u64,
     },
 
+    /// A run asked for more discovered bodies than the emulator allows.
+    #[error(
+        "the guest stopped at {count} addresses that no body covers, which is the emulator's \
+         limit on discovery: past this many the map is order-dependent, so a later run may \
+         discover a different set and stop somewhere else"
+    )]
+    DiscoveryBound {
+        /// How many discoveries the run asked for.
+        count: usize,
+        /// The address of the last one.
+        address: u64,
+    },
+
+    /// A run asked twice for the same discovered body.
+    #[error(
+        "the guest stopped again at 0x{address:x}, which this run has already discovered a \
+         body at: the address is a refusal, not a gap, and discovering it again would loop"
+    )]
+    DiscoveryRepeated {
+        /// Guest address of the refusal.
+        address: u64,
+    },
+
     /// A run answered more supervisor calls than the emulator allows.
     #[error("the guest made more than {count} supervisor calls, which is the emulator's limit")]
     TooManySyscalls {

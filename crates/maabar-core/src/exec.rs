@@ -54,6 +54,14 @@ pub const HALT_FAULT: u64 = 6;
 /// by a count, and the run fails when it is reached rather than hanging.
 pub const MAX_SYSCALLS: usize = 100_000;
 
+/// How many bodies one run may discover at a refusal site.
+///
+/// A discovery costs a map rebuild - measured at 176 ms on the pinned busybox, which is
+/// the number in `docs/MILESTONE-18.md` - so the bound is what keeps a guest that branches
+/// into garbage from paying it without end. Past this many, the map is order-dependent by
+/// construction and the refusal says so rather than looking like a property of the program.
+pub const MAX_DISCOVERIES: usize = 32;
+
 /// How a run left the translated code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
@@ -546,7 +554,7 @@ fn run_one_image(
     process: &mut syscall::Process,
     exec: Option<&ExecRequest>,
 ) -> Result<Step, MaabarError> {
-    let bodies = image.function_bodies()?;
+    let mut bodies = image.function_bodies()?;
     if bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
     }
@@ -578,7 +586,7 @@ fn run_one_image(
         None => AddressSpace::from_image(image)?,
     };
     let arguments = if exec.is_some() { [0u64; 6] } else { arguments };
-    let (map, segments) = code_map(&bodies, slots)?;
+    let (map, mut segments) = code_map(&bodies, slots)?;
     let mut runtime = TranslationRuntime::new(map);
     if let Some(capacity) = trace {
         runtime.enable_trace(capacity);
@@ -603,7 +611,7 @@ fn run_one_image(
     process.reset_for_image(image_end, mapping_top);
     run_loop(
         image,
-        &bodies,
+        &mut bodies,
         entry,
         entry_address,
         arguments,
@@ -616,7 +624,7 @@ fn run_one_image(
         thread_pointer,
         diverge,
         peeks,
-        &segments,
+        &mut segments,
         slots,
         trace,
         watched_register,
@@ -638,9 +646,106 @@ fn run_one_image(
 ///
 /// As [`run_image`].
 #[allow(clippy::too_many_arguments)]
+/// The address an engine refusal names as missing, when it names one.
+///
+/// These are the three ways the engine says "I cannot enter that": the address is outside
+/// every region, inside a region where no body starts, or the target of a branch it could
+/// not resolve against the map. All three name the address, which is what makes them a
+/// refusal site rather than a wall.
+fn discoverable_target(error: &TranslationError) -> Option<u64> {
+    match error {
+        TranslationError::CallTargetOutsideImage { target }
+        | TranslationError::NoBodyAtAddress { target } => Some(*target),
+        // This one carries a signed address, because a branch displacement can land
+        // before zero. A negative target is not an address to discover.
+        TranslationError::InvalidBranchTarget { target } => u64::try_from(*target).ok(),
+        _ => None,
+    }
+}
+
+/// Discover the body at an address the run was handed and that no body covers.
+///
+/// # The invariant
+///
+/// The code map was read-only during a run until this existed; now the refusal path writes
+/// it. The rules are deliberately narrow:
+///
+/// - **The run owns the map.** No other thread, no other process, no other part of this
+///   crate may add a body. A forked child gets its own map when it is built, not one that
+///   grows under it.
+/// - **Only the refusal path adds a body.** A discovery happens where the run has stopped
+///   and cannot continue: the address is one the run was about to execute and the map has
+///   nothing there. Nothing discovers speculatively.
+/// - **The addition happens between units, never inside a translation.** A refusal is
+///   already the boundary where the engine has returned: there is no translation in flight
+///   while the map changes, so a guest `svc` that comes back to an address the map lacks is
+///   the ordinary case, not a reentrant one.
+/// - **An address is discovered at most once.** The second stop at the same address is a
+///   refusal that names it, not another discovery.
+/// - **A run may discover [`MAX_DISCOVERIES`] bodies.** Past that the map is
+///   order-dependent by construction, and the refusal says so.
+///
+/// A discovery rebuilds the map and constructs a fresh runtime, because the runtime owns
+/// its map by value and `CodeMap::insert` needs `&mut self`: growing the map under a live
+/// runtime would be an engine change. The fresh runtime derives nothing from the map, but
+/// it starts with an empty translation cache, so a discovery re-translates what the run had
+/// already executed. That is the price, not a behaviour change.
+#[allow(clippy::too_many_arguments)]
+fn discover_body(
+    address: u64,
+    image: &Image,
+    bodies: &mut Vec<FunctionBody>,
+    segments: &mut Vec<Segment>,
+    slots: &[(u64, u64)],
+    runtime: &mut TranslationRuntime,
+    discovered: &mut std::collections::BTreeSet<u64>,
+    trace: Option<usize>,
+    watched_register: Option<u8>,
+    diverge: bool,
+) -> Result<(), MaabarError> {
+    if !discovered.insert(address) {
+        return Err(MaabarError::DiscoveryRepeated { address });
+    }
+    if discovered.len() > MAX_DISCOVERIES {
+        return Err(MaabarError::DiscoveryBound {
+            count: discovered.len(),
+            address,
+        });
+    }
+    // The walk from this address: the body starts here, and a direct branch names another.
+    let found = crate::discover::entry_following_bodies(&image.segments, address);
+    if found.is_empty() {
+        return Err(MaabarError::CannotResume { address });
+    }
+    for body in found {
+        if !bodies.iter().any(|known| known.address == body.address) {
+            bodies.push(body);
+        }
+    }
+    bodies.sort_by_key(|body| body.address);
+    if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+        eprintln!(
+            "discovery: body at {address:#x}, {} bodies now, {} discovered",
+            bodies.len(),
+            discovered.len()
+        );
+    }
+    let (map, fresh) = code_map(bodies, slots)?;
+    *segments = fresh;
+    *runtime = TranslationRuntime::new(map);
+    if let Some(capacity) = trace {
+        runtime.enable_trace(capacity);
+    }
+    runtime.watch_register(watched_register);
+    if diverge {
+        runtime.arm_snapshots();
+    }
+    Ok(())
+}
+
 fn run_loop(
     image: &Image,
-    bodies: &[FunctionBody],
+    bodies: &mut Vec<FunctionBody>,
     entry: String,
     entry_address: u64,
     arguments: [u64; 6],
@@ -653,7 +758,7 @@ fn run_loop(
     thread_pointer: u64,
     diverge: bool,
     peeks: &[u64],
-    segments: &[Segment],
+    segments: &mut Vec<Segment>,
     slots: &[(u64, u64)],
     trace: Option<usize>,
     watched_register: Option<u8>,
@@ -683,6 +788,11 @@ fn run_loop(
     let mut exec_request = None;
     let mut guest_fault = None;
     let mut chain_exit = None;
+    // The addresses this run has discovered a body at. It lives with the loop's other
+    // state because the invariant is about the run: an address is discovered once, and a
+    // run that has discovered `MAX_DISCOVERIES` of them stops rather than paying another
+    // map rebuild.
+    let mut discovered: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let fault = loop {
         // The state the call is entered with, kept because the replay that
         // identifies which of several identical exception words ran has to start
@@ -697,7 +807,20 @@ fn run_loop(
         // and the chain would end as if the process had finished.
         engine_entries += 1;
         let sp_before = context.sp;
-        if syscalls == 0 {
+        // The first entry is the process's own and is a chain root; every later one
+        // continues a chain, whether it continues after a supervisor call or after a
+        // discovered body. Keying this on the syscall count was wrong the moment
+        // discovery existed: a discovery before the first syscall re-entered as a root,
+        // which zeroes `X30`, so the callee returned to zero and the chain ended with
+        // whatever the last call left in `X0` - the musl fixture printed its line and
+        // exited 1 instead of 42.
+        if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+            eprintln!(
+                "entry {engine_entries} at {entry_point:#x} (syscalls {syscalls}, x30 {:#x})",
+                context.registers[30]
+            );
+        }
+        if engine_entries == 1 {
             runtime.call(entry_point, &mut context);
         } else {
             runtime.resume(entry_point, &mut context);
@@ -774,8 +897,24 @@ fn run_loop(
                         // not a body start. Asking the function list refused a resume the
                         // map could serve, which is how the musl fixture stopped at the
                         // instruction after the call at 0x1010888.
+                        // The map holds an entry at every address the run can be handed
+                        // back to - except one only the runtime knows, like the return
+                        // address of a call the static walk never took. That is what
+                        // discovery is for: the run names the address it is missing, so the
+                        // loader finds that one body now instead of predicting it.
                         if !segments.iter().any(|(start, _)| *start == resume) {
-                            return Err(MaabarError::CannotResume { address });
+                            discover_body(
+                                resume,
+                                image,
+                                bodies,
+                                segments,
+                                slots,
+                                runtime,
+                                &mut discovered,
+                                trace,
+                                watched_register,
+                                diverge,
+                            )?;
                         }
                         if syscalls >= MAX_SYSCALLS {
                             return Err(MaabarError::TooManySyscalls { count: syscalls });
@@ -810,8 +949,24 @@ fn run_loop(
                         // not a body start. Asking the function list refused a resume the
                         // map could serve, which is how the musl fixture stopped at the
                         // instruction after the call at 0x1010888.
+                        // The map holds an entry at every address the run can be handed
+                        // back to - except one only the runtime knows, like the return
+                        // address of a call the static walk never took. That is what
+                        // discovery is for: the run names the address it is missing, so the
+                        // loader finds that one body now instead of predicting it.
                         if !segments.iter().any(|(start, _)| *start == resume) {
-                            return Err(MaabarError::CannotResume { address });
+                            discover_body(
+                                resume,
+                                image,
+                                bodies,
+                                segments,
+                                slots,
+                                runtime,
+                                &mut discovered,
+                                trace,
+                                watched_register,
+                                diverge,
+                            )?;
                         }
                         let pid = 2 + process.children().len() as u64;
                         let mut child_process = process.forked();
@@ -974,6 +1129,36 @@ fn run_loop(
                 let error = runtime
                     .refusal()
                     .unwrap_or(TranslationError::CallTargetOutsideImage { target: 0 });
+                // The engine names the address it could not enter. That is the same
+                // refusal site the two `CannotResume` checks are, one layer down: the run
+                // is stopped, the address is known, and the body at it is one walk away.
+                // Discovering it here and resuming is what turns a wall into a stop that
+                // moves, and the guards are the same ones - an address once, a bound per
+                // run - because the map this rebuilds is the map those checks read.
+                if let Some(target) = discoverable_target(&error) {
+                    match discover_body(
+                        target,
+                        image,
+                        bodies,
+                        segments,
+                        slots,
+                        runtime,
+                        &mut discovered,
+                        trace,
+                        watched_register,
+                        diverge,
+                    ) {
+                        Ok(()) => {
+                            entry_point = target;
+                            continue;
+                        }
+                        Err(
+                            refusal @ (MaabarError::DiscoveryBound { .. }
+                            | MaabarError::DiscoveryRepeated { .. }),
+                        ) => return Err(refusal),
+                        Err(_) => {}
+                    }
+                }
                 return Err(match &error {
                     TranslationError::UnsupportedInstruction { .. }
                     | TranslationError::UnsupportedRegister { .. }
@@ -1608,6 +1793,34 @@ mod map_tests {
     /// What one map rebuild costs on a real image, so the price of a discovery is a
     /// number rather than an assumption. Run with `--nocapture`; the real-image path is
     /// skipped when the pinned busybox is not on the machine.
+    /// The three engine refusals that name an address are refusal sites; everything else
+    /// is a wall. This is the list the discovery path is allowed to act on.
+    #[test]
+    fn only_a_refusal_that_names_an_address_is_a_discovery_site() {
+        assert_eq!(
+            discoverable_target(&TranslationError::CallTargetOutsideImage { target: 0x1000 }),
+            Some(0x1000)
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::NoBodyAtAddress { target: 0x2000 }),
+            Some(0x2000)
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::InvalidBranchTarget { target: 0x3000 }),
+            Some(0x3000)
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::InvalidBranchTarget { target: -4 }),
+            None,
+            "a branch before zero is not an address to discover"
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::UnsupportedInstruction { word: 0, offset: 0 }),
+            None,
+            "an unsupported word is a refusal about the code, not about where it is"
+        );
+    }
+
     #[test]
     fn a_map_rebuild_on_a_real_image_costs_what_it_costs() {
         let Ok(bytes) = std::fs::read("/tmp/busybox-arm64") else {

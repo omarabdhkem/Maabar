@@ -300,3 +300,34 @@ no index, no counter - but it starts with an empty translation cache, so every d
 re-translates the bodies the run had already executed. That is why the equivalence test
 below asserts the final state rather than the translation count: a different count is the
 expected price, a different result is a bug.
+
+## Lazy discovery at the refusal site
+
+The static walk gets a binary started; this gets it finished. When the run stops at an
+address the map cannot enter, the run names that address - `CannotResume` from Maabar's own
+resume check, or `CallTargetOutsideImage` / `NoBodyAtAddress` / `InvalidBranchTarget` from
+the engine - and the loader discovers the one body there instead of trying to predict it.
+
+Measured on `guest/corpus/hello-nosym` at this head: **eight discoveries, and the program
+runs to its end and prints `hello from arm64`**. It exits 1 rather than 42, which is the
+next defect: the value on the exit path is not `main`'s return, so the chain across a
+discovered body is not yet the chain the program had.
+
+The invariant, also written in the module header beside the code:
+
+- the map is owned by the run; no other part of the crate may add a body;
+- only the refusal path adds one - nothing discovers speculatively;
+- the addition happens between units, never inside a translation, because a refusal is
+  already the boundary where the engine has returned;
+- an address is discovered at most once, and a second stop at it is a refusal that names
+  it rather than another discovery;
+- a run may discover `MAX_DISCOVERIES` (32) bodies, and past that the refusal says the map
+  is order-dependent by construction.
+
+A discovery rebuilds the map and constructs a fresh runtime, because the runtime owns its
+map by value and `CodeMap::insert` needs `&mut self`. That costs 176 ms on the pinned
+busybox and re-translates what the run had already executed, which is why the bound exists.
+
+Still to do, in order: the equivalence test (the same guest with the bound at 1 and at a
+bound that never binds must end in the same registers, memory and status - the counts may
+differ, the result may not), and the reentrancy test written before its guard.

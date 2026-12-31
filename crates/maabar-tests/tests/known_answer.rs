@@ -44,7 +44,7 @@ fn hello_from_arm64_pie() {
 }
 
 #[test]
-#[ignore = "musl: the static walk plus the pin-4 FDE trim reaches 0x1010908 and stops at CannotResume - lazy discovery at the refusal site is the next step"]
+#[ignore = "musl: discovery reaches the end of the program - it prints `hello from arm64` - but it exits 1 instead of 42, so the value on the exit path is not main's return: the chain across a discovered body needs reading"]
 fn hello_from_arm64_without_symbols() {
     assert_hello("hello-nosym");
 }
