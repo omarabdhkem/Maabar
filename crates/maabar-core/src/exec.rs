@@ -1213,8 +1213,18 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
             // is where the run comes back to, so the map has to hold a body there or the
             // run stops with `NoBodyAtAddress` on an address it was about to execute -
             // the musl fixture's second stop, at `0x10104b4`, was exactly this.
+            // Only when the branch's target leaves this body: that is when the engine
+            // ends the unit at the branch and hands the run back at the fall-through.
+            // A conditional branch whose target is inside the body is a block edge the
+            // unit carries, and splitting there would turn one unit into three for a
+            // caller and its callee (measured on the milestone fixtures).
             if resumes_after(word) && holds(pc + 4) {
-                starts.push(pc + 4);
+                let leaves = branch_target(word, pc).is_none_or(|target| {
+                    target < body.address || target >= body.address + body.bytes.len() as u64
+                });
+                if leaves {
+                    starts.push(pc + 4);
+                }
             }
             let Some(target) = branch_target(word, pc) else {
                 continue;
@@ -1270,9 +1280,11 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
 
 /// Whether control comes back to the word after this one, so that word is an entry.
 ///
-/// `b` leaves and never comes back. A conditional branch resumes at its fall-through. A
-/// call resumes there too, after the callee returns, and the engine hands the run back at
-/// that address rather than inside a unit. A `ret` or a register branch names no
+/// `b` leaves and never comes back. A conditional branch resumes at its fall-through, and
+/// so does a call, once its callee returns. Whether that matters is decided by the caller
+/// of this function: a branch whose target stays inside the body is a block edge the unit
+/// carries, and only a branch that leaves the body makes the engine end the unit there and
+/// hand the run back at the fall-through. A `ret` or a register branch names no
 /// fall-through at all: the address it returns to is not in the code.
 fn resumes_after(word: u32) -> bool {
     word & 0xff00_0010 == 0x5400_0000       // b.cond
@@ -1609,6 +1621,20 @@ mod map_tests {
     }
 
     #[test]
+    fn a_conditional_branch_that_leaves_the_body_makes_its_fall_through_an_entry() {
+        // The musl fixture's shape: a `cbz` whose target is the body's last word, so the
+        // branch leaves the region and the engine hands the run back at the fall-through.
+        let bodies = [body(0x10104b0, &[0xb400_0082, NOP, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        let starts: Vec<u64> = segments.iter().map(|(address, _)| *address).collect();
+        assert_eq!(
+            starts,
+            vec![0x10104b0, 0x10104b4],
+            "the branch's target is past the body, so the fall-through is where the run resumes"
+        );
+    }
+
+    #[test]
     fn a_target_in_the_middle_of_straight_line_code_is_an_entry_too() {
         // Both ends of a conditional branch are entries. The target is one because a
         // branch names it; the word after it is one because the engine ends a unit at
@@ -1622,11 +1648,11 @@ mod map_tests {
                 .iter()
                 .map(|(address, _)| *address)
                 .collect::<Vec<_>>(),
-            vec![0x1000, 0x1004, 0x1008]
+            vec![0x1000, 0x1008],
+            "the target is inside the body, so the unit carries the fall-through itself"
         );
-        assert_eq!(segments[0].1.len(), 4, "the branch alone");
-        assert_eq!(segments[1].1.len(), 4, "the fall-through to the target");
-        assert_eq!(segments[2].1.len(), 8, "0x1008 to the end of the body");
+        assert_eq!(segments[0].1.len(), 8, "0x1000 up to the new entry");
+        assert_eq!(segments[1].1.len(), 8, "0x1008 to the end of the body");
     }
 
     #[test]

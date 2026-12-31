@@ -1169,3 +1169,23 @@ one named above.
 Bodies are finer than the image's symbol table - one per function, cut again after every call and
 every exception - because the engine enters only an address the code map names as a body. A branch
 into the middle of a body is the engine's to carry, and it does: see the fixtures above.
+
+## Engine pin: maabar-pin-4
+
+`Cargo.toml` pins `tag = "maabar-pin-4"`, the annotated tag `eda52095f19ac946dc479a91b7fd6638f2132a96`
+over commit `a4f2dbb88644fb210d68d4be309b1adabb5deccc`. It carries `UDF`-as-trap (#347,
+`f8eda6d`) and the zero-word FDE trim (#346, `caecee43`).
+
+What that changed, measured at this head:
+
+- `hello-etexec` and `hello-pie` both print `hello from arm64` and exit 42. They used to stop
+  in `__set_thread_area` on the word `0x00000000` at `+12` - an FDE extent that ran into
+  alignment padding, which now decodes as `UDF` and traps instead of refusing the body.
+- `hello-nosym` stops at `CannotResume { address: 0x1010908 }`. The static walk gets it
+  eight instructions past the call at `0x1010888`; what it needs there is the address only
+  the runtime knows, which is the case lazy discovery at the refusal site exists for.
+- Two fixture tests moved with the pin, both with the reason written beside them: the
+  unreached-body translation count is 8 rather than 4 (a body is now split at a conditional
+  branch's fall-through when the target leaves it, so each reached target is two units), and
+  the refused-word fixture is ignored because its word is `UDF #0`, which is no longer
+  refused.

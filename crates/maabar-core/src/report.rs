@@ -45,6 +45,10 @@ impl Exception {
             ExceptionKind::SupervisorCall => "svc",
             ExceptionKind::Breakpoint => "brk",
             ExceptionKind::Halt => "hlt",
+            // `UDF #imm`: the permanently-undefined encoding, which the engine surfaces
+            // as an exception rather than refusing the word. A body whose extent carries
+            // alignment padding ends in these, and the trap belongs to execution.
+            ExceptionKind::Undefined => "udf",
         }
     }
 
@@ -55,6 +59,9 @@ impl Exception {
             ExceptionKind::SupervisorCall => 0xd400_0001u32,
             ExceptionKind::Breakpoint => 0xd420_0000,
             ExceptionKind::Halt => 0xd440_0000,
+            // Bits [31:16] zero is the undefined space and nothing else, so the base
+            // is zero and the immediate sits in [20:5] like every other exception.
+            ExceptionKind::Undefined => 0x0000_0000,
         };
         base | (u32::from(self.immediate) << 5)
     }

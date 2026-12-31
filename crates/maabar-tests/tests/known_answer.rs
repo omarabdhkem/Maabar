@@ -34,22 +34,17 @@ fn assert_hello(name: &str) {
 }
 
 #[test]
-#[ignore = "stops in __set_thread_area on the word 0x00000000 at +12: an FDE extent that runs into \
-            alignment padding, which the engine's UDF-as-trap change answers"]
 fn hello_from_arm64_etexec() {
     assert_hello("hello-etexec");
 }
 
 #[test]
-#[ignore = "stops in __set_thread_area on the word 0x00000000 at +12, the same extent problem the \
-            ET_EXEC probe has: the ET_DYN path itself is alive and translates 28 units"]
 fn hello_from_arm64_pie() {
     assert_hello("hello-pie");
 }
 
 #[test]
-#[ignore = "musl: one FDE range, so the seam names two bodies and the entry is not among them. \
-            This is the acceptance test for body discovery from an entry point"]
+#[ignore = "musl: the static walk plus the pin-4 FDE trim reaches 0x1010908 and stops at CannotResume - lazy discovery at the refusal site is the next step"]
 fn hello_from_arm64_without_symbols() {
     assert_hello("hello-nosym");
 }

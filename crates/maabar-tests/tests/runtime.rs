@@ -58,9 +58,14 @@ fn a_body_the_chain_never_reaches_is_never_translated() {
         "the panic handler is in the code map: {:?}",
         run.bodies
     );
+    // Eight, not four: the map now holds an entry at every address the run can be handed
+    // back to, and a conditional branch whose target leaves its body splits the body at
+    // the fall-through - so each of the four reached targets is translated as two units.
+    // The property this test is about is unchanged: the panic handler is in the map and
+    // is not among them.
     assert_eq!(
-        run.translations, 4,
-        "the four targets the run reached, and not the panic handler"
+        run.translations, 8,
+        "the four reached targets, each split at a fall-through, and not the panic handler"
     );
     assert_eq!(run.bodies.len(), 5, "the map carries one body more");
 }
