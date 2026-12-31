@@ -1080,7 +1080,7 @@ fn run_loop(
                                         None,
                                         [0; 6],
                                         slots,
-                                &[],
+                                        &[],
                                         trace,
                                         peeks,
                                         watched_register,
