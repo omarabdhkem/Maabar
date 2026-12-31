@@ -438,11 +438,45 @@ carries a single `rt` and `bytes: 16`. The interpreter reads sixteen bytes into 
 register; the lowering copies one sixteen-byte helper result into one vector register and
 advances the base by `bytes`. Nothing in the instruction can name a second register.
 
-**How big the gap is.** Counted over busybox's executable segment, 24 words are in the
-one-register form the engine decodes and 8 are in the two-register form it does not.
+**How big the gap is.** Counted over busybox's executable segment (444,466 words), inside
+the multiple-structure class alone (`0x0c`/`0x4c` top byte, bit 23 clear), 223 words carry
+that class's opcode field: **17** are opcode `0111`, the one-register form the engine
+decoded, and **1** is opcode `1010`, the two-register form it did not - the word at
+`0x403030`. The rest of the class is the three- and four-register forms and the store
+variants, which nothing on this path has reached.
+
+A correction worth keeping: an earlier version of this section said "24 one-register words
+and 8 two-register words". Those counts were taken over the multiple-structure class *and*
+the single-structure class beside it (`0x0d`/`0x4d` top byte, 266 words), because the mask
+that produced them fixed neither the top byte exactly nor bit 23. The numbers above are the
+ones the decoder's own masks give, and each one names the class it counts.
 
 **What the two-register form needs.** A second register on the instruction, thirty-two bytes
 read (base into `Rt`, base plus sixteen into `Rt + 1` modulo 32), a base that advances by
 thirty-two, and a fault on the second half that must not write the base back. That is engine
 work in `translation-core`, so it is a new Barzek tag and a pin-5, not a Maabar commit.
+
+## How far the next class of work extends
+
+The stop after the two-register `LD1` is `0x4e22bc20` at `0x403048`: the Advanced SIMD
+three-same group, `0 Q 001110 size 1 Rm opcode 1 Rn Rd`, with `U = 1`, opcode `10111`, size
+`00`. That is `bif v0.16b, v1.16b, v2.16b`, and the decoder has no variant for it, so it is
+refused at decode time rather than at lowering.
+
+The class is much larger than the one instruction. Counted over the same 444,466 words,
+busybox carries **1,062** three-same words across 32 opcodes. Of those:
+
+| | words |
+| --- | --- |
+| refused by the decoder | 942, over 29 opcodes |
+| decoded but not lowered (`Sqadd` 20, `Cmeq` 17, `Cmhs` 17, `Bic` 3) | 57 |
+| runnable today | 63 |
+
+So the `bif` is one word of a group where 999 of 1,062 words stop the run. That is a
+different shape of work from the two-register `LD1`: the `LD1` was one encoding the engine
+was missing in a class it already had, while the three-same group needs the vector
+operations themselves - the `Bit`/`Bif`/`Bsl` family, the compares, the saturating adds -
+each with its own interpreter arm, lowering and test. Choosing the next milestone on
+"whatever busybox hits next" would pick `bif` and discover the other 28 opcodes one run at a
+time.
 
