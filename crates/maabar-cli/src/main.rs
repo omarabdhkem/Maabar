@@ -322,8 +322,12 @@ fn main() -> ExitCode {
                         trace.iter().map(|body| format!("0x{body:x}")).collect();
                     eprintln!("bodies entered: {}", bodies.join(", "));
                 }
+                // The engine names itself here too. This line is the one a
+                // refusal is quoted from, so a run that stops on an
+                // instruction is exactly the run whose provenance matters.
                 eprintln!(
-                    "summary exit=none fault=Refused word={word} guest={guest} symbol={symbol} steps=unknown translations={translations} entries={engine_entries} syscalls={syscalls} out_bytes={out_bytes} err_bytes=unknown"
+                    "summary exit=none engine={} fault=Refused word={word} guest={guest} symbol={symbol} steps=unknown translations={translations} entries={engine_entries} syscalls={syscalls} out_bytes={out_bytes} err_bytes=unknown",
+                    translation_core::ENGINE_COMMIT,
                 );
             }
             return fail(&format!("{error}"));
