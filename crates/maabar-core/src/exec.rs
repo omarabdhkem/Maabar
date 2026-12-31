@@ -1264,9 +1264,27 @@ fn run_loop(
                 // chain may end cleanly only when its root returns to zero, so a
                 // clean end with a non-zero X30 is the case this is looking for.
                 if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+                    // What the map says about the address the chain returned to:
+                    // a body start, the inside of a body, or neither. A body
+                    // that appeared during this chain at an address the guest was
+                    // merely returning to would be the map manufacturing an entry
+                    // for a return, which is a different bug from a return that
+                    // should have been refused.
+                    let x30 = context.registers[30];
+                    let starts = bodies.iter().any(|body| body.address == x30);
+                    let inside = bodies
+                        .iter()
+                        .find(|body| x30 > body.address && x30 < body.address + body.bytes.len() as u64)
+                        .map(|body| body.address);
+                    let segments = entry_segments(bodies);
+                    let map_start = segments.iter().any(|(start, _)| *start == x30);
+                    let map_covers = segments.iter().any(|(start, bytes)| {
+                        x30 >= *start && x30 < start + bytes.len() as u64
+                    });
                     eprintln!(
-                        "chain returned: x30 {:#x}, engine refusal {:?}",
-                        context.registers[30],
+                        "chain returned: x30 {:#x}, body start {starts}, inside body {inside:?}, map entry at x30 {map_start}, map covers x30 {map_covers}, discovered this run {}, engine refusal {:?}",
+                        x30,
+                        discovered.contains(&x30),
                         runtime.refusal()
                     );
                 }
