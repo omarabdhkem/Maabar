@@ -480,3 +480,20 @@ each with its own interpreter arm, lowering and test. Choosing the next mileston
 "whatever busybox hits next" would pick `bif` and discover the other 28 opcodes one run at a
 time.
 
+## The cache version is part of a lowering change
+
+`TRANSLATOR_CACHE_VERSION` goes from 90 to 91 for the two-register `LD1` and for `BIC`,
+because both change what the translator emits for an entry address that is already in the
+key. A block cached under the old lowering would otherwise keep answering with the old
+result after the upgrade, and a wrong number in a program is worse than a rebuild.
+
+The bump is not a formality to satisfy: it invalidates **every** cached block on the machine,
+not only the ones that use the new instructions, because the key names the entry and the
+version rather than the bytes the entry now produces. That is the correct cost - the
+alternative is a cache that silently mixes blocks from two lowerings.
+
+The gate that caught this is `scripts/check.sh`, which runs the docs index, the registered
+figures, `cargo fmt --check`, clippy with warnings denied, the test suite and a bench build.
+It is run before a bundle is cut, because `cargo test` alone answers a different question:
+the suite was green while the cache version was stale, and green is not the same as correct.
+
