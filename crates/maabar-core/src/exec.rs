@@ -1135,6 +1135,12 @@ fn run_loop(
                 // Discovering it here and resuming is what turns a wall into a stop that
                 // moves, and the guards are the same ones - an address once, a bound per
                 // run - because the map this rebuilds is the map those checks read.
+                if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+                    eprintln!(
+                        "call-target refusal: {:?}, entry_point {entry_point:#x}, x30 {:#x}, x0 {:#x}",
+                        error, context.registers[30], context.registers[0]
+                    );
+                }
                 if let Some(target) = discoverable_target(&error) {
                     match discover_body(
                         target,
