@@ -400,7 +400,19 @@ the suspended parent, and a discovery in the child writes the parent's `bodies` 
 it was built with. The parent resumes with `segments` that name a body its map does not
 hold.
 
-Nothing in the corpus forks, so no test has forced this yet. The test that forces it is a
-guest that forks and whose child stops first at a call-target refusal; it is written before
-any guard, so the guard is one that has been seen to matter.
+**Forced, at this head, and it holds.** `guest/bin/fork_child.elf` with its three section
+header fields zeroed is the same program without symbols, so its bodies come from the code
+map and the walk, and its child's first call is one the map does not hold. The child
+discovers `0x21029c` into the parent's body list - its own discovery counter starts again at
+one - while the parent is suspended, and the parent still prints `child` and exits 9, the
+status it uses for "I read the child's bytes and my memory is my own". Six would mean the
+child's store reached it.
+
+`a_discovery_in_a_forked_child_leaves_the_parent_its_own_run` is that test. It also asserts
+that a bound of zero stops the fixture, so it is not passing on a run that never refused
+anything. No guard was added, because none is needed yet: the parent's runtime keeps the map
+it was built with and the shared `bodies` and `segments` only grow, so the parent's next
+refusal at an address the child added is a repeat that rebuilds the same map. What would
+break it is a discovery that *removes* or re-extents a body the parent's map already holds,
+and nothing does that today.
 

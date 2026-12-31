@@ -1826,6 +1826,25 @@ mod map_tests {
         assert_eq!(segments[1].1.len(), 8, "0x1010 to the end of the body");
     }
 
+    /// The fixture in `guest/bin` with its section headers removed.
+    ///
+    /// `fork_child.elf` carries a symbol table, and an image with symbols takes its bodies
+    /// from that table and never refuses a call. The same program with the section headers
+    /// zeroed has no symbols, so its bodies come from the code map and the walk, and its
+    /// child stops where the map has nothing - which is the only way to reach a discovery
+    /// inside a child's run. `e_shoff`, `e_shnum` and `e_shstrndx` are the three fields that
+    /// name the section headers; nothing else in the file changes.
+    fn bin_without_sections(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../guest/bin")
+            .join(format!("{name}.elf"));
+        let mut bytes =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        bytes[0x28..0x30].fill(0);
+        bytes[0x3c..0x40].fill(0);
+        bytes
+    }
+
     fn corpus(name: &str) -> Vec<u8> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../guest/corpus")
@@ -1889,6 +1908,52 @@ mod map_tests {
             numbers(&tight),
             numbers(&loose),
             "and asks for the same calls"
+        );
+    }
+
+    /// A discovery inside a forked child writes the parent's body list while the parent is
+    /// suspended in its own run, and the parent still finishes as it would alone.
+    ///
+    /// The fork path runs the child with `run_loop` inside the parent's `run_loop`, handing
+    /// it the same `bodies` and `segments`. So a refusal in the child discovers a body into
+    /// the parent's vector, under a parent whose runtime keeps the map it was built with.
+    /// That is the reentrancy the map's invariant has to survive, and this test forces it
+    /// rather than hoping it does not happen: the fixture is `fork_child` without its
+    /// section headers, so its bodies come from the map and the walk, and the child's first
+    /// call is one the map does not hold.
+    ///
+    /// What must hold: the parent's own result does not move. It exits 9 - the status it
+    /// uses for "I read the child's bytes and my memory is my own" - and prints `child`.
+    /// What the test also records: the body the child discovered at `0x21029c` is in the
+    /// body list the run reports, which is the proof that the write crossed the boundary.
+    #[test]
+    fn a_discovery_in_a_forked_child_leaves_the_parent_its_own_run() {
+        let bytes = bin_without_sections("fork_child");
+        let image = Image::parse(&bytes).expect("the fixture parses without its sections");
+        let run = run_image(&image, None, [0; 6]).expect("the run ends");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "child\n",
+            "the parent reads what the child wrote"
+        );
+        assert_eq!(
+            run.exit,
+            Some(9),
+            "and keeps its own memory: 6 would mean the child's store reached it"
+        );
+        assert!(
+            run.bodies.iter().any(|body| body.as_str() == "0x21029c"),
+            "the child discovered 0x21029c into the parent's list: {:?}",
+            run.bodies
+        );
+        // And the discoveries are load-bearing for this fixture, so the test above is not
+        // passing on a run that never refused anything: a bound of zero stops it.
+        DISCOVERY_LIMIT.with(|limit| limit.set(0));
+        let stopped = run_image(&image, None, [0; 6]);
+        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
+        assert!(
+            matches!(stopped, Err(MaabarError::DiscoveryBound { .. })),
+            "a run that may discover nothing stops on this fixture: {stopped:?}"
         );
     }
 
