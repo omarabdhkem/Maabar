@@ -154,6 +154,8 @@ well, so filter names containing a dot or the shell will try to execute a `.rcgu
 `docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
+`docs/CHAIN-MODEL.md` says what a chain is, who owns its root, and what a return from one
+means, written before the dispatcher that ends one was changed.
 
 ## The engine commit this is built against
 
