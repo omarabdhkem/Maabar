@@ -1258,7 +1258,21 @@ fn run_loop(
                     _ => MaabarError::Engine(error),
                 });
             }
-            Fault::None | Fault::StepBudget | Fault::Unknown(_) => break fault,
+            Fault::None => {
+                // What the chain looked like when it ended cleanly: the guest's
+                // own return address, and the engine's last refusal, if any. A
+                // chain may end cleanly only when its root returns to zero, so a
+                // clean end with a non-zero X30 is the case this is looking for.
+                if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+                    eprintln!(
+                        "chain returned: x30 {:#x}, engine refusal {:?}",
+                        context.registers[30],
+                        runtime.refusal()
+                    );
+                }
+                break fault;
+            }
+            Fault::StepBudget | Fault::Unknown(_) => break fault,
         }
     };
     // The guest's X0, not the runtime's return value: a chain that leaves on a
