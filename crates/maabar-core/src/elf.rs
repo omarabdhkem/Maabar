@@ -447,12 +447,23 @@ impl Image {
         // bodies rather than replacing the list.
         let mut seeds = vec![self.entry];
         seeds.extend(crate::discover::pointer_seeds(&self.segments));
+        // The tables' bodies as ranges, sorted once so the merge is a binary search rather
+        // than a scan per walked body: the walk names thousands of bodies on a
+        // distribution image, and a scan of the table's list for each one is the
+        // difference between a map that builds in a quarter of a second and one that takes
+        // two and a half. The ranges a table gives do not overlap, so the last one that
+        // starts at or before an address is the only one that can contain it.
+        let mut named: Vec<(u64, u64)> = bodies
+            .iter()
+            .map(|body| (body.address, body.address + body.bytes.len() as u64))
+            .collect();
+        named.sort_unstable();
+        let inside_named = |address: u64| {
+            let after = named.partition_point(|&(start, _)| start <= address);
+            after > 0 && address < named[after - 1].1
+        };
         for body in crate::discover::bodies_from_seeds(&self.segments, &seeds) {
-            let inside_named = bodies.iter().any(|named| {
-                named.address <= body.address
-                    && body.address < named.address + named.bytes.len() as u64
-            });
-            if !inside_named {
+            if !inside_named(body.address) {
                 bodies.push(body);
             }
         }

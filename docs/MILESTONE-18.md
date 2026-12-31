@@ -334,10 +334,12 @@ differ, the result may not), and the reentrancy test written before its guard.
 
 ## The last 16 bytes before the exit status
 
-`hello-nosym` prints its line through six discoveries and exits 1 instead of 42. The value
-on the exit path is wrong because `main`'s frame is wrong, and the frame is wrong by one
-16-byte push. Measured by comparing the run's own entry log against a map that already
-holds every decodable word (a temporary diagnostic, never shipped):
+Measured before the pointer seeds were in the walk, when `hello-nosym` printed its line
+through six discoveries and exited 1 instead of 42. The value on the exit path was wrong
+because `main`'s frame was wrong, and the frame was wrong by one 16-byte push. This section
+is kept as the reasoning that led to the fix; the numbers in it are the numbers of that
+head, not of the current one. Measured by comparing the run's own entry log against a map
+that already holds every decodable word (a temporary diagnostic, never shipped):
 
 | | discovery | map holds everything |
 | --- | --- | --- |
@@ -361,3 +363,44 @@ a fresh `TranslationRuntime` starts with no trace buffer. A trace read at the en
 covers only the entries since the last discovery, so it cannot be compared across
 configurations. The entry log Maabar keeps itself is the thing to compare, and that is what
 the table above uses.
+
+## The walk starts from the image's own pointers
+
+A stripped image names almost nothing, but it still holds the addresses of the functions it
+means to call: `.data.rel.ro`, `.init_array` and the GOT are full of pointers into the text.
+`discover::pointer_seeds` reads every aligned eight-byte word of a non-executable segment
+that lands inside an executable one, and `discover::bodies_from_seeds` walks the entry point
+and every seed in one pass, sharing the words already decoded so the cost is the text plus
+the seeds rather than their product. A body a table named keeps its place and its extent;
+the walk only adds what the tables left out.
+
+Measured at `1bf1c76`, debug build, with `cargo run -p maabar-core --example bodycost`:
+
+| image | seeds | bodies | words | map build |
+| --- | --- | --- | --- | --- |
+| `hello-nosym` (musl) | 7 | 103 | 762 | 1 ms |
+| `busybox-arm64` | 1,147 | 39,817 | 312,230 | 404 ms |
+
+`hello-nosym` now runs to the end the program names: it prints `hello from arm64` and exits
+42, in 850 steps and 13 translations, against exit 1 before. Busybox's map grew from 23,518
+bodies and 176 ms at `66322d3` to 39,817 bodies and 404 ms: the walk adds 16,299 bodies and
+228 ms to a distribution image's map.
+
+The first version of the merge scanned the table's bodies for every walked body and took
+2,452 ms on busybox. Sorting the table's ranges once and binary-searching them took the
+same merge to 404 ms, which is the number above. A merge is not worth a scan per body when
+the walk names tens of thousands of them.
+
+## Who may write the map: the fork path is a hole in the invariant
+
+`run_loop` takes `bodies: &mut Vec<FunctionBody>` and `segments: &mut Vec<Segment>`, and the
+fork path calls `run_loop` again for the child with those same two. So the child runs inside
+the suspended parent, and a discovery in the child writes the parent's `bodies` and
+`segments` while the parent's own `runtime` - which the child does not share - keeps the map
+it was built with. The parent resumes with `segments` that name a body its map does not
+hold.
+
+Nothing in the corpus forks, so no test has forced this yet. The test that forces it is a
+guest that forks and whose child stops first at a call-target refusal; it is written before
+any guard, so the guard is one that has been seen to matter.
+
