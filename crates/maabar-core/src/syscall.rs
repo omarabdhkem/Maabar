@@ -705,6 +705,14 @@ pub struct Process {
     /// The blocked-signal mask, as the guest set it. Nothing is ever delivered,
     /// so this is bookkeeping and says so.
     sigprocmask: u64,
+    /// The name `prctl(PR_SET_NAME)` gave this process, which
+    /// `prctl(PR_GET_NAME)` reads back.
+    ///
+    /// Stored because a setter that answers 0 and keeps nothing leaves the
+    /// getter with nothing to say, and `EINVAL` for a getter the emulator could
+    /// answer reads as correct behaviour rather than as a gap. Sixteen bytes,
+    /// NUL padded: the kernel's limit for this call.
+    name: [u8; 16],
     /// The processes this one forked, in the order it forked them.
     children: Vec<Child>,
     /// Things the run should say out loud when it ends: a capability it was not
@@ -739,6 +747,7 @@ impl Process {
             heap_end: heap_start,
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
             sigprocmask: 0,
+            name: *b"maabar\0\0\0\0\0\0\0\0\0\0",
             children: Vec::new(),
             notes: Vec::new(),
             permissions: Permissions::default(),
@@ -1315,6 +1324,9 @@ impl Process {
             heap_end: self.heap_end,
             mapping_top: self.mapping_top,
             sigprocmask: self.sigprocmask,
+            // The name is inherited, as it is across a fork: a child is the same
+            // program until it says otherwise.
+            name: self.name,
             // A child starts with no children of its own: the parent's are its
             // siblings, not its.
             children: Vec::new(),
@@ -1512,7 +1524,7 @@ pub fn answer(
         142 | 144 => Ok(Answer::Return(set_identity(arguments, 2))),
         143 | 145 => Ok(Answer::Return(set_identity(arguments, 1))),
         146 | 148 => Ok(Answer::Return(set_identity(arguments, 3))),
-        167 => Ok(Answer::Return(prctl(arguments))),
+        167 => Ok(Answer::Return(prctl(arguments, memory, process))),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         220 => Ok(Answer::Fork),
         260 => Ok(Answer::Return(wait4(arguments, memory, process))),
@@ -3879,12 +3891,32 @@ fn set_identity(arguments: &[u64; 6], count: usize) -> u64 {
 /// things this emulator has no notion of, so they succeed and change nothing.
 /// Any other option is `EINVAL`, because answering it with a success would tell
 /// the guest something about itself that is not true.
-fn prctl(arguments: &[u64; 6]) -> u64 {
+fn prctl(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
     const PR_SET_PDEATHSIG: u64 = 1;
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
     match arguments[0] {
-        PR_SET_PDEATHSIG | PR_SET_DUMPABLE | PR_SET_NAME => 0,
+        PR_SET_PDEATHSIG | PR_SET_DUMPABLE => 0,
+        PR_SET_NAME => {
+            // Sixteen bytes, and a name that fills the buffer is not terminated
+            // - the kernel's rule, and the reason the field is fixed width.
+            let mut name = [0u8; 16];
+            for (index, byte) in name.iter_mut().enumerate() {
+                *byte = memory
+                    .read_width(arguments[1] + index as u64, 1)
+                    .unwrap_or(0) as u8;
+            }
+            process.name = name;
+            0
+        }
+        PR_GET_NAME => {
+            if write_guest(memory, arguments[1], &process.name) {
+                0
+            } else {
+                negated(EFAULT)
+            }
+        }
         _ => negated(EINVAL),
     }
 }
@@ -6615,6 +6647,39 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn the_process_name_can_be_set_and_read_back() {
+        // A setter that answers 0 and stores nothing leaves the getter with
+        // nothing to say, and `EINVAL` for a getter the emulator could answer
+        // reads as correct behaviour rather than as a gap. busybox asks for the
+        // name it has just set, which is how the gap was found.
+        let (mut memory, mut process) = setup(b"x");
+        let source = 0x4000;
+        let readback = 0x4100;
+        memory.map_zeroed(source, 16).expect("mapped");
+        memory.map_zeroed(readback, 16).expect("mapped");
+        assert!(write_guest(&mut memory, source, b"busybox\0"));
+
+        assert_eq!(
+            answer(167, &[15, source, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "PR_SET_NAME"
+        );
+        assert_eq!(
+            answer(167, &[16, readback, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "PR_GET_NAME answers what was set, rather than EINVAL"
+        );
+        let mut got = [0u8; 16];
+        for (index, byte) in got.iter_mut().enumerate() {
+            *byte = memory
+                .read_width(readback + index as u64, 1)
+                .expect("mapped") as u8;
+        }
+        assert_eq!(&got[..8], b"busybox\0");
+        assert_eq!(&got[8..], &[0u8; 8], "and the rest is the padding");
+    }
+
     fn prctl_answers_the_options_it_can_and_refuses_the_rest() {
         let (mut memory, mut process) = setup(b"x");
         for option in [1, 4, 15] {
