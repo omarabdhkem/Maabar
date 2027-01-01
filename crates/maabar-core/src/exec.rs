@@ -742,6 +742,16 @@ fn run_one_image(
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
     let sp = space.stack_pointer();
     let mut registers = [0u64; 31];
+    // The chain root's frame, named by the engine rather than spelled here. A run's
+    // outermost `ret` returns to this address and the engine ends the chain on it; the
+    // runner is what seeds the root, and a zero in `X30` is not "no return address", it
+    // is a return to address zero, which the engine now refuses. The engine writes this
+    // value itself inside `Engine::call`, but it restores whatever it found when the
+    // chain ends - so a chain that ends, hands back, and is re-entered through a
+    // discovered body would carry the restored zero into the guest's next `ret`. Seeding
+    // it here makes the value survive that round trip, and it keeps one writer of the
+    // fact: the constant is the engine's, the runner only starts from it.
+    registers[30] = translation_core::HOST_FRAME;
     registers[..arguments.len()].copy_from_slice(&arguments);
     let layout = space.layout();
     let image_end = layout

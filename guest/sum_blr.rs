@@ -39,7 +39,6 @@ global_asm!(
     "  add x1, x1, #1",
     "  cmp x1, x4",
     "  b.le accumulate",
-    "  mov x30, #0",
     "  ret",
     ".size accumulate, . - accumulate",
 );
