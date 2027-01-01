@@ -99,11 +99,14 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
             translations,
             engine_entries,
             syscalls,
+            steps,
             out_bytes,
+            err_bytes,
             syscall_numbers,
             trace,
             error,
         } => {
+            let _ = (steps, err_bytes);
             let _ = (&syscall_numbers, &trace);
             assert_eq!(out_bytes, 0, "nothing was written before the refusal");
             assert_eq!(refusal.symbol.as_deref(), Some("_start"));
@@ -116,7 +119,7 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
             assert_eq!(translations, 0, "nothing was called");
             assert!(
                 matches!(
-                    error,
+                    *error,
                     TranslationError::UnsupportedInstruction {
                         word: 0x0000_0000,
                         offset: 0

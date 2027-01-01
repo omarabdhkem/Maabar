@@ -6684,7 +6684,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn the_process_name_can_be_set_and_read_back() {
         // A setter that answers 0 and stores nothing leaves the getter with
         // nothing to say, and `EINVAL` for a getter the emulator could answer
@@ -6737,14 +6736,31 @@ mod tests {
         );
     }
 
+    #[test]
     fn prctl_answers_the_options_it_can_and_refuses_the_rest() {
         let (mut memory, mut process) = setup(b"x");
-        for option in [1, 4, 15] {
+        for option in [1, 4] {
             assert_eq!(
                 answer(167, &[option, 0, 0, 0, 0, 0], &mut memory, &mut process),
                 Ok(Answer::Return(0))
             );
         }
+        // `PR_SET_NAME` reads a buffer, so the option is honoured only when the
+        // pointer names one: with a null pointer the answer is `EFAULT`, which
+        // is the difference between "this option is not supported" and "this
+        // call was given nothing to read".
+        let name = 0x5000;
+        memory.map_zeroed(name, 16).expect("mapped");
+        assert_eq!(
+            answer(167, &[15, name, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "PR_SET_NAME from a mapped buffer"
+        );
+        assert_eq!(
+            answer(167, &[15, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EFAULT))),
+            "PR_SET_NAME from nowhere"
+        );
         assert_eq!(
             answer(167, &[0x1234, 0, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(negated(EINVAL))),

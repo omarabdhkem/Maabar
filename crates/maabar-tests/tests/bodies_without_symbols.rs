@@ -32,7 +32,13 @@ use maabar_core::Image;
 /// (`ed05721`). Both add bodies a symbol-less image could not name before, which is
 /// why the number rose by about 70 percent rather than falling. A number that moves
 /// without a reason is a finding; this one has a reason and the reason is here.
-const BUSYBOX_BODIES: usize = 39_817;
+///
+/// It moved again at engine `967b8f3`: 39,817 -> 40,059, and the reason is the
+/// engine's own. The walk asks the engine whether a word decodes, so the
+/// single-precision rows and `fcvt` that landed in PR #381 make 242 more
+/// addresses a body can start at. The count belongs to the pair (image, engine),
+/// which is why the pin is named here.
+const BUSYBOX_BODIES: usize = 40_059;
 
 #[test]
 fn the_pinned_busybox_has_the_bodies_the_engine_found() {

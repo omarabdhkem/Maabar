@@ -239,8 +239,10 @@ pub enum MaabarError {
         syscall_numbers: Box<[u64]>,
         /// The bodies the run entered, oldest first, when a trace was asked for.
         trace: Box<[u64]>,
-        /// The engine's own refusal.
-        error: translation_core::TranslationError,
+        /// The engine's own refusal, boxed so the error stays small enough to
+        /// pass through every `Result` in the crate without clippy's
+        /// `result_large_err` firing on all of them.
+        error: Box<translation_core::TranslationError>,
     },
 
     /// The host supplied no bytes for `AT_RANDOM`, and inventing them would give

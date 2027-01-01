@@ -808,6 +808,7 @@ fn discover_body(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loop(
     image: &Image,
     bodies: &mut Vec<FunctionBody>,
@@ -886,9 +887,9 @@ fn run_loop(
             );
         }
         if engine_entries == 1 {
-            runtime.call(entry_point, &mut context);
+            let _ = runtime.call(entry_point, &mut context);
         } else {
-            runtime.resume(entry_point, &mut context);
+            let _ = runtime.resume(entry_point, &mut context);
         }
         sp_by_entry.push((sp_before, context.sp));
         // Each entry is handed the whole allowance, so what this one used is the
@@ -1257,7 +1258,7 @@ fn run_loop(
                                 .collect::<Vec<u64>>()
                                 .into_boxed_slice(),
                             trace: runtime.trace().into_boxed_slice(),
-                            error,
+                            error: Box::new(error),
                         }
                     }
                     _ => MaabarError::Engine(error),
