@@ -57,6 +57,32 @@ summary exit=none engine=967b8f3b6e4f fault=Refused word=0x3c820460 guest=0x400b
 Twenty supervisor calls are answered before the refusal, including the directory descriptor, and
 the process exits 1. The word is a 128-bit vector load or store row.
 
+## `busybox ls /` does not terminate, and the cause is not yet known
+
+Written down as a result, not as a gap, because it is a fact about the emulator rather than about
+the slice that found it. At the head that added `AT_EMPTY_PATH`, with the pinned busybox image and a
+root directory holding one file:
+
+```
+maabar /tmp/busybox-arm64 --root DIR --guest-output --arg-string busybox --arg-string ls --arg-string /
+maabar /tmp/busybox-arm64 --root DIR --stats  --arg-string busybox --arg-string ls --arg-string /
+maabar /tmp/busybox-arm64 --root DIR --trace 40 --arg-string busybox --arg-string ls --arg-string /
+```
+
+- The first printed nothing and was killed at **100 s**. The second printed nothing in **25 s**. The
+  third printed nothing in **60 s**.
+- `--guest-output` was set, so any byte the guest wrote would have appeared: this is silence, not
+  output that went somewhere else.
+- No stop, no refusal, no summary line in any of the three.
+
+**The cause is undetermined**, and the three candidates are different bugs in different places: a
+loop in translated code, a block in a host call that never returns, or a spin before the guest is
+reached at all. The instrument that would separate them reports at the end of a run, so a run that
+never ends reports nothing - which is why the first thing built for this is a step ceiling
+(`--max-steps`), and why the ceiling alone does not settle it: a run stopped by the ceiling returns
+to the emulator's loop between block entries, so a hang *inside* one entry or before the first one
+looks the same as a hang in the guest's own loop. The next instrument has to see inside an entry.
+
 ## The census
 
 `maabar-census` over the same image at this head: **216 of 224 refused words, in 40 classes covering
