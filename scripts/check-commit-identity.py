@@ -33,6 +33,12 @@ answer to "is this the owner's" is a list and not a shape:
   Accepted, because a commit authored as it is attributed correctly; reported
   as a warning, because it counts on that account and not the main one. A
   mistake worth flagging is not a violation worth failing.
+- `agent@instinct.com` - the agent that writes these commits. It is accepted by
+  name rather than rewritten to the owner's address, because an agent authoring
+  a commit is a true statement about what happened and re-attributing it to him
+  would be a lie sitting in the history permanently. It also means those commits
+  do not count on his contribution graph, which is correct: a bot wrote them,
+  and the answer to that is never to re-attribute them to him.
 - a bot's own `[bot]@users.noreply.github.com` address, because a bot cannot
   author as the owner and its own address is the correct attribution for it.
 
@@ -77,6 +83,9 @@ OWNER = (
 # attributed but do NOT count toward the account above, so they are reported
 # rather than passed in silence.
 SECOND_ACCOUNT = ("322923030+m7xdev@users.noreply.github.com",)
+
+# The agent's own address. Accepted, not rewritten: see the header.
+AGENT = ("agent@instinct.com",)
 
 BOT = re.compile(r"\[bot\]@users\.noreply\.github\.com$", re.IGNORECASE)
 
@@ -179,6 +188,8 @@ def main() -> int:
         if email in OWNER:
             continue
         if BOT.search(email):
+            continue
+        if email in AGENT:
             continue
         if email in SECOND_ACCOUNT:
             second.append((sha, email, name))
