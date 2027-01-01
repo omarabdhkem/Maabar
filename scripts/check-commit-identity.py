@@ -105,6 +105,24 @@ def pick_base(repo: str) -> str | None:
     return None
 
 
+
+def pick_head(repo: str) -> str:
+    """The commit or ref whose commits are being checked.
+
+    `GITHUB_REF_NAME` is only usable when it names something git can resolve:
+    on a pull request it is `<number>/merge`, which is not a ref in the clone,
+    and using it made this check fail on every pull request it ever ran on. The
+    pull request's own branch is preferred, then the checkout.
+    """
+    head_ref = os.environ.get("GITHUB_HEAD_REF")
+    if head_ref and resolves(repo, f"origin/{head_ref}"):
+        return f"origin/{head_ref}"
+    name = os.environ.get("GITHUB_REF_NAME")
+    if name and resolves(repo, name):
+        return name
+    return "HEAD"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", help="commit or ref to diff from")
@@ -133,8 +151,11 @@ def main() -> int:
         )
         return 1
 
-    head = args.ref or os.environ.get("GITHUB_REF_NAME") or "HEAD"
-    log = git(repo, "log", "--format=%H%x1f%ae%x1f%an", f"{base}..{head}")
+    head = args.ref or pick_head(repo)
+    # Merge commits are not authored work: on a pull request the checked-out
+    # HEAD is GitHub's own merge commit, and its author is not the owner. The
+    # commits under review are the ones the branch carries.
+    log = git(repo, "log", "--no-merges", "--format=%H%x1f%ae%x1f%an", f"{base}..{head}")
     if log.returncode != 0:
         print(f"commit identity: cannot read {base}..{head}: {log.stderr.strip()}", file=sys.stderr)
         return 1
@@ -177,7 +198,14 @@ def main() -> int:
         )
         return 1
 
-    target = os.environ.get("GITHUB_REF_NAME") or args.ref
+    # The branch the commits are on, not the ref GitHub checked out: on a pull
+    # request `GITHUB_REF_NAME` is `<number>/merge`, which is not a branch and
+    # is not what the warning is about.
+    target = args.ref or os.environ.get("GITHUB_HEAD_REF")
+    if target is None:
+        name = os.environ.get("GITHUB_REF_NAME")
+        if name and resolves(repo, name):
+            target = name
     default = default_branch(repo)
     if target and default and target != default:
         print(
