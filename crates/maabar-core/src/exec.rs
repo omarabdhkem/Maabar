@@ -1862,7 +1862,10 @@ fn attribute(
                 word: Some(word),
                 register,
                 offset: (address - entry) as usize,
-                candidates: found.iter().map(|entry| name_and_offset(bodies, *entry)).collect(),
+                candidates: found
+                    .iter()
+                    .map(|entry| name_and_offset(bodies, *entry))
+                    .collect(),
             }
         }
         None => Refusal {
