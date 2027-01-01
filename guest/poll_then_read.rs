@@ -22,6 +22,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -35,7 +41,7 @@ global_asm!(
     "  mov x0, #1",
     "  mov x1, #1",
     "  mov x2, #0",
-    "  mov x8, #199",
+    "  mov x8, #{nr_socketpair}",
     "  svc #0",
     "  cbnz x0, fail3",
     "  adrp x19, pair",
@@ -45,7 +51,7 @@ global_asm!(
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
     "  mov x2, #16",
-    "  mov x8, #63",
+    "  mov x8, #{nr_read}",
     "  svc #0",
     "  cmp x0, #-11",
     "  b.ne fail4",
@@ -54,7 +60,7 @@ global_asm!(
     "  adrp x1, message",
     "  add x1, x1, :lo12:message",
     "  mov x2, #5",
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
     "  cmp x0, #5",
     "  b.ne fail5",
@@ -72,7 +78,7 @@ global_asm!(
     "  add x2, x2, :lo12:timeout",
     "  mov x3, #0",
     "  mov x4, #0",
-    "  mov x8, #73",
+    "  mov x8, #{nr_ppoll}",
     "  svc #0",
     "  cmp x0, #1",
     "  b.ne fail6",
@@ -84,7 +90,7 @@ global_asm!(
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
     "  mov x2, #16",
-    "  mov x8, #63",
+    "  mov x8, #{nr_read}",
     "  svc #0",
     "  cmp x0, #5",
     "  b.ne fail8",
@@ -94,7 +100,7 @@ global_asm!(
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
     "  mov x2, x20",
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
     "  cmp x0, x20",
     "  b.ne fail9",
@@ -122,7 +128,7 @@ global_asm!(
     "  mov x0, #9",
     "  b done",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
     ".section .rodata",
@@ -141,6 +147,11 @@ global_asm!(
     ".word 0",
     "buffer:",
     ".zero 16",
+    nr_socketpair = const abi::syscall::SYS_SOCKETPAIR,
+    nr_read = const abi::syscall::SYS_READ,
+    nr_write = const abi::syscall::SYS_WRITE,
+    nr_ppoll = const abi::syscall::SYS_PPOLL,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

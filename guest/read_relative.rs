@@ -13,6 +13,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -24,7 +30,7 @@ global_asm!(
     "  add x1, x1, :lo12:path",
     "  mov x2, #0",
     "  mov x3, #0",
-    "  mov x8, #56",
+    "  mov x8, #{nr_openat}",
     "  svc #0",
     "  cmp x0, #0",
     "  b.lt fail_open",
@@ -33,7 +39,7 @@ global_asm!(
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
     "  mov x2, #64",
-    "  mov x8, #63",
+    "  mov x8, #{nr_read}",
     "  svc #0",
     "  cmp x0, #0",
     "  b.le fail_read",
@@ -41,7 +47,7 @@ global_asm!(
     "  mov x0, #1",
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
     "  cmp x0, x2",
     "  b.ne fail_write",
@@ -56,7 +62,7 @@ global_asm!(
     "fail_write:",
     "  mov x0, #5",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
     ".section .rodata",
@@ -66,6 +72,10 @@ global_asm!(
     ".p2align 3",
     "buffer:",
     ".zero 64",
+    nr_openat = const abi::syscall::SYS_OPENAT,
+    nr_read = const abi::syscall::SYS_READ,
+    nr_write = const abi::syscall::SYS_WRITE,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

@@ -16,6 +16,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -29,7 +35,7 @@ global_asm!(
     "  mov x3, #0x22",
     "  mov x4, #0",
     "  mov x5, #0",
-    "  mov x8, #222",
+    "  mov x8, #{nr_mmap}",
     "  svc #0",
     "  mov x19, x0",
     // Two words in the first page, and nothing in the second.
@@ -41,14 +47,14 @@ global_asm!(
     "  mov x0, x19",
     "  mov x1, #0x2000",
     "  mov x2, #0",
-    "  mov x8, #226",
+    "  mov x8, #{nr_mprotect}",
     "  svc #0",
     "  cbnz x0, fail1",
     // mprotect(both pages, PROT_READ|PROT_WRITE)
     "  mov x0, x19",
     "  mov x1, #0x2000",
     "  mov x2, #3",
-    "  mov x8, #226",
+    "  mov x8, #{nr_mprotect}",
     "  svc #0",
     "  cbnz x0, fail2",
     // The words the guest wrote are still there.
@@ -78,9 +84,12 @@ global_asm!(
     "fail4:",
     "  mov x0, #4",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
+    nr_mmap = const abi::syscall::SYS_MMAP,
+    nr_mprotect = const abi::syscall::SYS_MPROTECT,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

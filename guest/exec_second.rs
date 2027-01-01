@@ -16,6 +16,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -29,11 +35,11 @@ global_asm!(
     "  add x1, x1, :lo12:argv",
     "  adrp x2, envp",
     "  add x2, x2, :lo12:envp",
-    "  mov x8, #221",
+    "  mov x8, #{nr_execve}",
     "  svc #0",
     // Reached only when the call was refused: X0 is the negated errno.
     "  neg x0, x0",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     "  ret",
     ".size _start, . - _start",
@@ -50,6 +56,8 @@ global_asm!(
     ".quad 0",
     "envp:",
     ".quad 0",
+    nr_execve = const abi::syscall::SYS_EXECVE,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

@@ -19,6 +19,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -31,15 +37,17 @@ global_asm!(
     "  mov x2, #6",
     "  clz w3, w2",
     "  rev w4, w3",
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  mov x0, #0",
     "  svc #0",
     "  ret",
     ".size _start, . - _start",
     "message:",
     "  .ascii \"hello\\n\"",
+    nr_write = const abi::syscall::SYS_WRITE,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

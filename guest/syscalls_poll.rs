@@ -13,6 +13,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -33,7 +39,7 @@ global_asm!(
     "  mov x2, x20",
     "  mov x3, #0",
     "  mov x4, #0",
-    "  mov x8, #73",
+    "  mov x8, #{nr_ppoll}",
     "  svc #0",
     "  cmp x0, #1",
     "  b.ne fail1",
@@ -50,7 +56,7 @@ global_asm!(
     "  mov x2, x20",
     "  mov x3, #0",
     "  mov x4, #0",
-    "  mov x8, #73",
+    "  mov x8, #{nr_ppoll}",
     "  svc #0",
     "  cbnz x0, fail2",
     "  ldrh w3, [x19, #6]",
@@ -65,7 +71,7 @@ global_asm!(
     "  mov x2, x20",
     "  mov x3, #0",
     "  mov x4, #0",
-    "  mov x8, #73",
+    "  mov x8, #{nr_ppoll}",
     "  svc #0",
     "  cmp x0, #1",
     "  b.ne fail3",
@@ -84,7 +90,7 @@ global_asm!(
     "  mov x0, #3",
     "  b done",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
     ".data",
@@ -93,6 +99,8 @@ global_asm!(
     ".zero 8",
     "zero_timeout:",
     ".zero 16",
+    nr_ppoll = const abi::syscall::SYS_PPOLL,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]
