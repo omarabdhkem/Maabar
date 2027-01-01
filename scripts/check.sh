@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+#
+# One command that answers whether this repository is sound, cheapest check
+# first, stopping at the first failure. The three gate lines in
+# `crates/maabar-tests` are inside `cargo test`, so this is the whole gate and
+# not a subset of it.
+#
+# The guest fixtures are built by the tests themselves, which needs `rustc` with
+# the `aarch64-unknown-none` target: `rustup target add aarch64-unknown-none`.
+# Without it the tests fail on `guest fixture build failed`, which is a toolchain
+# problem rather than a repository problem and is said so here rather than
+# discovered by whoever runs it next.
+#
+# Usage: scripts/check.sh [--fast]   (--fast skips the release-profile run)
+set -euo pipefail
+
+fast=0
+if [ "${1:-}" = "--fast" ]; then
+    fast=1
+fi
+
+step() {
+    printf '\n== %s\n' "$1"
+}
+
+step "format"
+cargo fmt --all -- --check
+
+step "clippy"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+step "tests"
+cargo test --workspace --locked
+
+if [ "$fast" -eq 0 ]; then
+    step "tests, release profile"
+    cargo test --workspace --locked --release
+fi
+
+printf '\nall checks passed\n'
