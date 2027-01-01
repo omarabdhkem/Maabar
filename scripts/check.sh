@@ -40,6 +40,13 @@ step "census"
 # the merge, because it is the only step here that checks a number.
 sh scripts/test-census.sh
 
+step "guest fixtures"
+# The tests read generated aarch64 ELFs from guest/bin, and that directory is
+# not committed. Building them here is what makes a fresh clone green without
+# anyone remembering to run this first - the failure it prevents is a test that
+# reports a missing fixture and looks like a broken test.
+sh scripts/build-guest.sh
+
 step "tests"
 cargo test --workspace --locked
 
