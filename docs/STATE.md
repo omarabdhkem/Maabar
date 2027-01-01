@@ -1248,3 +1248,14 @@ What that changed, measured at this head:
   branch's fall-through when the target leaves it, so each reached target is two units), and
   the refused-word fixture is ignored because its word is `UDF #0`, which is no longer
   refused.
+## Measuring a hung run in this environment
+
+- `strace -c -p <pid>` cannot be used here. Attaching is refused with `ptrace(PTRACE_SEIZE,
+  ...): Operation not permitted`, because `/proc/sys/kernel/yama/ptrace_scope` forbids a
+  process from tracing a sibling it did not start. This is a limit of the environment, not of
+  strace: `strace ./target/debug/maabar ...` works, because strace starts the process itself.
+  A census of an already-running emulator therefore has to come from inside the emulator, not
+  from the operating system.
+- Reading `/proc/<pid>/status`, `/proc/<pid>/wchan` and `/proc/<pid>/stat` still works, and
+  those are what separated a spinning guest from a blocked one.
+- `cargo` in this checkout lives at `~/.cargo/bin` and is not on `PATH` in a non-login shell.
