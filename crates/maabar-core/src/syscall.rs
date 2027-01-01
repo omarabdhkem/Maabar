@@ -120,6 +120,11 @@ pub fn call(number: u64) -> Option<Call> {
         73 => "ppoll",
         78 => "readlinkat",
         99 => "set_robust_list",
+        // `rseq` is answered, not refused: the answer is the `ENOSYS` a kernel built
+        // without `CONFIG_RSEQ` gives, which is a value the guest acts on rather than
+        // a call this emulator does not know. It belongs in this table, and listing
+        // it in both is what the test beside it exists to catch.
+        293 => "rseq",
         160 => "uname",
         163 => "getrlimit",
         169 => "gettimeofday",

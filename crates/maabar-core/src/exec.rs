@@ -1944,8 +1944,18 @@ mod map_tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../guest/bin")
             .join(format!("{name}.elf"));
-        let mut bytes =
-            std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        // A missing fixture is not a broken engine, and the panic should say so:
+        // `guest/bin` is generated and gitignored, so a fresh clone has none of
+        // these until `scripts/build-guest.sh` has run. Saying that here is the
+        // difference between a reader who runs the script and one who goes looking
+        // for a bug in the loader.
+        let mut bytes = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}. The guest fixtures are generated, not committed: run \
+                 `scripts/build-guest.sh` (it needs `rustup target add aarch64-unknown-none`).",
+                path.display()
+            )
+        });
         bytes[0x28..0x30].fill(0);
         bytes[0x3c..0x40].fill(0);
         bytes
