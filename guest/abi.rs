@@ -159,4 +159,6 @@ pub mod syscall {
     pub const SYS_WAIT4: u64 = 260;
     pub const SYS_WRITE: u64 = 64;
     pub const SYS_WRITEV: u64 = 66;
+    /// `sendfile(out_fd, in_fd, offset, count)`: copy a file's bytes to a descriptor.
+    pub const SYS_SENDFILE: u64 = 71;
 }

@@ -1309,3 +1309,15 @@ Twice now the census has named the wrong next thing and a real program has named
 LDPSW came from `busybox ls -l` refusing at `0x488460`, and `sendfile` comes from
 `busybox cat` refusing at syscall 71. **The rule: choose the next slice from a program that
 stops, and use the census only to explain why the word it stopped on is refused.**
+
+## A named table is a second copy of a fact
+
+`sendfile` was implemented in the emulator's table and not in the fixture header's, and
+`the_fixture_header_and_the_emulator_agree_on_every_syscall_number` failed in CI rather than in
+a run. That is the second time tonight a table and its partner disagreed: the first was an
+instruction-form mask that named one family and matched another.
+
+Both were caught by a check and neither by a test that ran a program, which is the point. **A
+named table is a second copy of a fact, and every second copy needs a check that compares it to
+the first.** When adding an entry to one, the question is not "does the program work" but "which
+other list says this too".
