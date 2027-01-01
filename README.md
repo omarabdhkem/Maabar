@@ -107,14 +107,24 @@ cargo test --workspace          # the suite
 cargo fmt --all --check         # formatting
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/test-census.sh          # the tests are the ones the census lists
+scripts/check-doc-counts.py     # the counts this page states are the tree's
 ```
 
-The last one exists because a change deleted five tests and the suite stayed green: a block
+The census check exists because a change deleted five tests and the suite stayed green: a block
 replacement whose range covered more than it was meant to. The census is a list of test names, and
 the check fails when the tree and the list disagree, so removing a test is a visible two-line change
-rather than a suite that is quietly smaller. `scripts/test-census.sh --update` rewrites it.
+rather than a suite that is quietly smaller. `scripts/test-census.sh --update` rewrites it. It holds
+239 test names, and the count below is checked rather than trusted.
 
-All three pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
+The last one is the same idea for this page. It holds 58 guest fixtures, and the number of fixtures
+and the number of tests above are compared with `scripts/build-guest.sh` and the census by
+`scripts/check-doc-counts.py`, which fails when a count here disagrees with the tree, and also when
+the sentence stating it is gone. So adding a test or a fixture is a change to this page in the same
+commit, and the number here cannot drift away from the thing it describes. Only this page is read:
+the numbers in `docs/STATE.md` and the milestone documents are pinned to a commit, and comparing
+them with today's tree would fail forever.
+
+All of them pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
 the `aarch64-unknown-none` target and `rust-lld`, which the standard rustup toolchain has.
 
 Every test binary builds all the guest fixtures the first time it needs one, so running two of them
@@ -173,7 +183,7 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the fifty-eight AArch64 test images
+./scripts/build-guest.sh          # the 58 AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call

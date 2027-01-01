@@ -125,7 +125,7 @@ does not pretend to have them.
    engine lays out rather than from `std`. It is written down here so nobody rediscovers it as a
    surprise in the middle of the number map.
 
-## Step 5, landed at `048a9f3`
+## Step 5, landed at `790efb9`
 
 The steps above are the plan as it was written. This is what the tree does now.
 
@@ -156,9 +156,11 @@ The three proofs, each with what would have to go wrong for it to fail:
 - `a_guest_connects_to_the_host_and_reads_its_echo` is the same connection end to end through a guest:
   a real non-blocking connect, a real poll, a real echo.
 
-Measured at `048a9f3`: core lib 83 passed; census 190 tests, all in the census; clippy clean with
+Measured at milestone 16: core lib 83 passed; census 190 tests, all in the census; clippy clean with
 `-D warnings`; the files suite 14 tests in two filtered halves, `-- guest` 9 passed and
-`-- --skip guest` 5 passed, which partition it - 9 plus 5 is 14.
+`-- --skip guest` 5 passed, which partition it - 9 plus 5 is 14. The head those numbers were taken
+on is not in this repository any more, so they are a figure for that milestone rather than a claim
+about this tree.
 
 ## Step 5 in detail: the connect that does not wait, and `SO_ERROR` with it
 

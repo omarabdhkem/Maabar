@@ -130,8 +130,10 @@ does not retry: the moment the descriptor is non-blocking, every operation on th
 `tcp_echo` fixture is that program, and it is what caught the change - it now does the poll-and-
 `SO_ERROR` protocol itself.
 
-Measured at `048a9f3`: core lib 83 passed, census 190, clippy clean, and the files suite 14 tests in
-two filtered halves (`-- guest` 9, `-- --skip guest` 5) that partition it.
+Measured at milestone 16: core lib 83 passed, census 190, clippy clean, and the files suite 14 tests
+in two filtered halves (`-- guest` 9, `-- --skip guest` 5) that partition it. The head those numbers
+were taken on is not in this repository any more, so they cannot be re-checked here: they are a
+figure for that milestone, not a claim about this tree, whose census lists 239 tests.
 
 ## One process runs at a time, and that is the next milestone
 
@@ -155,7 +157,8 @@ word - so today's failure is a printed "the child never ran" and not a dead test
 
 Not a fixture written to fit: `/workspace/probe/hello_aarch64` is a statically linked Rust binary with
 `std` behind it, 5,130,736 bytes, sha256 `6e0d1975b8304e80e39b5e2c...`, built from an 89-byte
-`hello.rs` that sums 1..=10, prints and exits 3. Run through the engine at `246e706`:
+`hello.rs` that sums 1..=10, prints and exits 3. Run through the engine at the pin of that day,
+which is no longer in the engine's history:
 
 ```
 hello 55
@@ -604,13 +607,13 @@ a body that was not carried dispatches, so the bound costs dispatches rather tha
 
 Later pins on this branch, with what each number is evidence for. At `8b7db1e` the run moves twelve
 bytes and stops on `0xb374cf43` at the same body's offset 36 - the bitfield insert form, which the
-engine decodes and refuses on purpose. At `c2a6265` that word lowers, the guest leaves `alloc_slot`
-for `__libc_malloc_impl`, and the run reaches 113 translations, 13 entries and 12 syscalls with
-`out_bytes=0`, then refuses `0x6b140074` (`subs w20, w3, w20`) at `__libc_malloc_impl+0x390`, a
-32-bit ADDS/SUBS the decoder has no arm for. `c2a6265` has a known-wrong path: its BFI half is
-wrong, and the run's word is BFI - immr 52, imms 51, so lsb 12 and width 40 - which is the wrong
-half, so 113 at that pin is evidence that the guest moved and nothing crashed, not evidence that its
-values were right. At `e4ce4bb`, the engine's amended insert, merged as main `db86a52`, the run
+engine decodes and refuses on purpose. At the next pin - one that is no longer in the engine's
+history - that word lowers, the guest leaves `alloc_slot` for `__libc_malloc_impl`, and the run
+reaches 113 translations, 13 entries and 12 syscalls with `out_bytes=0`, then refuses `0x6b140074`
+(`subs w20, w3, w20`) at `__libc_malloc_impl+0x390`, a 32-bit ADDS/SUBS the decoder has no arm
+for. That pin has a known-wrong path: its BFI half is wrong, and the run's word is BFI - immr 52,
+imms 51, so lsb 12 and width 40 - which is the wrong half, so 113 at that pin is evidence that the
+guest moved and nothing crashed, not evidence that its values were right. At `e4ce4bb`, the engine's amended insert, merged as main `db86a52`, the run
 reproduces that position byte for byte: 113 translations, 13 entries, 12 syscalls, `out_bytes=0`,
 the same refusal at `__libc_malloc_impl+0x390`. That position is therefore the baseline - it was
 reached through an insert that is right for the word it passed through (BFI, immr 52, imms 51).
@@ -986,7 +989,7 @@ stack is not a controlled read. Both CAS fixtures target a mapped data slot that
 (3.61%), 1496 distinct, 110 classes - against 2875 (3.87%) at `eed05d3`, 3485 (4.69%) at `4761edf`
 and 5971 (8.04%) at `faee369`.
 
-### At `7757bd9`: the run reaches its own `write`, with a length the engine invented
+### The run reaches its own `write`, with a length the engine invented
 
 The swap lowers and the guest gets as far as asking to write. It stops with
 `write(1, 0x20170b, 0xffffffffffffff65)` answered `-14` (EFAULT) and then a `GuestFault` with no

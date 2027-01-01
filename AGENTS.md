@@ -5,7 +5,7 @@ page owns; the point of this file is the route.
 
 | to find | read |
 | --- | --- |
-| the gate, and how long it takes | `scripts/check.sh` - format, clippy, tests in both profiles, about 40 s cold. `CONTRIBUTING.md` says what it proves |
+| the gate, and how long it takes | `scripts/check.sh` - format, clippy, the census, the counts README states, tests in both profiles, about 40 s cold. `CONTRIBUTING.md` says what it proves |
 | where the work is, what closed, what is open | `docs/STATE.md`, newest section first |
 | what building against the engine turned up, each finding attributed to a Barzek commit | `docs/ENGINE-FINDINGS.md` |
 | the milestone being built and its authority | `docs/MILESTONE-<n>.md`, and `docs/STATE.md` for which one is current |

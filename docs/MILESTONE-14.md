@@ -35,16 +35,19 @@ read and write them, and it is its own step so it can be green on its own.
 
 ## The steps, in the order I would take them
 
-1. **`AddressSpace::duplicate`.** Done, in `8872c71`. Every region's bytes copied into a new `GuestMemory`, the layout
+Steps 1 to 3 name the commits that did them. Those commits are not in this history any more, so
+the steps are recorded by what they did rather than by a hash that resolves nowhere.
+
+1. **`AddressSpace::duplicate`.** Done. Every region's bytes copied into a new `GuestMemory`, the layout
    copied with it, and the stack's own bytes written over the fresh stack the engine allocates. A pure
    addition: every existing test and the golden record must stay green, and that is what says it
    changed nothing. The test: the copy reads the same bytes at the same addresses, and a write to one
    of them is not visible in the other.
-2. **Objects that can be two.** Done, in `eb55ee1`. Files, directories and pipes behind `Rc<RefCell<..>>`, so a copied
+2. **Objects that can be two.** Done. Files, directories and pipes behind `Rc<RefCell<..>>`, so a copied
    descriptor table points at the same objects. Still no new call: the proof is a unit test with two
    `Process` values made by `Process::forked()`, one pipe between them, a write through one and a read
    through the other, and a file offset that moves for both.
-3. **`Answer::Fork`.** Done, in `fceaa88` (the extraction) and the commit after it. Its first move was an extraction, the same shape as execve's step 1: the loop
+3. **`Answer::Fork`.** Done: first the extraction, and the commit after it. Its first move was an extraction, the same shape as execve's step 1: the loop
    body leaves `run_one_image` as `run_loop(image, bodies, entry, space, process, registers, runtime,
    ...)`, so a child's duplicated address space and forked process can be run by the same code with its
    own runtime over the same bodies. Nothing else changes in that move, and every test and the golden

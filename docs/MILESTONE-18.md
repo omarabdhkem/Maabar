@@ -374,7 +374,9 @@ and every seed in one pass, sharing the words already decoded so the cost is the
 the seeds rather than their product. A body a table named keeps its place and its extent;
 the walk only adds what the tables left out.
 
-Measured at `1bf1c76`, debug build, with `cargo run -p maabar-core --example bodycost`:
+Measured during this milestone, debug build, with `cargo run -p maabar-core --example bodycost`.
+The head it was measured at is not in this repository any more, so these are the numbers as
+recorded then:
 
 | image | seeds | bodies | words | map build |
 | --- | --- | --- | --- | --- |
@@ -383,7 +385,7 @@ Measured at `1bf1c76`, debug build, with `cargo run -p maabar-core --example bod
 
 `hello-nosym` now runs to the end the program names: it prints `hello from arm64` and exits
 42, in 850 steps and 13 translations, against exit 1 before. Busybox's map grew from 23,518
-bodies and 176 ms at `66322d3` to 39,817 bodies and 404 ms: the walk adds 16,299 bodies and
+bodies and 176 ms before the walk to 39,817 bodies and 404 ms: the walk adds 16,299 bodies and
 228 ms to a distribution image's map.
 
 The first version of the merge scanned the table's bodies for every walked body and took
