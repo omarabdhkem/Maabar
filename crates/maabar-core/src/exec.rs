@@ -1641,29 +1641,30 @@ fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
     Some(body.bytes[offset..].to_vec())
 }
 
-/// The name of the function that holds `address`, with the offset into it.
-/// The body an address falls in, with the offset the address sits at inside it.
-///
-/// `name+0x4` is the difference between "it is in one of these bodies" and "it
-/// is at +0x4 in this one", and the second is what makes a refusal diagnosable
-/// without opening the library. `name_of` stays name-only for the fields that
-/// already carry the offset beside it.
-fn name_and_offset(bodies: &[FunctionBody], address: u64) -> String {
-    match bodies
-        .iter()
-        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
-    {
-        Some(body) => format!("{}+0x{:x}", body.name, address - body.address),
-        None => format!("0x{address:x}"),
-    }
-}
-
+/// The name of the function that holds `address`. The offset, where a caller
+/// needs one, is carried beside this rather than in it.
 fn name_of(bodies: &[FunctionBody], address: u64) -> String {
     match bodies
         .iter()
         .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
     {
         Some(body) => body.name.clone(),
+        None => format!("0x{address:x}"),
+    }
+}
+
+/// The body an address falls in, with the offset the address sits at inside it.
+///
+/// `name+0x4` is the difference between "it is in one of these bodies" and "it
+/// is at +0x4 in this one", and the second is what makes a refusal diagnosable
+/// without opening the library. `name_of` stays name-only for the fields that
+/// already carry the offset beside them.
+fn name_and_offset(bodies: &[FunctionBody], address: u64) -> String {
+    match bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+    {
+        Some(body) => format!("{}+0x{:x}", body.name, address - body.address),
         None => format!("0x{address:x}"),
     }
 }
