@@ -148,7 +148,6 @@ pub fn call(number: u64) -> Option<Call> {
         167 => "prctl",
         172 => "getpid",
         173 => "getppid",
-        293 => "rseq",
         174 => "getuid",
         175 => "geteuid",
         176 => "getgid",
