@@ -1,0 +1,11 @@
+# Normalize line endings in the working tree and in archives.
+* text=auto eol=lf
+
+# Agent instructions are tracked, so a clone carries them and another agent can
+# pick the work up. They must never ship in a release artifact, and this file is
+# the only thing that keeps them out of the archives GitHub builds on its own.
+/AGENTS.md export-ignore
+/CLAUDE.md export-ignore
+/.github export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
