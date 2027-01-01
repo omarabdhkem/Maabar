@@ -1,42 +1,51 @@
-#!/bin/sh
-# The gate, in one place, stopping at the first thing that fails.
+#!/usr/bin/env bash
 #
-# Every check this repository asks for is here, in the order that finds the
-# cheapest failure first, and each one's own exit status is the script's: nothing
-# is piped, because a pipeline reports the status of its last command and a gate
-# that reports the wrong status is a gate that hides a failure.
+# One command that answers whether this repository is sound, cheapest check
+# first, stopping at the first failure. The three gate lines in
+# `crates/maabar-tests` are inside `cargo test`, so this is the whole gate and
+# not a subset of it.
 #
-# Usage:
-#   scripts/check.sh                 the whole gate
-#   scripts/check.sh fmt clippy      only the steps named
+# The guest fixtures are built by the tests themselves, which needs `rustc` with
+# the `aarch64-unknown-none` target: `rustup target add aarch64-unknown-none`.
+# Without it the tests fail on `guest fixture build failed`, which is a toolchain
+# problem rather than a repository problem and is said so here rather than
+# discovered by whoever runs it next.
 #
-# The steps are fmt, clippy, census, tests. `tests` needs the real image and the
-# kernel, through MAABAR_IMAGE and MAABAR_QEMU, the same way `cargo test` does; the
-# golden tests say what they are missing if they are not set.
-set -eu
-root=$(dirname "$0")/..
-cd "$root"
-PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-export PATH
+# Usage: scripts/check.sh [--fast]   (--fast skips the release-profile run)
+set -euo pipefail
 
-step_fmt() { cargo fmt --all --check; }
-step_clippy() { cargo clippy --workspace --all-targets -- -D warnings; }
-step_census() { sh scripts/test-census.sh; }
-step_tests() { cargo test --workspace; }
-
-if [ "$#" -eq 0 ]; then
-    set -- fmt clippy census tests
+fast=0
+if [ "${1:-}" = "--fast" ]; then
+    fast=1
 fi
 
-for step in "$@"; do
-    case "$step" in
-        fmt | clippy | census | tests) ;;
-        *)
-            printf 'no such step: %s (fmt, clippy, census, tests)\n' "$step" >&2
-            exit 2
-            ;;
-    esac
-    printf '== %s\n' "$step"
-    "step_$step"
-done
-printf 'the gate passed: %s\n' "$*"
+step() {
+    printf '\n== %s\n' "$1"
+}
+
+step "commit identity"
+# First, before anything slower: a commit that counts for nobody is a worse
+# failure than a test that fails, because the build goes green either way.
+python3 scripts/check-commit-identity.py
+
+step "format"
+cargo fmt --all -- --check
+
+step "clippy"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+step "census"
+# The census is a measurement, not a build: it walks the corpus and prints what
+# the translator refused. Kept from the branch's own gate rather than dropped in
+# the merge, because it is the only step here that checks a number.
+sh scripts/test-census.sh
+
+step "tests"
+cargo test --workspace --locked
+
+if [ "$fast" -eq 0 ]; then
+    step "tests, release profile"
+    cargo test --workspace --locked --release
+fi
+
+printf '\nall checks passed\n'

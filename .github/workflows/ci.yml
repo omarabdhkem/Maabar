@@ -1,0 +1,41 @@
+name: CI
+
+# Every branch, not only main. A `pull_request` filter on `main` means a pull
+# request opened against a feature branch never runs these jobs, and GitHub
+# reports the required checks as permanently "Expected - waiting for status to
+# be reported", so the pull request can never merge. That defect is in Barzek's
+# workflow; this one does not repeat it.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: gate (format, clippy, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The identity check reads the range being pushed, and refuses a
+          # shallow clone because a truncated history cannot say what is new.
+          fetch-depth: 0
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Add the freestanding target the guest fixtures need
+        # The tests build the guest fixtures themselves; without this target they
+        # fail on `guest fixture build failed`, which is a toolchain problem and
+        # not a repository problem.
+        run: rustup target add aarch64-unknown-none
+
+      - name: Gate
+        env:
+          COMMIT_IDENTITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/check.sh
