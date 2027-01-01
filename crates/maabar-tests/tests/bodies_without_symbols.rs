@@ -38,7 +38,15 @@ use maabar_core::Image;
 /// single-precision rows and `fcvt` that landed in PR #381 make 242 more
 /// addresses a body can start at. The count belongs to the pair (image, engine),
 /// which is why the pin is named here.
-const BUSYBOX_BODIES: usize = 40_059;
+///
+/// It is 39,507 since the body walk was cut to the executable sections. The walk
+/// bounded itself by the segment, and `PT_LOAD` groups `.text` with `.rodata`, so
+/// it read the strings and jump tables behind the last function as code: 552
+/// bodies started in `.rodata` and 421 refused words - "uppe", "thun",
+/// `0x03020100` - were counted as instructions the engine does not decode. The
+/// bodies now stop at the section that contains their start, which is the only
+/// boundary the file itself states.
+const BUSYBOX_BODIES: usize = 39_507;
 
 #[test]
 fn the_pinned_busybox_has_the_bodies_the_engine_found() {
@@ -62,4 +70,44 @@ fn the_pinned_busybox_has_the_bodies_the_engine_found() {
         BUSYBOX_BODIES,
         "the body count for the pinned busybox image moved"
     );
+}
+
+/// A body may not cross the end of the executable section it starts in.
+///
+/// The segment is not that boundary: `PT_LOAD` groups everything with the same
+/// permissions, and in the pinned image `.rodata` follows `.text` inside one
+/// executable segment. A walk that only knows segments therefore runs on into the
+/// strings and decodes them, which is how a census reported 421 data words as
+/// instructions. The section table says where the code ends, so this asserts the
+/// walk uses it.
+#[test]
+fn no_body_crosses_the_end_of_its_code_section() {
+    let path = Path::new("/tmp/busybox-arm64");
+    if !path.exists() {
+        eprintln!(
+            "skipped: {} is not here; run scripts/fetch-real-image.sh",
+            path.display()
+        );
+        return;
+    }
+    let bytes = std::fs::read(path).expect("the image reads");
+    let image = Image::parse(&bytes).expect("the image parses");
+    assert!(
+        !image.code_sections.is_empty(),
+        "the image states its executable sections, which is what the bound is"
+    );
+    let bodies = image.function_bodies().expect("the loader finds bodies");
+    let mut crossed = 0usize;
+    for body in &bodies {
+        let section = image
+            .code_sections
+            .iter()
+            .find(|section| body.address >= section.start && body.address < section.end)
+            .expect("every body starts inside an executable section");
+        let end = body.address + body.bytes.len() as u64;
+        if end > section.end {
+            crossed += 1;
+        }
+    }
+    assert_eq!(crossed, 0, "bodies that run past the end of their section");
 }

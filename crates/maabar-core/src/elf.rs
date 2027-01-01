@@ -20,6 +20,10 @@ const PT_LOAD: u32 = 1;
 const PT_TLS: u32 = 7;
 /// Section header type for the static symbol table.
 const SHT_SYMTAB: u32 = 2;
+/// Section type: the section occupies no file space.
+const SHT_NOBITS: u32 = 8;
+/// Section flag: the section holds machine instructions.
+const SHF_EXECINSTR: u64 = 0x4;
 /// `STT_FUNC` in the low nibble of `st_info`.
 const STT_FUNC: u8 = 2;
 
@@ -178,6 +182,22 @@ pub struct FunctionBody {
     pub bytes: Vec<u8>,
 }
 
+/// One executable section: the range a body of code may occupy.
+///
+/// A segment is not this boundary. `PT_LOAD` groups everything with the same
+/// permissions, so a distribution image's `.text` and `.rodata` share one
+/// executable segment, and a walk that only knows segments reads the strings and
+/// jump tables after the last function as instructions. On the pinned busybox
+/// that is 421 words - "uppe", "thun", `0x03020100` - counted as refused
+/// instructions when the section they sit in says they are data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeSection {
+    /// Guest virtual address of the first byte.
+    pub start: u64,
+    /// Guest virtual address one past the last byte.
+    pub end: u64,
+}
+
 /// The image of a thread's initial thread-local storage.
 ///
 /// The bytes live inside a loadable segment at [`Self::address`]; this is the
@@ -206,6 +226,12 @@ pub struct Image {
     pub segments: Vec<Segment>,
     /// Symbols from the static symbol table.
     pub symbols: Vec<Symbol>,
+    /// The executable sections, sorted by address.
+    ///
+    /// The bound a function body may not cross. Empty when the file has no
+    /// section headers, in which case a caller that needs the bound has nothing
+    /// to clamp to and must say so rather than guess.
+    pub code_sections: Vec<CodeSection>,
     /// The thread-local storage image, when the image declares one.
     pub tls: Option<ThreadLocalStorage>,
     /// The program header table, when the file's headers are inside a segment
@@ -305,12 +331,24 @@ impl Image {
         }
 
         let mut symbols = Vec::new();
+        let mut code_sections: Vec<CodeSection> = Vec::new();
         for index in 0..shnum {
             let base = shoff
                 .checked_add(index * shentsize)
                 .ok_or(ElfError::BadHeader { field: "e_shoff" })?;
             let header = slice(bytes, base, 64)?;
             let kind = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes"));
+            let sh_flags = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+            if sh_flags & SHF_EXECINSTR != 0 && kind != SHT_NOBITS {
+                let address = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
+                let size = u64::from_le_bytes(header[32..40].try_into().expect("8 bytes"));
+                if size != 0 {
+                    code_sections.push(CodeSection {
+                        start: address,
+                        end: address.saturating_add(size),
+                    });
+                }
+            }
             if kind != SHT_SYMTAB {
                 continue;
             }
@@ -380,6 +418,7 @@ impl Image {
             entry,
             segments,
             symbols,
+            code_sections,
             tls,
             program_headers,
             bytes: bytes.to_vec(),
@@ -415,11 +454,11 @@ impl Image {
         // always done: it is the only one of the two sources that names a body, and a
         // name is what a slot, a fixture and a report are written in terms of. An image
         // with symbols therefore behaves exactly as it did before the seam existed.
-        let named = self.symbol_bodies();
-        if let Ok(bodies) = &named
-            && !bodies.is_empty()
-        {
-            return named;
+        match self.symbol_bodies() {
+            Ok(bodies) if !bodies.is_empty() => {
+                return Ok(self.clamp_to_code_sections(bodies));
+            }
+            _ => {}
         }
         // No symbols: a distribution binary. The engine's code map reads FDE starts
         // from `.eh_frame`, which a stripped image keeps, so the bodies come from
@@ -468,7 +507,45 @@ impl Image {
             }
         }
         bodies.sort_by_key(|body| body.address);
-        Ok(bodies)
+        Ok(self.clamp_to_code_sections(bodies))
+    }
+
+    /// Cut every body to the executable section that contains its start, and drop
+    /// a body whose start is in none.
+    ///
+    /// This is the rule that keeps data out of a census. A `PT_LOAD` segment
+    /// groups `.text` with `.rodata`, so a walk that stops at the segment's end
+    /// runs on past the last function into the strings and jump tables behind it
+    /// and decodes them as instructions: on the pinned busybox that was 421 of
+    /// 669 refused words, every one of them in `.rodata`. The section table says
+    /// where the code ends, so that is where the body is cut. A body whose start
+    /// is not inside an executable section is not code whatever named it, and is
+    /// dropped rather than cut to nothing.
+    ///
+    /// An image with no section headers has nothing to clamp to, and every body
+    /// comes back as it arrived: the file did not say where its code ends, and
+    /// inventing a boundary would be the same mistake pointing the other way.
+    fn clamp_to_code_sections(&self, bodies: Vec<FunctionBody>) -> Vec<FunctionBody> {
+        if self.code_sections.is_empty() {
+            return bodies;
+        }
+        let mut clamped = Vec::with_capacity(bodies.len());
+        for mut body in bodies {
+            let Some(section) = self
+                .code_sections
+                .iter()
+                .find(|section| body.address >= section.start && body.address < section.end)
+            else {
+                continue;
+            };
+            let room = usize::try_from(section.end - body.address).unwrap_or(usize::MAX);
+            body.bytes.truncate(body.bytes.len().min(room));
+            if body.bytes.is_empty() {
+                continue;
+            }
+            clamped.push(body);
+        }
+        clamped
     }
 
     /// The engine's bodies for this image, from its unwind tables.
