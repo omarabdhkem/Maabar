@@ -30,9 +30,9 @@ use translation_core::{
 use crate::elf::{FunctionBody, Image};
 use crate::error::MaabarError;
 use crate::report::{Exception, Refusal};
-use crate::space::AddressSpace;
+use crate::space::{AddressSpace, Region};
 use crate::state::GuestState;
-use crate::syscall::{self, Answer, FileDescriptors, StandardIo, Unanswered};
+use crate::syscall::{self, Answer, ExecRequest, Unanswered};
 
 /// Fault code the engine stores for `SVC #imm`.
 ///
@@ -46,10 +46,6 @@ pub const EXCEPTION_FAULT: u64 = 4;
 pub const BREAKPOINT_FAULT: u64 = 5;
 /// See [`EXCEPTION_FAULT`]: the code for `HLT #imm`.
 pub const HALT_FAULT: u64 = 6;
-/// See [`EXCEPTION_FAULT`]: the code for `UDF #imm`, the permanently-undefined
-/// encoding. The engine gives it its own code because it is a trap rather than
-/// a request: a body that carries alignment padding ends in these words.
-pub const UNDEFINED_FAULT: u64 = 7;
 
 /// How many supervisor calls one run may answer with a value.
 ///
@@ -57,6 +53,35 @@ pub const UNDEFINED_FAULT: u64 = 7;
 /// would loop forever, so the loop is bounded the way the engine bounds a chain:
 /// by a count, and the run fails when it is reached rather than hanging.
 pub const MAX_SYSCALLS: usize = 100_000;
+
+/// How many bodies one run may discover at a refusal site.
+///
+/// A discovery costs a map rebuild - measured at 176 ms on the pinned busybox, which is
+/// the number in `docs/MILESTONE-18.md` - so the bound is what keeps a guest that branches
+/// into garbage from paying it without end. Past this many, the map is order-dependent by
+/// construction and the refusal says so rather than looking like a property of the program.
+pub const MAX_DISCOVERIES: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`MAX_DISCOVERIES`].
+    ///
+    /// The equivalence test has to run the same program twice with the bound at a value
+    /// that binds and one that does not, and the shipped constant cannot express that. It
+    /// is a thread local rather than a parameter so the run's public signatures stay as
+    /// they are; nothing outside a test can reach it.
+    static DISCOVERY_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_DISCOVERIES) };
+}
+
+/// The bound this run applies to discoveries.
+fn discovery_limit() -> usize {
+    #[cfg(test)]
+    let limit = DISCOVERY_LIMIT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let limit = MAX_DISCOVERIES;
+    limit
+}
 
 /// How a run left the translated code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +98,6 @@ pub enum Fault {
     Breakpoint,
     /// The guest executed `HLT #imm`.
     Halt,
-    /// The guest executed `UDF #imm`, the permanently-undefined encoding.
-    Undefined,
     /// A call target could not be translated: the engine refused it, or the
     /// address is outside every region the map holds.
     CallTarget,
@@ -92,10 +115,24 @@ impl Fault {
             EXCEPTION_FAULT => Self::SupervisorCall,
             BREAKPOINT_FAULT => Self::Breakpoint,
             HALT_FAULT => Self::Halt,
-            UNDEFINED_FAULT => Self::Undefined,
             other => Self::Unknown(other),
         }
     }
+}
+
+/// One answered supervisor call: what it asked and what it got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallRecord {
+    /// The call number the guest put in `X8`.
+    pub number: u64,
+    /// The arguments from `X0..=X5`.
+    pub arguments: [u64; 6],
+    /// The value the call returned, or the exit status.
+    pub result: u64,
+    /// The general registers the guest had when it made the call.
+    pub before: [u64; 31],
+    /// The general registers handed back to the guest when the run resumed.
+    pub after: [u64; 31],
 }
 
 /// A guest memory fault the emulator could put an address on.
@@ -118,6 +155,45 @@ impl fmt::Display for GuestFault {
 }
 
 /// The result of one run.
+/// How many single-branch bodies a divergence replay follows before it stops.
+const DIVERGENCE_HOPS: usize = 8;
+
+/// How far a divergence replay runs before it gives up.
+const DIVERGENCE_INSTRUCTIONS: usize = 512;
+
+/// The last body a run entered, and where the two paths first disagree in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergenceReport {
+    /// The body's entry address.
+    pub body: u64,
+    /// The first instruction the translated path and the interpreter disagree on,
+    /// or `None` when they agree for the whole replay.
+    pub found: Option<DivergencePoint>,
+}
+
+/// One instruction where the two paths disagree, with the state each reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergencePoint {
+    /// How many instructions ran before the one that differs.
+    pub instruction: usize,
+    /// The address of the instruction that differs.
+    pub pc: u64,
+    /// The word at that address.
+    pub word: u32,
+    /// The registers the translated path reached.
+    pub translated: [u64; 31],
+    /// The registers the interpreter reached.
+    pub interpreted: [u64; 31],
+    /// The stack pointer the translated path reached.
+    pub translated_sp: u64,
+    /// The stack pointer the interpreter reached.
+    pub interpreted_sp: u64,
+    /// The flags the translated path reached, in the low byte.
+    pub translated_flags: u64,
+    /// The flags the interpreter reached, in the low byte.
+    pub interpreted_flags: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     /// Symbol the run was entered at.
@@ -134,6 +210,41 @@ pub struct Run {
     pub fault: Fault,
     /// Where a guest fault happened, when the interpreter reproduced it.
     pub guest_fault: Option<GuestFault>,
+    /// The stack pointer before and after each entry into the engine. The emulator
+    /// sees one entry per dispatcher turn, not per body: a unit chains its own bodies,
+    /// so a run of sixteen bodies can be two entries.
+    pub sp_by_entry: Vec<(u64, u64)>,
+    /// Eight bytes read from the guest's memory at each address asked for after the
+    /// run ended, in the order asked. `None` where the address is not mapped.
+    pub peeks: Vec<(u64, Option<u64>)>,
+    /// Every supervisor call the run answered, oldest first, with the arguments it
+    /// was given and the value it returned. A memory call's request and its answer
+    /// are what a reader needs to see whether an address came from the emulator.
+    pub syscall_log: Vec<SyscallRecord>,
+    /// The last writes to the watched guest register, oldest first, each with the
+    /// guest `pc` that made it.
+    pub register_history: Vec<(u64, u64)>,
+    /// The same writes, split by the supervisor call that ended each window: entry
+    /// `n` holds what the guest wrote between call `n-1` and call `n`.
+    pub register_windows: Vec<Vec<(u64, u64)>>,
+    /// The last stack-pointer writes the engine recorded, oldest first, each with
+    /// the guest `pc` that made it. The newest entry is the instruction that left
+    /// the pointer where the end of the run found it.
+    pub sp_history: Vec<(u64, u64)>,
+    /// The bodies the run entered, oldest first, when a trace was asked for. The
+    /// engine records one entry per translated unit entered, which is not the same as
+    /// one per guest call: a unit carries the callee and the return inside it, so a
+    /// chain of three calls can be one entry.
+    pub trace: Vec<translation_core::runtime::TraceEntry>,
+    /// The address the engine reported with the guest fault.
+    ///
+    /// Two different events arrive here and the engine's fault code does not tell
+    /// them apart: a branch to an address no body starts at (which is why it is not
+    /// a [`GuestFault`]), and a memory access the guest could not make (which is,
+    /// and carries that access's address). An address outside the image's loadable
+    /// range can only be the second: a branch to an address outside every region is
+    /// the call-target fault, which is a different code.
+    pub chain_exit: Option<u64>,
     /// The exception instruction the run stopped on, when it stopped on one.
     pub exception: Option<Exception>,
     /// The status a guest asked for with `exit` or `exit_group`.
@@ -142,11 +253,97 @@ pub struct Run {
     pub stdout: Vec<u8>,
     /// Bytes the guest wrote to standard error.
     pub stderr: Vec<u8>,
+    /// Lines the run has to say about itself: a capability it was not granted and a
+    /// call refused because of it. Empty for a run that was refused nothing.
+    pub notes: Vec<String>,
     /// How many supervisor calls the run answered.
     pub syscalls: usize,
     /// How many call targets the runtime translated, which is a cache miss
     /// count: a second run of the same image translates nothing new.
     pub translations: usize,
+    /// How many guest instructions the run executed, summed over its entries.
+    ///
+    /// The engine counts down a step allowance per entry and resets it on every
+    /// entry, so the total is what each entry used: the allowance minus what was
+    /// left when it returned. A run that falls off the end of a body and a run that
+    /// exhausts the allowance both end without an address, and this is what tells
+    /// them apart.
+    pub steps: usize,
+    /// How many times the emulator entered the engine: once for the entry, and
+    /// once for every supervisor call it answered and came back from. It is not
+    /// the number of translated blocks entered - a unit chains its own blocks
+    /// without returning to the emulator, and the engine reports no count for
+    /// that - so it is the emulator's side of the traffic and nothing more.
+    pub engine_entries: usize,
+    /// The processes this run forked, in the order it forked them, each with the
+    /// status it exited with when it did. A child that never exits has none, which is
+    /// a fact about the run rather than a zero.
+    pub children: Vec<(u64, Option<u8>)>,
+    /// The last body the run entered and where the translated path and the
+    /// reference interpreter first disagree in it, when divergence was asked for.
+    pub divergence: Option<DivergenceReport>,
+}
+
+/// What one image's run did.
+///
+/// A run is one process, and a process can be more than one image: a guest that
+/// execs keeps its descriptors, its root and its working directory and runs
+/// something else. The two are kept apart here so the loop that runs a process
+/// cannot forget the second case: an `exec` request that is dropped would be a run
+/// that silently stopped where the guest asked it to continue.
+enum Step {
+    /// The image ran to its end.
+    Ended(Box<Run>),
+    /// The image asked to be replaced: what it did so far, and what it asked for.
+    Exec(Box<Run>, ExecRequest),
+}
+
+impl Run {
+    /// This run, with what an earlier image in the same process did added to it.
+    ///
+    /// A process that execs is one run to the person reading it: the steps, the
+    /// translations and the calls of every image add up, and the calls stay in the
+    /// order they happened. The output is the concatenation, because each image's
+    /// bytes were taken from the process as it wrote them. Everything else - the
+    /// entry, the final state, the exit - is the last image's, because that is the
+    /// image the run ended in.
+    fn preceded_by(mut self, earlier: Run) -> Run {
+        let Run {
+            steps,
+            translations,
+            syscalls,
+            engine_entries,
+            sp_by_entry,
+            syscall_log,
+            register_windows,
+            stdout,
+            stderr,
+            mut children,
+            ..
+        } = earlier;
+        self.steps += steps;
+        self.translations += translations;
+        self.syscalls += syscalls;
+        self.engine_entries += engine_entries;
+        let mut all_sp = sp_by_entry;
+        all_sp.extend(self.sp_by_entry);
+        self.sp_by_entry = all_sp;
+        let mut all_calls = syscall_log;
+        all_calls.extend(self.syscall_log);
+        self.syscall_log = all_calls;
+        let mut all_windows = register_windows;
+        all_windows.extend(self.register_windows);
+        self.register_windows = all_windows;
+        children.extend(self.children);
+        self.children = children;
+        let mut all_out = stdout;
+        all_out.extend(self.stdout);
+        self.stdout = all_out;
+        let mut all_err = stderr;
+        all_err.extend(self.stderr);
+        self.stderr = all_err;
+        self
+    }
 }
 
 /// Run an image, entered at `entry_symbol` or at the image's own entry point.
@@ -183,7 +380,240 @@ pub fn run_image_with_slots(
     arguments: [u64; 6],
     slots: &[(u64, u64)],
 ) -> Result<Run, MaabarError> {
-    let bodies = image.function_bodies()?;
+    run_image_traced(image, entry_symbol, arguments, slots, None)
+}
+
+/// Run an image, keeping the last `trace` body entries when one is asked for.
+///
+/// The engine records an entry into a translated unit, not a guest call, and costs
+/// one null check per entry when it is off.
+pub fn run_image_traced(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+) -> Result<Run, MaabarError> {
+    run_image_observed(image, entry_symbol, arguments, slots, trace, &[])
+}
+
+/// Run an image, and read eight bytes from each address in `peeks` when it ends.
+pub fn run_image_observed(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+) -> Result<Run, MaabarError> {
+    run_image_watching(
+        image,
+        entry_symbol,
+        arguments,
+        slots,
+        trace,
+        peeks,
+        None,
+        false,
+        None,
+        syscall::Permissions::none(),
+    )
+}
+
+/// Run an image with a directory its guest paths resolve under.
+///
+/// Without a root the guest has no files: its three streams, `/dev/null`, and a
+/// refusal by name for every other path. With one, an `openat` of a path under
+/// that directory opens the host file, which is the whole of the file model.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn run_image_with_root(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    root: Option<&std::path::Path>,
+) -> Result<Run, MaabarError> {
+    run_image_watching(
+        image,
+        entry_symbol,
+        arguments,
+        &[],
+        None,
+        &[],
+        None,
+        false,
+        root,
+        syscall::Permissions::none(),
+    )
+}
+
+/// Run an image with a root and with the capabilities the caller grants it.
+///
+/// A run that does not grant the network makes `socket` and `socketpair` answer
+/// `EACCES` by name. The convenience entry points grant nothing, so a caller that
+/// wants a socket says so here rather than inheriting it from a helper.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn run_image_with_root_and_permissions(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    root: Option<&std::path::Path>,
+    permissions: syscall::Permissions,
+) -> Result<Run, MaabarError> {
+    run_image_watching(
+        image,
+        entry_symbol,
+        arguments,
+        &[],
+        None,
+        &[],
+        None,
+        false,
+        root,
+        permissions,
+    )
+}
+
+/// Run an image with a watch on one guest register, with a process of its own.
+///
+/// The engine records every write to that register with the guest `pc` that made
+/// it, which is the difference between a value the guest put somewhere and one
+/// this emulator put there for it.
+///
+/// # Errors
+///
+/// As [`run_image`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_watching(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+    watched_register: Option<u8>,
+    diverge: bool,
+    root: Option<&std::path::Path>,
+    permissions: syscall::Permissions,
+) -> Result<Run, MaabarError> {
+    run_image_watching_with_argv(
+        image,
+        entry_symbol,
+        arguments,
+        slots,
+        trace,
+        peeks,
+        watched_register,
+        diverge,
+        root,
+        permissions,
+        &[],
+    )
+}
+
+/// The same, with the argument vector a kernel would have laid out.
+///
+/// A process the emulator starts is given its own name and nothing else, which
+/// is a plausible entry and nothing more. A program that dispatches on its own
+/// name - busybox being the obvious one - cannot be exercised at all until it
+/// can be told what to call itself and what to run, so the caller may supply the
+/// words here: `argv[0]` is the name, the rest are arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_watching_with_argv(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+    watched_register: Option<u8>,
+    diverge: bool,
+    root: Option<&std::path::Path>,
+    permissions: syscall::Permissions,
+    argv: &[Vec<u8>],
+) -> Result<Run, MaabarError> {
+    let mut process = syscall::Process::new(0, 0);
+    process.set_root(root.map(std::path::Path::to_path_buf));
+    process.set_permissions(permissions);
+    // The image the process is running, which is a different one after an exec.
+    // The first is the caller's; every later one is parsed from the request that
+    // asked for it, so `held` owns what `current` borrows.
+    let mut held: Option<Image>;
+    let mut current = image;
+    let mut so_far: Option<Run> = None;
+    let mut exec_request: Option<ExecRequest> = None;
+    loop {
+        match run_one_image(
+            current,
+            entry_symbol,
+            arguments,
+            slots,
+            argv,
+            trace,
+            peeks,
+            watched_register,
+            diverge,
+            &mut process,
+            exec_request.as_ref(),
+        )? {
+            Step::Ended(run) => {
+                return Ok(match so_far {
+                    Some(earlier) => run.preceded_by(earlier),
+                    None => *run,
+                });
+            }
+            Step::Exec(run, request) => {
+                // The header was checked when the call was answered; this is the
+                // parse that reads the rest of the image, and its complaint is the
+                // stop a malformed one gets.
+                let next = Image::parse(&request.image)?;
+                exec_request = Some(request);
+                held = Some(next);
+                current = held.as_ref().expect("the image just parsed");
+                so_far = Some(match so_far {
+                    Some(earlier) => run.preceded_by(earlier),
+                    None => *run,
+                });
+            }
+        }
+    }
+}
+
+/// One image's run, with a process that outlives it.
+///
+/// This is the body of a run: the code map, the loop, and the report, for one
+/// image. A run that execs calls it again with the next image and the same
+/// process, which is why the process is a parameter and not something this
+/// function builds, and why an `exec` comes back as a [`Step::Exec`] rather than
+/// as a report: the run is not over, only this image is.
+///
+/// The engine records every write to a watched register with the guest `pc` that made it,
+/// which is the difference between a value the guest put somewhere and one this
+/// emulator put there for it.
+///
+/// # Errors
+///
+/// As [`run_image`].
+#[allow(clippy::too_many_arguments)]
+fn run_one_image(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    argv: &[Vec<u8>],
+    trace: Option<usize>,
+    peeks: &[u64],
+    watched_register: Option<u8>,
+    diverge: bool,
+    process: &mut syscall::Process,
+    exec: Option<&ExecRequest>,
+) -> Result<Step, MaabarError> {
+    let mut bodies = image.function_bodies()?;
     if bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
     }
@@ -201,50 +631,300 @@ pub fn run_image_with_slots(
         .map(|body| body.name.clone())
         .unwrap_or_else(|| format!("0x{entry_address:x}"));
 
-    let mut space = AddressSpace::from_image(image)?;
-    let map = code_map(&bodies, slots)?;
-    let runtime = TranslationRuntime::new(map);
+    // An exec'd image is entered the way a kernel enters one: the guest's own
+    // vectors on the stack, and no argument registers. The registers are the
+    // caller's for the first image, because a run entered at a symbol is the
+    // emulator's own idea of a process rather than a kernel's.
+    let mut space = match exec {
+        Some(request) => AddressSpace::from_image_with_arguments(
+            image,
+            &request.argv,
+            &request.envp,
+            &request.guest_path,
+        )?,
+        None if argv.is_empty() => AddressSpace::from_image(image)?,
+        None => AddressSpace::from_image_with_arguments(
+            image,
+            argv,
+            &[],
+            std::str::from_utf8(&argv[0]).unwrap_or("maabar"),
+        )?,
+    };
+    let arguments = if exec.is_some() { [0u64; 6] } else { arguments };
+    let (map, mut segments) = code_map(&bodies, slots)?;
+    let mut runtime = TranslationRuntime::new(map);
+    if let Some(capacity) = trace {
+        runtime.enable_trace(capacity);
+    }
+    runtime.watch_register(watched_register);
+    if diverge {
+        runtime.arm_snapshots();
+    }
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
+    let sp = space.stack_pointer();
     let mut registers = [0u64; 31];
     registers[..arguments.len()].copy_from_slice(&arguments);
-    // The runtime assigns `pc` from the address it enters each block at, so this
-    // is the dispatcher's kind of context and not one this site enters itself.
-    let mut context = GuestContext::dispatched();
+    let layout = space.layout();
+    let image_end = layout
+        .regions
+        .iter()
+        .filter(|region| region.kind == crate::space::RegionKind::Image)
+        .map(Region::end)
+        .max()
+        .unwrap_or(layout.stack_base);
+    let mapping_top = layout.tls.map_or(layout.guard_base, |tls| tls.base);
+    process.reset_for_image(image_end, mapping_top);
+    run_loop(
+        image,
+        &mut bodies,
+        entry,
+        entry_address,
+        arguments,
+        &mut space,
+        process,
+        &mut runtime,
+        registers,
+        sp,
+        0,
+        thread_pointer,
+        diverge,
+        peeks,
+        &mut segments,
+        slots,
+        trace,
+        watched_register,
+        trace.is_some(),
+    )
+}
+
+/// The loop itself: enter the engine, answer what it stops on, and repeat until
+/// the image ends or asks for another one.
+///
+/// It is a function of its own because more than one process runs through it: a
+/// forked child's address space and process are not built from an image the way
+/// the first one is, and they still run this loop. Everything here is the state the
+/// loop carries - the entry point, the counters, the log, the last fault - and the
+/// only things it needs from outside are the image it attributes calls against, the
+/// code it names, and the memory and process it runs on.
+///
+/// # Errors
+///
+/// As [`run_image`].
+#[allow(clippy::too_many_arguments)]
+/// The address an engine refusal names as missing, when it names one.
+///
+/// These are the three ways the engine says "I cannot enter that": the address is outside
+/// every region, inside a region where no body starts, or the target of a branch it could
+/// not resolve against the map. All three name the address, which is what makes them a
+/// refusal site rather than a wall.
+fn discoverable_target(error: &TranslationError) -> Option<u64> {
+    match error {
+        TranslationError::CallTargetOutsideImage { target }
+        | TranslationError::NoBodyAtAddress { target } => Some(*target),
+        // This one carries a signed address, because a branch displacement can land
+        // before zero. A negative target is not an address to discover.
+        TranslationError::InvalidBranchTarget { target } => u64::try_from(*target).ok(),
+        _ => None,
+    }
+}
+
+/// Discover the body at an address the run was handed and that no body covers.
+///
+/// # The invariant
+///
+/// The code map was read-only during a run until this existed; now the refusal path writes
+/// it. The rules are deliberately narrow:
+///
+/// - **The run owns the map.** No other thread, no other process, no other part of this
+///   crate may add a body. A forked child gets its own map when it is built, not one that
+///   grows under it.
+/// - **Only the refusal path adds a body.** A discovery happens where the run has stopped
+///   and cannot continue: the address is one the run was about to execute and the map has
+///   nothing there. Nothing discovers speculatively.
+/// - **The addition happens between units, never inside a translation.** A refusal is
+///   already the boundary where the engine has returned: there is no translation in flight
+///   while the map changes, so a guest `svc` that comes back to an address the map lacks is
+///   the ordinary case, not a reentrant one.
+/// - **An address is discovered at most once.** The second stop at the same address is a
+///   refusal that names it, not another discovery.
+/// - **A run may discover [`MAX_DISCOVERIES`] bodies.** Past that the map is
+///   order-dependent by construction, and the refusal says so.
+///
+/// A discovery rebuilds the map and constructs a fresh runtime, because the runtime owns
+/// its map by value and `CodeMap::insert` needs `&mut self`: growing the map under a live
+/// runtime would be an engine change. The fresh runtime derives nothing from the map, but
+/// it starts with an empty translation cache, so a discovery re-translates what the run had
+/// already executed. That is the price, not a behaviour change.
+#[allow(clippy::too_many_arguments)]
+fn discover_body(
+    address: u64,
+    image: &Image,
+    bodies: &mut Vec<FunctionBody>,
+    segments: &mut Vec<Segment>,
+    slots: &[(u64, u64)],
+    runtime: &mut TranslationRuntime,
+    discovered: &mut std::collections::BTreeSet<u64>,
+    trace: Option<usize>,
+    watched_register: Option<u8>,
+    diverge: bool,
+) -> Result<(), MaabarError> {
+    if !discovered.insert(address) {
+        return Err(MaabarError::DiscoveryRepeated { address });
+    }
+    if discovered.len() > discovery_limit() {
+        return Err(MaabarError::DiscoveryBound {
+            count: discovered.len(),
+            address,
+        });
+    }
+    // The walk from this address: the body starts here, and a direct branch names another.
+    let found = crate::discover::entry_following_bodies(&image.segments, address);
+    if found.is_empty() {
+        return Err(MaabarError::CannotResume { address });
+    }
+    for body in found {
+        if !bodies.iter().any(|known| known.address == body.address) {
+            bodies.push(body);
+        }
+    }
+    bodies.sort_by_key(|body| body.address);
+    if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+        eprintln!(
+            "discovery: body at {address:#x}, {} bodies now, {} discovered",
+            bodies.len(),
+            discovered.len()
+        );
+    }
+    let (map, fresh) = code_map(bodies, slots)?;
+    *segments = fresh;
+    *runtime = TranslationRuntime::new(map);
+    if let Some(capacity) = trace {
+        runtime.enable_trace(capacity);
+    }
+    runtime.watch_register(watched_register);
+    if diverge {
+        runtime.arm_snapshots();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    image: &Image,
+    bodies: &mut Vec<FunctionBody>,
+    entry: String,
+    entry_address: u64,
+    arguments: [u64; 6],
+    space: &mut AddressSpace,
+    process: &mut syscall::Process,
+    runtime: &mut TranslationRuntime,
+    registers: [u64; 31],
+    sp: u64,
+    flags: u64,
+    thread_pointer: u64,
+    diverge: bool,
+    peeks: &[u64],
+    segments: &mut Vec<Segment>,
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    watched_register: Option<u8>,
+    traced: bool,
+) -> Result<Step, MaabarError> {
+    // The engine's context names the address it was entered at, and `pc` is private
+    // so every construction says which case it is: this one enters the block itself,
+    // at the image's entry point.
+    let mut context = GuestContext::entered_at(entry_address);
     context.registers = registers;
-    context.sp = space.stack_pointer();
+    context.sp = sp;
+    context.flags = flags;
     context.memory = space.memory_mut();
     context.steps = MAX_EXECUTION_STEPS as u64;
     context.thread_pointer = thread_pointer;
-    let descriptors = FileDescriptors::standard();
-    let mut io = StandardIo::default();
     // Where the next entry happens: the image's entry point, then the
     // instruction after each supervisor call the emulator answers with a value.
     let mut entry_point = entry_address;
     let mut syscalls = 0usize;
+    let mut steps = 0usize;
+    let mut sp_by_entry: Vec<(u64, u64)> = Vec::new();
+    let mut syscall_log: Vec<SyscallRecord> = Vec::new();
+    let mut register_windows: Vec<Vec<(u64, u64)>> = Vec::new();
+    let mut engine_entries = 0usize;
     let mut exit = None;
     let mut exception = None;
+    let mut exec_request = None;
     let mut guest_fault = None;
+    let mut chain_exit = None;
+    // The addresses this run has discovered a body at. It lives with the loop's other
+    // state because the invariant is about the run: an address is discovered once, and a
+    // run that has discovered `MAX_DISCOVERIES` of them stops rather than paying another
+    // map rebuild.
+    let mut discovered: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let fault = loop {
-        // The emulator reads the fault record the call leaves on the context,
-        // which is the block ABI; the returned error is the same record read a
-        // second way, so it is deliberately not the thing this loop branches on.
-        let _ = runtime.call(entry_point, &mut context);
+        // The state the call is entered with, kept because the replay that
+        // identifies which of several identical exception words ran has to start
+        // here and not from the state the fault left: a body that has already
+        // moved the stack pointer would read its arguments from the wrong place
+        // on the second run and never reach the instruction that faulted.
+        // The first entry is the process's own, so it is a chain root; every
+        // later one continues a chain that stopped on a supervisor call, and it
+        // must be resumed rather than called. A call zeroes `X30` to mark the
+        // root, which for a continuation throws away the return address the
+        // guest needs: a body that writes and then returns would return to zero
+        // and the chain would end as if the process had finished.
+        engine_entries += 1;
+        let sp_before = context.sp;
+        // The first entry is the process's own and is a chain root; every later one
+        // continues a chain, whether it continues after a supervisor call or after a
+        // discovered body. Keying this on the syscall count was wrong the moment
+        // discovery existed: a discovery before the first syscall re-entered as a root,
+        // which zeroes `X30`, so the callee returned to zero and the chain ended with
+        // whatever the last call left in `X0` - the musl fixture printed its line and
+        // exited 1 instead of 42.
+        if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+            eprintln!(
+                "entry {engine_entries} at {entry_point:#x} (syscalls {syscalls}, sp {:#x}, x0 {:#x}, x30 {:#x})",
+                context.sp, context.registers[0], context.registers[30]
+            );
+        }
+        if engine_entries == 1 {
+            let _ = runtime.call(entry_point, &mut context);
+        } else {
+            let _ = runtime.resume(entry_point, &mut context);
+        }
+        sp_by_entry.push((sp_before, context.sp));
+        // Each entry is handed the whole allowance, so what this one used is the
+        // difference between the allowance and what came back.
+        steps += (MAX_EXECUTION_STEPS as u64).saturating_sub(context.steps) as usize;
         let fault = Fault::from_code(context.fault);
         match fault {
             Fault::SupervisorCall => {
                 syscalls += 1;
                 let immediate = context.exception as u16;
-                let located = locate(
-                    &bodies,
-                    ExceptionKind::SupervisorCall,
-                    immediate,
-                    slots,
-                    entry_point,
-                    &context,
-                );
+                // The engine knows where the instruction was: `exception_pc` is
+                // set beside the fault code, and zero means no fault rather than
+                // address zero. A resume at the wrong `svc` runs plausible code in a
+                // context it never had, which is the most expensive kind of wrong.
+                let located = if context.exception_pc != 0 {
+                    Some(context.exception_pc)
+                } else {
+                    None
+                };
                 let site =
-                    attribute_exception(&bodies, ExceptionKind::SupervisorCall, immediate, located);
+                    attribute_exception(bodies, ExceptionKind::SupervisorCall, immediate, located);
                 let arguments = arguments_of(&context);
+                let registers_before = context.registers;
+                // The watched register's writes since the last supervisor call, kept
+                // per call: a window between two calls is small enough to hold the
+                // write that matters, where one ring for the whole run is not.
+                let window = {
+                    // SAFETY: the runtime call above has returned, so no translation
+                    // is holding the memory.
+                    let memory = unsafe { &mut *context.memory };
+                    let history = memory.register_history();
+                    memory.clear_register_history();
+                    history
+                };
+                register_windows.push(window);
                 // The call's number is `X8` and its arguments are `X0..=X5`,
                 // which is where Linux takes them from. The memory the guest
                 // wrote is the memory the engine ran on, so a call reads what
@@ -253,17 +933,18 @@ pub fn run_image_with_slots(
                     // SAFETY: the pointer is the address space's own memory and
                     // the runtime call above has returned, so no translation is
                     // holding it.
-                    let memory = unsafe { &*context.memory };
-                    syscall::answer(
-                        context.registers[8],
-                        &arguments,
-                        memory,
-                        &descriptors,
-                        &mut io,
-                    )
+                    let memory = unsafe { &mut *context.memory };
+                    syscall::answer(context.registers[8], &arguments, memory, process)
                 };
                 match answer {
                     Ok(Answer::Exit(status)) => {
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: u64::from(status),
+                            before: registers_before,
+                            after: context.registers,
+                        });
                         exit = Some(status);
                         exception = Some(site);
                         break fault;
@@ -276,32 +957,235 @@ pub fn run_image_with_slots(
                             });
                         };
                         let resume = address + 4;
-                        if !bodies.iter().any(|body| body.address == resume) {
-                            return Err(MaabarError::CannotResume { address });
+                        // The map's entries, not the function list: the map is split at
+                        // every address the run can be handed back to, and the two do not
+                        // agree - a return address inside a function is a map entry and is
+                        // not a body start. Asking the function list refused a resume the
+                        // map could serve, which is how the musl fixture stopped at the
+                        // instruction after the call at 0x1010888.
+                        // The map holds an entry at every address the run can be handed
+                        // back to - except one only the runtime knows, like the return
+                        // address of a call the static walk never took. That is what
+                        // discovery is for: the run names the address it is missing, so the
+                        // loader finds that one body now instead of predicting it.
+                        if !segments.iter().any(|(start, _)| *start == resume) {
+                            discover_body(
+                                resume,
+                                image,
+                                bodies,
+                                segments,
+                                slots,
+                                runtime,
+                                &mut discovered,
+                                trace,
+                                watched_register,
+                                diverge,
+                            )?;
                         }
                         if syscalls >= MAX_SYSCALLS {
                             return Err(MaabarError::TooManySyscalls { count: syscalls });
                         }
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: value,
+                            before: registers_before,
+                            after: context.registers,
+                        });
                         context.registers[0] = value;
                         entry_point = resume;
                         continue;
                     }
-                    Err(Unanswered { number }) => {
+                    Ok(Answer::Fork) => {
+                        // A fork: the child gets a copy of the address space and of the
+                        // process, the objects behind its descriptors shared with the
+                        // parent's, and the same instruction to continue at with zero in
+                        // `X0`. There is one thread, so the child runs here and now, to
+                        // its exit; the parent then continues with the pid in `X0`.
+                        let Some(address) = located else {
+                            return Err(MaabarError::UnlocatedSyscall {
+                                number: context.registers[8],
+                                site: site.to_string(),
+                            });
+                        };
+                        let resume = address + 4;
+                        // The map's entries, not the function list: the map is split at
+                        // every address the run can be handed back to, and the two do not
+                        // agree - a return address inside a function is a map entry and is
+                        // not a body start. Asking the function list refused a resume the
+                        // map could serve, which is how the musl fixture stopped at the
+                        // instruction after the call at 0x1010888.
+                        // The map holds an entry at every address the run can be handed
+                        // back to - except one only the runtime knows, like the return
+                        // address of a call the static walk never took. That is what
+                        // discovery is for: the run names the address it is missing, so the
+                        // loader finds that one body now instead of predicting it.
+                        if !segments.iter().any(|(start, _)| *start == resume) {
+                            discover_body(
+                                resume,
+                                image,
+                                bodies,
+                                segments,
+                                slots,
+                                runtime,
+                                &mut discovered,
+                                trace,
+                                watched_register,
+                                diverge,
+                            )?;
+                        }
+                        let pid = 2 + process.children().len() as u64;
+                        let mut child_process = process.forked(pid);
+                        let mut child_space = space.duplicate()?;
+                        let (child_map, _) = code_map(bodies, slots)?;
+                        let mut child_runtime = TranslationRuntime::new(child_map);
+                        if let Some(capacity) = trace {
+                            child_runtime.enable_trace(capacity);
+                        }
+                        child_runtime.watch_register(watched_register);
+                        if diverge {
+                            child_runtime.arm_snapshots();
+                        }
+                        let mut child_registers = context.registers;
+                        child_registers[0] = 0;
+                        let mut child_step = run_loop(
+                            image,
+                            bodies,
+                            entry.clone(),
+                            resume,
+                            arguments,
+                            &mut child_space,
+                            &mut child_process,
+                            &mut child_runtime,
+                            child_registers,
+                            context.sp,
+                            context.flags,
+                            context.thread_pointer,
+                            diverge,
+                            peeks,
+                            segments,
+                            slots,
+                            trace,
+                            watched_register,
+                            traced,
+                        )?;
+                        // A child that execs runs the new image the way the top of a
+                        // run does, on its own process, until it exits.
+                        let child_run = loop {
+                            match child_step {
+                                Step::Ended(run) => break run,
+                                Step::Exec(_, request) => {
+                                    let next = Image::parse(&request.image)?;
+                                    child_step = run_one_image(
+                                        &next,
+                                        None,
+                                        [0; 6],
+                                        slots,
+                                        &[],
+                                        trace,
+                                        peeks,
+                                        watched_register,
+                                        diverge,
+                                        &mut child_process,
+                                        Some(&request),
+                                    )?;
+                                }
+                            }
+                        };
+
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: pid,
+                            before: registers_before,
+                            after: context.registers,
+                        });
+                        // The child's traffic is the run's traffic: a reader wants what
+                        // the run did, not what one of its processes did. Translations
+                        // are the exception, because they are the cache misses of one
+                        // runtime and a child has its own.
+                        steps += child_run.steps;
+                        syscalls += child_run.syscalls;
+                        engine_entries += child_run.engine_entries;
+                        syscall_log.extend(child_run.syscall_log);
+                        // The child is the process's, so `wait4` can find it and the
+                        // report can say what it exited with.
+                        process.add_child(pid);
+                        process.set_child_status(pid, child_run.exit);
+
+                        context.registers[0] = pid;
+                        entry_point = resume;
+                        continue;
+                    }
+                    Ok(Answer::Exec(request)) => {
+                        // A successful exec does not return, so there is no value
+                        // for `X0` and no instruction to resume at: the call ends
+                        // this image, and the loop that runs the process continues
+                        // with the next one. Logged like any other call, with the
+                        // zero a kernel would have left in `X0` had it returned.
+                        syscall_log.push(SyscallRecord {
+                            number: context.registers[8],
+                            arguments,
+                            result: 0,
+                            before: registers_before,
+                            after: context.registers,
+                        });
+                        exec_request = Some(request);
+                        exception = Some(site);
+                        break fault;
+                    }
+                    Err(Unanswered { number, detail }) => {
+                        // A run that stops here has already answered calls, and
+                        // the last few of them are what says where the guest was
+                        // and what it had just asked for. Reported by default: a
+                        // stop is the normal end of a run at this stage, and a
+                        // stop that hides its own history costs a second run to
+                        // read.
+                        {
+                            const SHOWN: usize = 8;
+                            let first = syscall_log.len().saturating_sub(SHOWN);
+                            eprintln!(
+                                "the last {} call(s) answered before the stop, oldest first:",
+                                syscall_log.len() - first
+                            );
+                            for record in &syscall_log[first..] {
+                                eprintln!(
+                                    "  {}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) -> {:#x}",
+                                    record.number,
+                                    record.arguments[0],
+                                    record.arguments[1],
+                                    record.arguments[2],
+                                    record.arguments[3],
+                                    record.arguments[4],
+                                    record.arguments[5],
+                                    record.result
+                                );
+                            }
+                        }
                         return Err(MaabarError::UnimplementedSyscall {
                             number,
+                            detail,
                             site: site.to_string(),
+                            stdout: process.io.out.clone(),
+                            stderr: process.io.err.clone(),
                         });
                     }
                 }
             }
             Fault::GuestFault => {
+                // The engine knows where the chain left translated code; the
+                // interpreter replay is only for a memory access, which the engine
+                // does not put an address on.
+                if context.fault_address_valid != 0 {
+                    chain_exit = Some(context.fault_address);
+                }
                 guest_fault = localise(image, entry_address, arguments, MAX_EXECUTION_STEPS);
                 break fault;
             }
-            Fault::Breakpoint | Fault::Halt | Fault::Undefined => {
-                let kind = exception_kind(fault).expect("the exception faults");
+            Fault::Breakpoint | Fault::Halt => {
+                let kind = exception_kind(fault).expect("the two exception faults");
                 exception = Some(attribute_exception(
-                    &bodies,
+                    bodies,
                     kind,
                     context.exception as u16,
                     None,
@@ -312,30 +1196,130 @@ pub fn run_image_with_slots(
                 let error = runtime
                     .refusal()
                     .unwrap_or(TranslationError::CallTargetOutsideImage { target: 0 });
+                // The engine names the address it could not enter. That is the same
+                // refusal site the two `CannotResume` checks are, one layer down: the run
+                // is stopped, the address is known, and the body at it is one walk away.
+                // Discovering it here and resuming is what turns a wall into a stop that
+                // moves, and the guards are the same ones - an address once, a bound per
+                // run - because the map this rebuilds is the map those checks read.
+                if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+                    eprintln!(
+                        "call-target refusal: {:?}, entry_point {entry_point:#x}, sp {:#x}, x30 {:#x}, x0 {:#x}",
+                        error, context.sp, context.registers[30], context.registers[0]
+                    );
+                }
+                if let Some(target) = discoverable_target(&error) {
+                    match discover_body(
+                        target,
+                        image,
+                        bodies,
+                        segments,
+                        slots,
+                        runtime,
+                        &mut discovered,
+                        trace,
+                        watched_register,
+                        diverge,
+                    ) {
+                        Ok(()) => {
+                            entry_point = target;
+                            continue;
+                        }
+                        Err(
+                            refusal @ (MaabarError::DiscoveryBound { .. }
+                            | MaabarError::DiscoveryRepeated { .. }),
+                        ) => return Err(refusal),
+                        Err(_) => {}
+                    }
+                }
                 return Err(match &error {
                     TranslationError::UnsupportedInstruction { .. }
                     | TranslationError::UnsupportedRegister { .. }
                     | TranslationError::IndirectCall { .. } => {
-                        let refusal = attribute(&bodies, &error);
+                        if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
+                            eprintln!("refusal during the chain entered at 0x{entry_point:x}");
+                        }
+                        let refusal = attribute(segments, bodies, entry_point, &error);
                         MaabarError::Refused {
-                            symbol: refusal.symbol.clone(),
-                            guest_address: refusal.guest_address(),
-                            error,
+                            refusal: Box::new(refusal),
+                            bodies: bodies.len(),
+                            translations: runtime.translations(),
+                            engine_entries,
+                            syscalls,
+                            // The accumulator above has already charged this
+                            // entry's steps, so this is the run's whole cost and
+                            // not the cost of the entries before it.
+                            steps,
+                            out_bytes: process.io.out.len(),
+                            err_bytes: process.io.err.len(),
+                            syscall_numbers: syscall_log
+                                .iter()
+                                .map(|call| call.number)
+                                .collect::<Vec<u64>>()
+                                .into_boxed_slice(),
+                            trace: runtime.trace().into_boxed_slice(),
+                            error: Box::new(error),
                         }
                     }
-                    // An unbound slot names the slot and no offset inside a
-                    // body, so there is nothing to match back against. The body
-                    // the refusal happened in is the one being executed, which
-                    // is the entry this call was made at.
-                    TranslationError::UnresolvedCallTarget { .. } => MaabarError::Refused {
-                        symbol: body_at(&bodies, entry_point),
-                        guest_address: entry_point,
-                        error,
-                    },
                     _ => MaabarError::Engine(error),
                 });
             }
-            Fault::None | Fault::StepBudget | Fault::Unknown(_) => break fault,
+            Fault::None => {
+                // What the chain looked like when it ended cleanly: the guest's
+                // own return address, and the engine's last refusal, if any. A
+                // chain may end cleanly only when its root returns to zero, so a
+                // clean end with a non-zero X30 is the case this is looking for.
+                if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
+                    // What the map says about the address the chain returned to:
+                    // a body start, the inside of a body, or neither. A body
+                    // that appeared during this chain at an address the guest was
+                    // merely returning to would be the map manufacturing an entry
+                    // for a return, which is a different bug from a return that
+                    // should have been refused.
+                    let x30 = context.registers[30];
+                    let starts = bodies.iter().any(|body| body.address == x30);
+                    let inside = bodies
+                        .iter()
+                        .find(|body| {
+                            x30 > body.address && x30 < body.address + body.bytes.len() as u64
+                        })
+                        .map(|body| body.address);
+                    let segments = entry_segments(bodies);
+                    let map_start = segments.iter().any(|(start, _)| *start == x30);
+                    let map_covers = segments
+                        .iter()
+                        .any(|(start, bytes)| x30 >= *start && x30 < start + bytes.len() as u64);
+                    for probe in [0x4048c0u64, 0x4048b0] {
+                        let entry = segments.iter().any(|(start, _)| *start == probe);
+                        let cover = segments.iter().any(|(start, bytes)| {
+                            probe >= *start && probe < start + bytes.len() as u64
+                        });
+                        eprintln!("probe {probe:#x}: map entry {entry}, map covers {cover}");
+                    }
+                    if let Some((start, bytes)) = segments.iter().find(|(start, _)| *start == x30) {
+                        let words: Vec<String> = bytes
+                            .chunks(4)
+                            .take(8)
+                            .map(|word| {
+                                format!("{:08x}", u32::from_le_bytes(word.try_into().unwrap()))
+                            })
+                            .collect();
+                        eprintln!(
+                            "unit at x30: {start:#x} {} bytes: {}",
+                            bytes.len(),
+                            words.join(" ")
+                        );
+                    }
+                    eprintln!(
+                        "chain returned: x30 {:#x}, body start {starts}, inside body {inside:?}, map entry at x30 {map_start}, map covers x30 {map_covers}, discovered this run {}, engine refusal {:?}",
+                        x30,
+                        discovered.contains(&x30),
+                        runtime.refusal()
+                    );
+                }
+                break fault;
+            }
+            Fault::StepBudget | Fault::Unknown(_) => break fault,
         }
     };
     // The guest's X0, not the runtime's return value: a chain that leaves on a
@@ -348,10 +1332,115 @@ pub fn run_image_with_slots(
         flags: context.flags,
         thread_pointer: context.thread_pointer,
     };
+    let divergence = if diverge {
+        runtime.snapshot().map(|snapshot| {
+            // A body that is a single unconditional branch transfers control
+            // without touching a register, so the callee is entered with exactly
+            // the state the snapshot holds: following the branch and replaying the
+            // callee's bytes is the same replay, one body further in. Without
+            // this the replay stops at a four-byte tail call and reports
+            // agreement that covers one instruction.
+            let mut entry = snapshot.clone();
+            let mut found = None;
+            for _ in 0..DIVERGENCE_HOPS {
+                let Some(code) = code_at(bodies, entry.pc) else {
+                    break;
+                };
+                found = runtime
+                    .first_divergence_against(&entry, &code, DIVERGENCE_INSTRUCTIONS)
+                    .map(|found| DivergencePoint {
+                        instruction: found.instruction,
+                        pc: found.pc,
+                        word: found.word,
+                        translated: found.translated,
+                        interpreted: found.interpreted,
+                        translated_sp: found.translated_sp,
+                        interpreted_sp: found.interpreted_sp,
+                        translated_flags: found.translated_flags,
+                        interpreted_flags: (u8::from(found.interpreted_flags.n) << 3)
+                            | (u8::from(found.interpreted_flags.z) << 2)
+                            | (u8::from(found.interpreted_flags.c) << 1)
+                            | u8::from(found.interpreted_flags.v),
+                    });
+                if found.is_some() {
+                    break;
+                }
+                // A single `b` is a tail call: the callee sees the state the
+                // branch was taken with, so the replay continues there.
+                let Some(word) = code.get(..4).and_then(|word| word.try_into().ok()) else {
+                    break;
+                };
+                let word = u32::from_le_bytes(word);
+                if code.len() != 4 || word & 0x7c00_0000 != 0x1400_0000 {
+                    break;
+                }
+                let displacement = signed_words(word & 0x03ff_ffff, 26) * 4;
+                let target = (entry.pc as i64 + displacement) as u64;
+                entry = translation_core::runtime::BodySnapshot {
+                    pc: target,
+                    ..entry
+                };
+            }
+            DivergenceReport {
+                body: snapshot.pc,
+                found,
+            }
+        })
+    } else {
+        None
+    };
+    if let Ok(spec) = std::env::var("MAABAR_STEP_PROBE")
+        && let Ok(address) = u64::from_str_radix(spec.trim_start_matches("0x"), 16)
+        && let Some(snapshot) = runtime.snapshot()
+        && let Ok(word) = snapshot.memory.read_width(address, 4)
+    {
+        let mut map = CodeMap::new();
+        let _ = map.insert(address, (word as u32).to_le_bytes().to_vec());
+        let step = TranslationRuntime::new(map);
+        let mut memory = snapshot.memory.clone();
+        let mut registers = snapshot.registers;
+        if let Ok(value) = std::env::var("MAABAR_STEP_X0")
+            && let Ok(value) = u64::from_str_radix(value.trim_start_matches("0x"), 16)
+        {
+            registers[0] = value;
+        }
+        let mut context = GuestContext::entered_at(address);
+        context.registers = registers;
+        context.sp = sp;
+        context.flags = flags;
+        context.memory = &mut memory;
+        context.steps = MAX_EXECUTION_STEPS as u64;
+        let next = step.call(address, &mut context);
+        let next = match next {
+            Ok(value) => format!("0x{value:x}"),
+            Err(error) => format!("{error:?}"),
+        };
+        eprintln!(
+            "step probe 0x{address:x} word 0x{:08x}: fault {} fault_address 0x{:x} valid {} next {next} sp 0x{:x} x0 0x{:x} x30 0x{:x}",
+            word as u32,
+            context.fault,
+            context.fault_address,
+            context.fault_address_valid,
+            context.sp,
+            context.registers[0],
+            context.registers[30]
+        );
+    }
     let body_names: Vec<String> = bodies.iter().map(|body| body.name.clone()).collect();
     let translations = runtime.translations();
+    let peeks: Vec<(u64, Option<u64>)> = peeks
+        .iter()
+        .map(|&address| (address, space.memory().read_u64(address).ok()))
+        .collect();
+    let trace = if traced {
+        runtime.trace_entries()
+    } else {
+        Vec::new()
+    };
+    let sp_history = space.memory().stack_pointer_history();
+    let register_history = space.memory().register_history();
 
-    Ok(Run {
+    let run = Run {
         entry,
         entry_address,
         bodies: body_names,
@@ -359,30 +1448,208 @@ pub fn run_image_with_slots(
         state,
         fault,
         guest_fault,
+        chain_exit,
         exception,
         exit,
-        stdout: io.out,
-        stderr: io.err,
+        stdout: std::mem::take(&mut process.io.out),
+        stderr: std::mem::take(&mut process.io.err),
+        notes: process.notes().to_vec(),
         syscalls,
         translations,
+        steps,
+        sp_by_entry,
+        peeks,
+        trace,
+        sp_history,
+        register_history,
+        register_windows,
+        syscall_log,
+        engine_entries,
+        children: process
+            .children()
+            .iter()
+            .map(|child| (child.pid, child.status))
+            .collect(),
+        divergence,
+    };
+    Ok(match exec_request {
+        Some(request) => Step::Exec(Box::new(run), request),
+        None => Step::Ended(Box::new(run)),
     })
 }
 
 /// The code map a run is entered through: one body per address, and the slots
 /// the caller bound.
-fn code_map(bodies: &[FunctionBody], slots: &[(u64, u64)]) -> Result<CodeMap, MaabarError> {
+fn code_map(
+    bodies: &[FunctionBody],
+    slots: &[(u64, u64)],
+) -> Result<(CodeMap, Vec<Segment>), MaabarError> {
     let mut map = CodeMap::new();
-    for body in bodies {
-        map.insert(body.address, body.bytes.clone())
-            .map_err(|error| MaabarError::CodeMap {
-                address: body.address,
-                error,
-            })?;
+    let segments = entry_segments(bodies);
+    for (address, bytes) in segments.iter().cloned() {
+        map.insert(address, bytes)
+            .map_err(|error| MaabarError::CodeMap { address, error })?;
     }
     for (address, target) in slots {
         map.insert_slot(*address, *target);
     }
-    Ok(map)
+    Ok((map, segments))
+}
+
+/// A code map entry: the address it starts at and the bytes it covers.
+type Segment = (u64, Vec<u8>);
+
+/// The map's entries: every function body, split at every address a branch
+/// inside it targets.
+///
+/// The dispatcher may enter only an address the map holds a body at, so a
+/// branch to an instruction in the middle of a function needs an entry of its
+/// own. The function list stays whole - symbol attribution, the trace names and
+/// the exception search all read it, and none of them care where the map
+/// splits. What is inserted here covers each function's bytes exactly once, in
+/// address order, so the map never holds two regions over one address.
+///
+/// A target is taken only when it is on a four-byte boundary and strictly
+/// inside the function the branch was found in. A target in the middle of an
+/// instruction, or past the end of the function, is not mapped: the dispatcher
+/// then refuses it, which is a wall the run reports, where a map entry at an
+/// invented address would be a plausible wrong program.
+fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
+    // One index, built once. Every question below - "does this address fall inside some
+    // body", "which body holds it" - used to be a linear scan of the whole body list, and
+    // on the pinned busybox that made one map rebuild cost 8.8 seconds: 23,518 bodies
+    // times 23,518 starts. The map rebuild is on the path of every discovery, so the scan
+    // is a binary search over bodies sorted by address instead.
+    let mut ordered: Vec<&FunctionBody> = bodies.iter().collect();
+    ordered.sort_by_key(|body| body.address);
+    let holder = |address: u64| -> Option<&FunctionBody> {
+        let index = ordered.partition_point(|body| body.address <= address);
+        let body = *ordered.get(index.checked_sub(1)?)?;
+        (address < body.address + body.bytes.len() as u64).then_some(body)
+    };
+
+    let mut starts: Vec<u64> = bodies.iter().map(|body| body.address).collect();
+    for body in &ordered {
+        let end = body.address + body.bytes.len() as u64;
+        for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
+            let pc = body.address + index as u64 * 4;
+            let word = u32::from_le_bytes(*chunk);
+            // The fall-through check comes first, because a register call names no
+            // target at all and `continue` below would skip it: `blr`'s return address is
+            // an entry, and the encoding cannot say where the callee is.
+            if resumes_after(word) && holder(pc + 4).is_some() {
+                let leaves = branch_target(word, pc)
+                    .is_none_or(|target| target < body.address || target >= end);
+                if leaves {
+                    starts.push(pc + 4);
+                }
+            }
+            let Some(target) = branch_target(word, pc) else {
+                continue;
+            };
+            // The target is taken when it lands inside *some* body, not only the body the
+            // branch sits in: a function's tail branching into the middle of another
+            // function is how a cold path or a shared epilogue is written. Where it lands
+            // decides which body is split, and no address is ever claimed twice, because
+            // the bodies the map was given do not overlap - `CodeMap::insert` refuses a
+            // region that does. A target on no body's bytes is in a gap or past the end of
+            // a function and is not mapped; the dispatcher refuses it.
+            if target % 4 == 0 && holder(target).is_some() {
+                starts.push(target);
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+
+    let mut segments = Vec::with_capacity(starts.len());
+    for (index, start) in starts.iter().copied().enumerate() {
+        let Some(body) = holder(start) else { continue };
+        let end = body.address + body.bytes.len() as u64;
+        let next = starts
+            .get(index + 1)
+            .copied()
+            .filter(|next| *next < end)
+            .unwrap_or(end);
+        let offset = (start - body.address) as usize;
+        segments.push((
+            start,
+            body.bytes[offset..(next - body.address) as usize].to_vec(),
+        ));
+    }
+    segments
+}
+
+/// Whether control comes back to the word after this one, so that word is an entry.
+///
+/// `b` leaves and never comes back. A conditional branch resumes at its fall-through, and
+/// so does a call, once its callee returns. Whether that matters is decided by the caller
+/// of this function: a branch whose target stays inside the body is a block edge the unit
+/// carries, and only a branch that leaves the body makes the engine end the unit there and
+/// hand the run back at the fall-through. A `ret` or a register branch names no
+/// fall-through at all: the address it returns to is not in the code.
+fn resumes_after(word: u32) -> bool {
+    word & 0xff00_0010 == 0x5400_0000       // b.cond
+        || word & 0x7e00_0000 == 0x3400_0000 // cbz / cbnz
+        || word & 0x7e00_0000 == 0x3600_0000 // tbz / tbnz
+        || word & 0xfc00_0000 == 0x9400_0000 // bl
+        // `blr`: a call through a register, whose return address is the next word. Its
+        // target is not in the encoding, so the walk cannot name the callee - but the
+        // return address is where the chain comes back to, and the engine hands the run
+        // back there when the callee's body is the last thing it can enter. Without this
+        // the hand-back loses the callee's return value: `run_chain` writes
+        // `outcome.result` into X0 only when the chain ends (runtime.rs:830), so a
+        // hand-back at a return address that is not a body start drops it. That is how
+        // the musl fixture printed its line and exited 1 instead of 42 - the `blr x21`
+        // that calls `main` returns to 0x1010a34, which was not an entry.
+        || word & 0xffff_fc1f == 0xd63f_0000
+}
+
+/// The guest address a branch at `pc` targets, when the word is a branch this
+/// emulator can read the target of.
+fn branch_target(word: u32, pc: u64) -> Option<u64> {
+    let displacement = if word & 0x7c00_0000 == 0x1400_0000 {
+        // `b` and `bl`: a signed 26-bit word offset.
+        signed_words(word & 0x03ff_ffff, 26) * 4
+    } else if word & 0xff00_0010 == 0x5400_0000 {
+        // `b.cond`: a signed 19-bit word offset.
+        signed_words((word >> 5) & 0x7ffff, 19) * 4
+    } else if word & 0x7e00_0000 == 0x3400_0000 {
+        // `cbz`/`cbnz`: a signed 19-bit word offset.
+        signed_words((word >> 5) & 0x7ffff, 19) * 4
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        // `tbz`/`tbnz`: a signed 14-bit word offset.
+        signed_words((word >> 5) & 0x3fff, 14) * 4
+    } else {
+        return None;
+    };
+    Some((pc as i64 + displacement) as u64)
+}
+
+/// A branch displacement, sign-extended from `bits`.
+fn signed_words(immediate: u32, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((u64::from(immediate) << shift) as i64) >> shift
+}
+
+/// The code from `address` to the end of the body that holds it.
+fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
+    let body = bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)?;
+    let offset = (address - body.address) as usize;
+    Some(body.bytes[offset..].to_vec())
+}
+
+/// The name of the function that holds `address`, with the offset into it.
+fn name_of(bodies: &[FunctionBody], address: u64) -> String {
+    match bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+    {
+        Some(body) => body.name.clone(),
+        None => format!("0x{address:x}"),
+    }
 }
 
 /// `X0..=X5`, which is where a call's arguments are.
@@ -405,99 +1672,12 @@ fn arguments_of(context: &GuestContext) -> [u64; 6] {
 ///
 /// `None` means the emulator could not locate it, and the caller refuses rather
 /// than continuing at an address it invented.
-fn locate(
-    bodies: &[FunctionBody],
-    kind: ExceptionKind,
-    immediate: u16,
-    slots: &[(u64, u64)],
-    entry: u64,
-    context: &GuestContext,
-) -> Option<u64> {
-    let word = Exception {
-        kind,
-        immediate,
-        symbol: None,
-        address: None,
-        candidates: Vec::new(),
-    }
-    .word();
-    let candidates: Vec<(usize, usize)> = bodies
-        .iter()
-        .enumerate()
-        .flat_map(|(index, body)| {
-            body.bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(_, chunk)| u32::from_le_bytes(**chunk) == word)
-                .map(move |(position, _)| (index, position * 4))
-        })
-        .collect();
-    match candidates.as_slice() {
-        [] => None,
-        [(body, offset)] => Some(bodies[*body].address + *offset as u64),
-        _ => replay_to_identify(bodies, &candidates, slots, entry, context),
-    }
-}
-
-/// The replay half of [`locate`]: every candidate becomes a `brk` carrying its
-/// own index, and the first exception the chain meets says which one ran.
-fn replay_to_identify(
-    bodies: &[FunctionBody],
-    candidates: &[(usize, usize)],
-    slots: &[(u64, u64)],
-    entry: u64,
-    context: &GuestContext,
-) -> Option<u64> {
-    // A `brk` immediate is 16 bits, so the markers run out before the indices do.
-    if candidates.len() > 0xffff {
-        return None;
-    }
-    let mut map = CodeMap::new();
-    for (index, body) in bodies.iter().enumerate() {
-        let mut bytes = body.bytes.clone();
-        for (position, (candidate_body, offset)) in candidates.iter().enumerate() {
-            if *candidate_body != index {
-                continue;
-            }
-            let marker = 0xd420_0000u32 | ((position as u32 + 1) << 5);
-            bytes[*offset..*offset + 4].copy_from_slice(&marker.to_le_bytes());
-        }
-        map.insert(body.address, bytes).ok()?;
-    }
-    for (address, target) in slots {
-        map.insert_slot(*address, *target);
-    }
-    let runtime = TranslationRuntime::new(map);
-    // Same as the entry context: the runtime sets `pc` on each block it enters.
-    let mut replay = GuestContext::dispatched();
-    replay.registers = context.registers;
-    replay.sp = context.sp;
-    replay.flags = context.flags;
-    replay.memory = context.memory;
-    replay.steps = MAX_EXECUTION_STEPS as u64;
-    replay.thread_pointer = context.thread_pointer;
-    // As at the entry: the fault code on the context is what this reads.
-    let _ = runtime.call(entry, &mut replay);
-    if replay.fault != BREAKPOINT_FAULT {
-        return None;
-    }
-    let position = replay.exception as usize;
-    if position == 0 || position > candidates.len() {
-        return None;
-    }
-    let (body, offset) = candidates[position - 1];
-    Some(bodies[body].address + offset as u64)
-}
-
 /// The exception kind a fault code names, if it names one.
 fn exception_kind(fault: Fault) -> Option<ExceptionKind> {
     match fault {
         Fault::SupervisorCall => Some(ExceptionKind::SupervisorCall),
         Fault::Breakpoint => Some(ExceptionKind::Breakpoint),
         Fault::Halt => Some(ExceptionKind::Halt),
-        Fault::Undefined => Some(ExceptionKind::Undefined),
         _ => None,
     }
 }
@@ -560,21 +1740,6 @@ fn attribute_exception(
     }
 }
 
-/// Name the body an address falls in, for a refusal that names no offset.
-///
-/// A refusal that carries an offset is matched back by [`attribute`]. One that
-/// carries only an address - an unbound slot names the slot and nothing else -
-/// is reported against the body being executed, and this is what names it.
-fn body_at(bodies: &[FunctionBody], address: u64) -> String {
-    bodies
-        .iter()
-        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
-        .map_or_else(
-            || format!("<no body at 0x{address:x}>"),
-            |body| body.name.clone(),
-        )
-}
-
 /// Name the body a refused word, register or indirect call belongs to.
 ///
 /// The engine's refusal carries a body-relative offset and no body identity, so
@@ -582,7 +1747,12 @@ fn body_at(bodies: &[FunctionBody], address: u64) -> String {
 /// an unsupported instruction, by offset alone for a register or a call through
 /// one. One match is the answer; several are reported as candidates rather than
 /// resolved by picking the first.
-fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
+fn attribute(
+    segments: &[Segment],
+    bodies: &[FunctionBody],
+    entered: u64,
+    error: &TranslationError,
+) -> Refusal {
     let (word, offset, register) = match error {
         TranslationError::UnsupportedInstruction { word, offset } => (Some(*word), *offset, None),
         TranslationError::UnsupportedRegister { register, offset } => {
@@ -593,37 +1763,96 @@ fn attribute(bodies: &[FunctionBody], error: &TranslationError) -> Refusal {
         } => (None, *offset, Some(*register)),
         _ => (None, 0, None),
     };
-    let matches: Vec<&FunctionBody> = bodies
+    // A word identifies its bodies; an offset on its own does not. Without a word
+    // every body long enough to hold four bytes at that offset would match, and the
+    // first of them is not an attribution but the order the bodies happen to be in.
+    let Some(word) = word else {
+        return Refusal {
+            symbol: None,
+            address: None,
+            word: None,
+            register,
+            offset,
+            candidates: Vec::new(),
+        };
+    };
+    // The engine's body is an entry of the code map, not a function: a function
+    // is cut at every branch target the dispatcher has to enter, so a refused
+    // word can sit at offset 0 of a map entry that begins inside a function. The
+    // match is made against the map's entries for that reason, and each match is
+    // named by the function it falls in plus its offset.
+    let matches: Vec<u64> = segments
         .iter()
-        .filter(|body| {
-            let Some(bytes) = body.bytes.get(offset..offset + 4) else {
+        .filter(|(_, bytes)| {
+            let Some(bytes) = bytes.get(offset..offset + 4) else {
                 return false;
             };
-            match word {
-                Some(word) => u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word,
-                None => true,
-            }
+            u32::from_le_bytes(bytes.try_into().expect("4 bytes")) == word
         })
+        .map(|(address, _)| *address)
         .collect();
-    let (symbol, address, word) = match matches.first() {
-        Some(body) => (
-            body.name.clone(),
-            body.address,
-            u32::from_le_bytes(
-                body.bytes[offset..offset + 4]
-                    .try_into()
-                    .expect("4 bytes matched above"),
-            ),
-        ),
-        None => (format!("<unknown body at +{offset}>"), 0, 0),
-    };
-    Refusal {
-        symbol,
-        address,
-        word,
-        register,
-        offset,
-        candidates: matches.iter().map(|body| body.name.clone()).collect(),
+    // The body the run entered is the one being translated, so a word that sits
+    // at the reported offset in more than one entry is attributed to that one
+    // first. Naming the first match instead sends a reader to the wrong function,
+    // which is exactly what happened with 0xeb4183ff: it is at offset 0 of both
+    // `__libc_sigaction` and a demangler body, and the run was in the former.
+    let entered_match = matches.iter().copied().find(|address| *address == entered);
+    if let Some(address) = entered_match.or_else(|| matches.first().copied()) {
+        return Refusal {
+            symbol: Some(name_of(bodies, address)),
+            address: Some(address),
+            word: Some(word),
+            register,
+            offset,
+            candidates: matches
+                .iter()
+                .map(|entry| name_of(bodies, *entry))
+                .collect(),
+        };
+    }
+    // The engine's offset is relative to a body it does not name, so a word that
+    // sits further into its body than that offset never matches above. Search the
+    // bodies for the word at any aligned offset instead of reporting an
+    // unattributable refusal: one occurrence names the body and the address, and
+    // several are reported as candidates rather than resolved by picking one.
+    let mut found: Vec<u64> = Vec::new();
+    for (address, bytes) in segments {
+        for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            if u32::from_le_bytes(*chunk) == word {
+                found.push(address + (index as u64) * 4);
+            }
+        }
+    }
+    match found.first() {
+        Some(address) => {
+            // The entry the word sits in, and the offset from that entry to the
+            // word: `Refusal::guest_address` adds the offset to the address, so
+            // storing the word's own address here would count it twice.
+            let entry = segments
+                .iter()
+                .filter(|(start, bytes)| {
+                    *start <= *address && *address < start + bytes.len() as u64
+                })
+                .map(|(start, _)| *start)
+                .next()
+                .unwrap_or(*address);
+            Refusal {
+                symbol: Some(name_of(bodies, *address)),
+                address: Some(entry),
+                word: Some(word),
+                register,
+                offset: (address - entry) as usize,
+                candidates: found.iter().map(|entry| name_of(bodies, *entry)).collect(),
+            }
+        }
+        None => Refusal {
+            symbol: None,
+            address: None,
+            word: Some(word),
+            register,
+            offset,
+            candidates: Vec::new(),
+        },
     }
 }
 
@@ -657,5 +1886,551 @@ fn localise(
             Some(GuestFault { address, width })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    fn body(address: u64, words: &[u32]) -> FunctionBody {
+        FunctionBody {
+            name: format!("body-{address:x}"),
+            address,
+            bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }
+    }
+
+    const NOP: u32 = 0xd503_201f;
+    const RET: u32 = 0xd65f_03c0;
+
+    /// `b` from `pc` to `target`.
+    fn b(pc: u64, target: u64) -> u32 {
+        let displacement = (target as i64 - pc as i64) / 4;
+        0x1400_0000 | (displacement as u32 & 0x03ff_ffff)
+    }
+
+    /// `b.eq` from `pc` to `target`.
+    fn b_eq(pc: u64, target: u64) -> u32 {
+        let displacement = (target as i64 - pc as i64) / 4;
+        0x5400_0000 | ((displacement as u32 & 0x7ffff) << 5)
+    }
+
+    #[test]
+    fn a_branch_target_after_a_return_becomes_an_entry_of_its_own() {
+        let bodies = [body(0x1000, &[b(0x1000, 0x1010), NOP, NOP, RET, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x1010],
+            "the branch names 0x1010, and the return at 0x100c ends the block before it"
+        );
+        assert_eq!(segments[0].1.len(), 16, "0x1000 up to the new entry");
+        assert_eq!(segments[1].1.len(), 8, "0x1010 to the end of the body");
+    }
+
+    /// The fixture in `guest/bin` with its section headers removed.
+    ///
+    /// `fork_child.elf` carries a symbol table, and an image with symbols takes its bodies
+    /// from that table and never refuses a call. The same program with the section headers
+    /// zeroed has no symbols, so its bodies come from the code map and the walk, and its
+    /// child stops where the map has nothing - which is the only way to reach a discovery
+    /// inside a child's run. `e_shoff`, `e_shnum` and `e_shstrndx` are the three fields that
+    /// name the section headers; nothing else in the file changes.
+    fn bin_without_sections(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../guest/bin")
+            .join(format!("{name}.elf"));
+        // A missing fixture is not a broken engine, and the panic should say so:
+        // `guest/bin` is generated and gitignored, so a fresh clone has none of
+        // these until `scripts/build-guest.sh` has run. Saying that here is the
+        // difference between a reader who runs the script and one who goes looking
+        // for a bug in the loader.
+        let mut bytes = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}. The guest fixtures are generated, not committed: run \
+                 `scripts/build-guest.sh` (it needs `rustup target add aarch64-unknown-none`).",
+                path.display()
+            )
+        });
+        bytes[0x28..0x30].fill(0);
+        bytes[0x3c..0x40].fill(0);
+        bytes
+    }
+
+    fn corpus(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../guest/corpus")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    /// The bound decides when a run gives up, not what it computes.
+    ///
+    /// A run that hits the bound stops; a run that does not must end in the same state as
+    /// one that never came close. The counts may differ - a discovery rebuilds the map and
+    /// the fresh runtime starts with an empty translation cache, so more discoveries means
+    /// more translations - but the program's own result may not. Asserting the counts would
+    /// turn this into a test of how many rebuilds happened, which is exactly what it must
+    /// not be.
+    ///
+    /// The tight bound here is four, and four is the number to keep: once the walk starts
+    /// from the entry point and the pointers the image carries, this fixture enters four
+    /// bodies the map does not already hold. It needed six before the pointer seeds were in
+    /// the walk, and six was not enough to reach the program's own end - the run exited 1
+    /// instead of 42. The bound below the fixture's number must still stop the run; that
+    /// assertion is what keeps this test able to fail, and it is checked first.
+    #[test]
+    fn the_discovery_bound_does_not_change_what_the_program_does() {
+        let bytes = corpus("hello-nosym");
+        let image = Image::parse(&bytes).expect("the fixture parses");
+
+        // The bound has to be live, or the comparison below proves nothing: one below
+        // what this fixture needs must stop the run and name the bound.
+        DISCOVERY_LIMIT.with(|limit| limit.set(3));
+        let below = run_image(&image, None, [0; 6]);
+        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
+        assert!(
+            matches!(below, Err(MaabarError::DiscoveryBound { .. })),
+            "a bound below what the fixture needs stops the run: {below:?}"
+        );
+
+        DISCOVERY_LIMIT.with(|limit| limit.set(4));
+        let tight = run_image(&image, None, [0; 6]);
+        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
+        let loose = run_image(&image, None, [0; 6]);
+
+        let tight = tight.expect("the tight run ends");
+        let loose = loose.expect("the loose run ends");
+        assert_eq!(
+            tight.stdout, loose.stdout,
+            "the same program prints the same bytes"
+        );
+        assert_eq!(tight.exit, loose.exit, "and leaves the same status");
+        assert_eq!(
+            tight.state.registers, loose.state.registers,
+            "and the same registers"
+        );
+        let numbers = |run: &Run| {
+            run.syscall_log
+                .iter()
+                .map(|call| call.number)
+                .collect::<Vec<u64>>()
+        };
+        assert_eq!(
+            numbers(&tight),
+            numbers(&loose),
+            "and asks for the same calls"
+        );
+    }
+
+    /// A discovery inside a forked child writes the parent's body list while the parent is
+    /// suspended in its own run, and the parent still finishes as it would alone.
+    ///
+    /// The fork path runs the child with `run_loop` inside the parent's `run_loop`, handing
+    /// it the same `bodies` and `segments`. So a refusal in the child discovers a body into
+    /// the parent's vector, under a parent whose runtime keeps the map it was built with.
+    /// That is the reentrancy the map's invariant has to survive, and this test forces it
+    /// rather than hoping it does not happen: the fixture is `fork_child` without its
+    /// section headers, so its bodies come from the map and the walk, and the child's first
+    /// call is one the map does not hold.
+    ///
+    /// What must hold: the parent's own result does not move. It exits 9 - the status it
+    /// uses for "I read the child's bytes and my memory is my own" - and prints `child`.
+    /// What the test also records: the body the child discovered at `0x21029c` is in the
+    /// body list the run reports, which is the proof that the write crossed the boundary.
+    #[test]
+    fn a_discovery_in_a_forked_child_leaves_the_parent_its_own_run() {
+        let bytes = bin_without_sections("fork_child");
+        let image = Image::parse(&bytes).expect("the fixture parses without its sections");
+        let run = run_image(&image, None, [0; 6]).expect("the run ends");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "child\n",
+            "the parent reads what the child wrote"
+        );
+        assert_eq!(
+            run.exit,
+            Some(9),
+            "and keeps its own memory: 6 would mean the child's store reached it"
+        );
+        assert!(
+            run.bodies.iter().any(|body| body.as_str() == "0x21029c"),
+            "the child discovered 0x21029c into the parent's list: {:?}",
+            run.bodies
+        );
+        // And the discoveries are load-bearing for this fixture, so the test above is not
+        // passing on a run that never refused anything: a bound of zero stops it.
+        DISCOVERY_LIMIT.with(|limit| limit.set(0));
+        let stopped = run_image(&image, None, [0; 6]);
+        DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
+        assert!(
+            matches!(stopped, Err(MaabarError::DiscoveryBound { .. })),
+            "a run that may discover nothing stops on this fixture: {stopped:?}"
+        );
+    }
+
+    /// Two runs of the same image discover the same bodies in the same order, so a refusal
+    /// that names an address reproduces tomorrow. Nothing in the walk or the discovery
+    /// queue iterates a hash map or a hash set.
+    #[test]
+    fn discovery_is_deterministic() {
+        let bytes = corpus("hello-nosym");
+        let image = Image::parse(&bytes).expect("the fixture parses");
+        let first = run_image(&image, None, [0; 6]).expect("the first run ends");
+        let second = run_image(&image, None, [0; 6]).expect("the second run ends");
+        assert_eq!(first.translations, second.translations);
+        assert_eq!(first.stdout, second.stdout);
+        assert_eq!(first.exit, second.exit);
+        assert_eq!(first.state.registers, second.state.registers);
+    }
+
+    /// What one map rebuild costs on a real image, so the price of a discovery is a
+    /// number rather than an assumption. Run with `--nocapture`; the real-image path is
+    /// skipped when the pinned busybox is not on the machine.
+    /// The three engine refusals that name an address are refusal sites; everything else
+    /// is a wall. This is the list the discovery path is allowed to act on.
+    #[test]
+    fn only_a_refusal_that_names_an_address_is_a_discovery_site() {
+        assert_eq!(
+            discoverable_target(&TranslationError::CallTargetOutsideImage { target: 0x1000 }),
+            Some(0x1000)
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::NoBodyAtAddress { target: 0x2000 }),
+            Some(0x2000)
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::InvalidBranchTarget { target: 0x3000 }),
+            Some(0x3000)
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::InvalidBranchTarget { target: -4 }),
+            None,
+            "a branch before zero is not an address to discover"
+        );
+        assert_eq!(
+            discoverable_target(&TranslationError::UnsupportedInstruction { word: 0, offset: 0 }),
+            None,
+            "an unsupported word is a refusal about the code, not about where it is"
+        );
+    }
+
+    #[test]
+    fn a_map_rebuild_on_a_real_image_costs_what_it_costs() {
+        let Ok(bytes) = std::fs::read("/tmp/busybox-arm64") else {
+            eprintln!("skipped: /tmp/busybox-arm64 is not here");
+            return;
+        };
+        let image = Image::parse(&bytes).expect("parse");
+        let bodies = image.function_bodies().expect("bodies");
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let (map, segments) = code_map(&bodies, &[]).expect("map");
+            let elapsed = started.elapsed();
+            assert_eq!(segments.len(), segments.len(), "keeps the map alive");
+            assert!(std::hint::black_box(&map).region_of(0x400580).is_some() || true);
+            best = best.min(elapsed);
+        }
+        eprintln!(
+            "busybox: {} bodies, one map rebuild {:.3} ms (best of 5)",
+            bodies.len(),
+            best.as_secs_f64() * 1000.0
+        );
+    }
+
+    /// A `blr`'s return address is an entry even though the encoding does not name the
+    /// callee: the chain comes back there, and the engine hands the run back there when
+    /// the callee is the last body it can enter - dropping the return value unless the
+    /// map holds an entry at it.
+    #[test]
+    fn a_register_call_makes_its_return_address_an_entry() {
+        // `blr x21` at 0x1000, `ret` at 0x1004, `ret` at 0x1008.
+        let bodies = [body(0x1000, &[0xd63f_02a0, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        let starts: Vec<u64> = segments.iter().map(|(address, _)| *address).collect();
+        assert_eq!(
+            starts,
+            vec![0x1000, 0x1004],
+            "the return address is an entry"
+        );
+    }
+
+    #[test]
+    fn a_conditional_branch_that_leaves_the_body_makes_its_fall_through_an_entry() {
+        // The musl fixture's shape: a `cbz` whose target is the body's last word, so the
+        // branch leaves the region and the engine hands the run back at the fall-through.
+        let bodies = [body(0x10104b0, &[0xb400_0082, NOP, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        let starts: Vec<u64> = segments.iter().map(|(address, _)| *address).collect();
+        assert_eq!(
+            starts,
+            vec![0x10104b0, 0x10104b4],
+            "the branch's target is past the body, so the fall-through is where the run resumes"
+        );
+    }
+
+    #[test]
+    fn a_target_in_the_middle_of_straight_line_code_is_an_entry_too() {
+        // Both ends of a conditional branch are entries. The target is one because a
+        // branch names it; the word after it is one because the engine ends a unit at
+        // the branch and resumes the run at the fall-through, so the map has to hold a
+        // body there - `NoBodyAtAddress` on an address the run was about to execute is
+        // how the musl fixture stopped at 0x10104b4 before this rule.
+        let bodies = [body(0x1000, &[b_eq(0x1000, 0x1008), NOP, NOP, RET])];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x1008],
+            "the target is inside the body, so the unit carries the fall-through itself"
+        );
+        assert_eq!(segments[0].1.len(), 8, "0x1000 up to the new entry");
+        assert_eq!(segments[1].1.len(), 8, "0x1008 to the end of the body");
+    }
+
+    #[test]
+    fn a_target_outside_every_body_is_not_mapped() {
+        let bodies = [body(0x1000, &[b(0x1000, 0x2000), RET])];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000],
+            "an address past the end of the function is refused, not invented"
+        );
+    }
+
+    #[test]
+    fn a_target_in_another_body_splits_that_body() {
+        let bodies = [
+            body(0x1000, &[b(0x1000, 0x2008), RET]),
+            body(0x2000, &[NOP, RET, NOP, RET]),
+        ];
+        let segments = entry_segments(&bodies);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x2000, 0x2008],
+            "a tail branch into another function names an entry in that function"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+
+    fn body(address: u64, name: &str, words: &[u32]) -> FunctionBody {
+        FunctionBody {
+            name: name.to_string(),
+            address,
+            bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_word_past_the_reported_offset_still_names_its_body() {
+        // The engine's offset is relative to a body it does not name, so a word at
+        // offset 0 of that body arrives here as an offset that matches no body's
+        // first word. The body is named by finding the word, not by giving up.
+        let bodies = [
+            body(0x1000, "first", &[0xd503_201f, 0xd503_201f]),
+            body(0x2000, "second", &[0xd503_201f, 0xd503_201f, 0xf27e_001f]),
+        ];
+        let segments = entry_segments(&bodies);
+        let refusal = attribute(
+            &segments,
+            &bodies,
+            0x2000,
+            &TranslationError::UnsupportedInstruction {
+                word: 0xf27e_001f,
+                offset: 0,
+            },
+        );
+        assert_eq!(
+            refusal.symbol.as_deref(),
+            Some("second"),
+            "named by the body the word sits in"
+        );
+        assert_eq!(refusal.address, Some(0x2000), "the entry the word is in");
+        assert_eq!(refusal.offset, 8);
+        assert_eq!(refusal.guest_address(), Some(0x2008));
+        assert_eq!(refusal.candidates.len(), 1);
+    }
+
+    #[test]
+    fn a_word_in_two_bodies_reports_both_rather_than_picking_one() {
+        let bodies = [
+            body(0x1000, "first", &[0xd503_201f, 0xf27e_001f]),
+            body(0x2000, "second", &[0xd503_201f, 0xf27e_001f]),
+        ];
+        let segments = entry_segments(&bodies);
+        let refusal = attribute(
+            &segments,
+            &bodies,
+            0,
+            &TranslationError::UnsupportedInstruction {
+                word: 0xf27e_001f,
+                offset: 0,
+            },
+        );
+        assert_eq!(refusal.candidates, vec!["first", "second"]);
+    }
+
+    #[test]
+    fn a_register_refusal_names_no_body() {
+        // A register error carries an offset and no word, so no body can be
+        // named: every body long enough to hold four bytes at that offset would
+        // match, and the first of them is not an attribution.
+        let bodies = [body(0x1000, "first", &[0xd503_201f, 0xd503_201f])];
+        let segments = entry_segments(&bodies);
+        let refusal = attribute(
+            &segments,
+            &bodies,
+            0x1000,
+            &TranslationError::UnsupportedRegister {
+                register: 31,
+                offset: 8,
+            },
+        );
+        assert_eq!(refusal.register, Some(31));
+        assert_eq!(refusal.symbol, None);
+        assert_eq!(refusal.address, None);
+        assert!(refusal.candidates.is_empty());
+    }
+}
+
+/// What an interpreter-only run did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterpretRun {
+    /// The address the run was entered at.
+    pub entry: u64,
+    /// Guest `X0..=X30` when it stopped.
+    pub registers: [u64; 31],
+    /// The guest stack pointer when it stopped.
+    pub sp: u64,
+    /// The exception the interpreter stopped on, if it stopped on one.
+    pub exception: Option<(String, u16)>,
+    /// The reason it stopped, when it was not an exception.
+    pub stopped: String,
+}
+
+/// Run the image through the reference interpreter alone.
+///
+/// The interpreter has no supervisor-call layer: it surfaces the exception rather
+/// than answering it, so this stops at the image's first `svc` by construction. It
+/// exists to show how far the interpreter gets on its own and where it stops, which
+/// is a different question from how far the translated path gets.
+///
+/// # Errors
+///
+/// As [`run_image`].
+pub fn interpret_image(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+) -> Result<InterpretRun, MaabarError> {
+    let bodies = image.function_bodies()?;
+    if bodies.is_empty() {
+        return Err(MaabarError::NoFunctionBodies);
+    }
+    let entry_address = match entry_symbol {
+        Some(name) => image
+            .symbol_address(name)
+            .ok_or_else(|| MaabarError::NoSuchSymbol {
+                name: name.to_owned(),
+            })?,
+        None => image.entry,
+    };
+    let unit_bodies: Vec<UnitBody<'_>> = bodies
+        .iter()
+        .map(|body| UnitBody {
+            address: body.address,
+            code: body.bytes.as_slice(),
+        })
+        .collect();
+    let unit = TranslationUnit::new(&unit_bodies, entry_address);
+    let translated = match InterpreterBackend::new().translate_unit(&unit) {
+        Ok(translated) => translated,
+        Err(error) => {
+            // Which body holds the word is not in the error, and finding it by
+            // hand means guessing: compile each body alone and say which one
+            // fails, with the words around the offset it names.
+            if std::env::var("MAABAR_UNIT_DEBUG").is_ok() {
+                for body in &unit_bodies {
+                    let single = TranslationUnit::new(std::slice::from_ref(body), body.address);
+                    if let Err(inner) = InterpreterBackend::new().translate_unit(&single)
+                        && format!("{inner}").contains("unsupported ARM64 instruction")
+                    {
+                        eprintln!(
+                            "the first body that fails alone is 0x{:x} ({} bytes): {inner}",
+                            body.address,
+                            body.code.len()
+                        );
+                        let words: Vec<String> = (0..body.code.len() / 4)
+                            .take(16)
+                            .map(|index| {
+                                let at = index * 4;
+                                let word = u32::from_le_bytes([
+                                    body.code[at],
+                                    body.code[at + 1],
+                                    body.code[at + 2],
+                                    body.code[at + 3],
+                                ]);
+                                format!("+{at:#04x} 0x{word:08x}")
+                            })
+                            .collect();
+                        eprintln!("  {}", words.join("  "));
+                        break;
+                    }
+                }
+            }
+            return Err(MaabarError::Engine(error));
+        }
+    };
+    let Some(plan) = translated.execution_plan() else {
+        return Ok(InterpretRun {
+            entry: entry_address,
+            registers: [0u64; 31],
+            sp: 0,
+            exception: None,
+            stopped: "no execution plan".to_string(),
+        });
+    };
+    let plan: Arc<ReferenceInterpreter> = Arc::clone(plan);
+    let mut space = AddressSpace::from_image(image)?;
+    match plan.execute_with_state(arguments, space.memory_mut(), MAX_EXECUTION_STEPS) {
+        Ok(state) => Ok(InterpretRun {
+            entry: entry_address,
+            registers: state.registers,
+            sp: state.sp,
+            exception: None,
+            stopped: "returned".to_string(),
+        }),
+        Err(TranslationError::GuestException { kind, immediate }) => Ok(InterpretRun {
+            entry: entry_address,
+            registers: [0u64; 31],
+            sp: 0,
+            exception: Some((format!("{kind:?}"), immediate)),
+            stopped: "exception".to_string(),
+        }),
+        Err(error) => Ok(InterpretRun {
+            entry: entry_address,
+            registers: [0u64; 31],
+            sp: 0,
+            exception: None,
+            stopped: error.to_string(),
+        }),
     }
 }

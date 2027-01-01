@@ -9,3 +9,9 @@ rust-version.workspace = true
 [dependencies]
 maabar-core = { path = "../maabar-core" }
 translation-core.workspace = true
+
+[dev-dependencies]
+# The third gate line names the image its numbers belong to by hash, so a
+# rebuilt image is reported as a different image rather than as a run that
+# changed its mind.
+sha2 = "0.10"

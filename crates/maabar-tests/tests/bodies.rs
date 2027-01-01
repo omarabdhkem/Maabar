@@ -206,3 +206,105 @@ fn a_body_with_no_exception_instruction_is_not_split() {
     assert_eq!(bodies.len(), 1, "nothing to split at");
     assert_eq!(bodies[0].bytes.len(), 0x20);
 }
+
+#[test]
+fn a_local_label_does_not_cut_the_function_it_sits_inside() {
+    // `lld` emits a `NOTYPE` symbol for every label an assembly body writes. A
+    // label carries no size and no extent, so it is not a body: cutting the
+    // function there leaves the branch that jumps over the label naming an
+    // address no body of its own holds, and the engine refuses the body before
+    // it runs a single instruction.
+    use common::{RawSym, elf_with_raw_symbols};
+    const STT_NOTYPE_LOCAL: u8 = 0x00;
+    let bytes = elf_with_raw_symbols(
+        0x2000,
+        &[code_load()],
+        &[
+            RawSym {
+                name: "f",
+                value: 0x2000,
+                size: 0x10,
+                info: 0x12, // STB_GLOBAL | STT_FUNC
+            },
+            RawSym {
+                name: "label",
+                value: 0x2008,
+                size: 0,
+                info: STT_NOTYPE_LOCAL,
+            },
+        ],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    assert_eq!(bodies.len(), 1, "one function, one body: {bodies:?}");
+    assert_eq!(bodies[0].address, 0x2000);
+    assert_eq!(bodies[0].bytes.len(), 0x10, "the whole function, not half");
+}
+
+#[test]
+fn a_sized_symbol_still_ends_the_body_before_it() {
+    // The counterpart: a symbol that declares an extent does describe code of
+    // its own, so the body before it still stops where that symbol starts.
+    use common::{RawSym, elf_with_raw_symbols};
+    let bytes = elf_with_raw_symbols(
+        0x2000,
+        &[code_load()],
+        &[
+            RawSym {
+                name: "first",
+                value: 0x2000,
+                size: 0x20,
+                info: 0x12,
+            },
+            RawSym {
+                name: "second",
+                value: 0x2008,
+                size: 0x08,
+                info: 0x12,
+            },
+        ],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    let first = bodies
+        .iter()
+        .find(|body| body.name == "first")
+        .expect("the first body");
+    assert_eq!(first.bytes.len(), 0x08, "clamped to where second starts");
+}
+
+#[test]
+fn a_body_is_split_after_a_call_so_the_return_lands_on_a_body_start() {
+    // The engine enters only an address the code map names as a body, and a
+    // return is a branch to the instruction after the call. A body that carried
+    // its own return address would send the guest to an address no body starts
+    // at, which the engine reports as a memory fault at the return address.
+    const CALL: [u8; 0x10] = [
+        0x04, 0x00, 0x00, 0x94, // bl +0x10
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    let load = Load {
+        vaddr: 0x2000,
+        offset: 0x200,
+        file_bytes: &CALL,
+        memory_size: 0x10,
+        flags: PF_R | PF_X,
+        align: 0,
+    };
+    let bytes = elf_with_symbols(
+        0x2000,
+        &[load],
+        &[Sym {
+            name: "caller",
+            value: 0x2000,
+            size: 0x10,
+        }],
+    );
+    let image = Image::parse(&bytes).expect("parse");
+    let bodies = image.function_bodies().expect("bodies");
+    let names: Vec<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
+    assert_eq!(names, ["caller", "caller+0x4"], "cut after the call");
+    assert_eq!(bodies[0].bytes.len(), 4, "the call is the first body");
+}

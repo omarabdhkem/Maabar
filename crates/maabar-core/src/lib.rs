@@ -11,9 +11,12 @@
 //! which bodies make up a unit, where they live, and what to do when the engine
 //! refuses one.
 
-pub mod elf;
+pub mod discover;
+mod elf;
 pub mod error;
 pub mod exec;
+pub mod host;
+pub mod layout;
 pub mod report;
 pub mod space;
 pub mod state;
@@ -22,10 +25,19 @@ pub mod syscall;
 pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol, ThreadLocalStorage};
 pub use error::MaabarError;
 pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
-pub use exec::{Fault, GuestFault, Run, run_image, run_image_with_slots};
+pub use exec::{
+    Fault, GuestFault, InterpretRun, Run, interpret_image, run_image, run_image_observed,
+    run_image_traced, run_image_watching, run_image_watching_with_argv, run_image_with_root,
+    run_image_with_root_and_permissions, run_image_with_slots,
+};
+pub use layout::{
+    Field, IOVEC, IOVEC_SIZE, STAT, STAT_SIZE, TIMESPEC, TIMESPEC_SIZE, UTSNAME, UTSNAME_SIZE,
+};
 pub use report::{Exception, Refusal};
 pub use space::{
     AddressSpace, ENGINE_REGION_LIMIT, Layout, PAGE_SIZE, Region, RegionKind, STACK_SIZE, TlsBlock,
 };
 pub use state::GuestState;
-pub use syscall::{Answer, Call, FileDescriptors, StandardIo, Stream};
+pub use syscall::{
+    Answer, Call, FileDescriptors, Inaccessible, OpenFile, Permissions, StandardIo, Stream,
+};

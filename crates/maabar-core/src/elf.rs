@@ -20,6 +20,10 @@ const PT_LOAD: u32 = 1;
 const PT_TLS: u32 = 7;
 /// Section header type for the static symbol table.
 const SHT_SYMTAB: u32 = 2;
+/// Section type: the section occupies no file space.
+const SHT_NOBITS: u32 = 8;
+/// Section flag: the section holds machine instructions.
+const SHF_EXECINSTR: u64 = 0x4;
 /// `STT_FUNC` in the low nibble of `st_info`.
 const STT_FUNC: u8 = 2;
 
@@ -135,6 +139,23 @@ pub struct Segment {
     pub align: u64,
 }
 
+/// Where the image's program header table sits in guest memory.
+///
+/// The kernel tells a new process where its own program headers are through
+/// `AT_PHDR`, and static libc uses them to find the thread-local template. The
+/// table is only addressable when the file's headers fall inside a loadable
+/// segment, which is the usual case but not a rule, so this is `None` when they
+/// do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramHeaders {
+    /// Guest address of the first header.
+    pub address: u64,
+    /// Bytes per header.
+    pub entry_size: u64,
+    /// Number of headers.
+    pub count: u64,
+}
+
 /// One symbol from the image's static symbol table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
@@ -159,6 +180,22 @@ pub struct FunctionBody {
     pub address: u64,
     /// Machine code of the body.
     pub bytes: Vec<u8>,
+}
+
+/// One executable section: the range a body of code may occupy.
+///
+/// A segment is not this boundary. `PT_LOAD` groups everything with the same
+/// permissions, so a distribution image's `.text` and `.rodata` share one
+/// executable segment, and a walk that only knows segments reads the strings and
+/// jump tables after the last function as instructions. On the pinned busybox
+/// that is 421 words - "uppe", "thun", `0x03020100` - counted as refused
+/// instructions when the section they sit in says they are data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeSection {
+    /// Guest virtual address of the first byte.
+    pub start: u64,
+    /// Guest virtual address one past the last byte.
+    pub end: u64,
 }
 
 /// The image of a thread's initial thread-local storage.
@@ -189,8 +226,25 @@ pub struct Image {
     pub segments: Vec<Segment>,
     /// Symbols from the static symbol table.
     pub symbols: Vec<Symbol>,
+    /// The executable sections, sorted by address.
+    ///
+    /// The bound a function body may not cross. Empty when the file has no
+    /// section headers, in which case a caller that needs the bound has nothing
+    /// to clamp to and must say so rather than guess.
+    pub code_sections: Vec<CodeSection>,
     /// The thread-local storage image, when the image declares one.
     pub tls: Option<ThreadLocalStorage>,
+    /// The program header table, when the file's headers are inside a segment
+    /// that gets mapped.
+    pub program_headers: Option<ProgramHeaders>,
+    /// The file itself.
+    ///
+    /// Kept because the engine's loader takes bytes rather than a parsed image: the
+    /// seam for bodies without symbols is `LoadedLibrary::from_bytes` and then
+    /// `code_map_for`, and this is what it reads. It is one copy of an image that is
+    /// already mapped, which is the price of asking the engine rather than growing a
+    /// second parser here.
+    pub bytes: Vec<u8>,
 }
 
 impl Image {
@@ -236,6 +290,7 @@ impl Image {
         let shnum = u16_at(bytes, 60)? as usize;
 
         let mut segments = Vec::new();
+        let mut loads = Vec::new();
         let mut tls = None;
         for index in 0..phnum {
             let base = phoff
@@ -260,6 +315,7 @@ impl Image {
             let memsz = u64::from_le_bytes(header[40..48].try_into().expect("8 bytes"));
             let align = u64::from_le_bytes(header[48..56].try_into().expect("8 bytes"));
             check_segment(index, offset, vaddr, filesz, memsz, align)?;
+            loads.push((offset, filesz, vaddr));
             let mut contents = slice(bytes, offset as usize, filesz as usize)?.to_vec();
             if memsz > filesz {
                 contents.resize(memsz as usize, 0);
@@ -275,12 +331,24 @@ impl Image {
         }
 
         let mut symbols = Vec::new();
+        let mut code_sections: Vec<CodeSection> = Vec::new();
         for index in 0..shnum {
             let base = shoff
                 .checked_add(index * shentsize)
                 .ok_or(ElfError::BadHeader { field: "e_shoff" })?;
             let header = slice(bytes, base, 64)?;
             let kind = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes"));
+            let sh_flags = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+            if sh_flags & SHF_EXECINSTR != 0 && kind != SHT_NOBITS {
+                let address = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
+                let size = u64::from_le_bytes(header[32..40].try_into().expect("8 bytes"));
+                if size != 0 {
+                    code_sections.push(CodeSection {
+                        start: address,
+                        end: address.saturating_add(size),
+                    });
+                }
+            }
             if kind != SHT_SYMTAB {
                 continue;
             }
@@ -323,11 +391,37 @@ impl Image {
             return Err(ElfError::EntryNotExecutable { entry });
         }
 
+        // `AT_PHDR` can only name the table if the file's headers land inside a
+        // segment that is mapped; the address is the segment's own base plus how
+        // far into its file bytes the headers start.
+        let table_end = phentsize
+            .checked_mul(phnum)
+            .and_then(|bytes| (phoff as u64).checked_add(bytes as u64));
+        let program_headers = if phnum == 0 {
+            None
+        } else {
+            table_end.and_then(|end| {
+                loads
+                    .iter()
+                    .find(|(offset, filesz, _)| {
+                        (phoff as u64) >= *offset && end <= offset.saturating_add(*filesz)
+                    })
+                    .map(|(offset, _, vaddr)| ProgramHeaders {
+                        address: vaddr + (phoff as u64 - offset),
+                        entry_size: phentsize as u64,
+                        count: phnum as u64,
+                    })
+            })
+        };
+
         Ok(Self {
             entry,
             segments,
             symbols,
+            code_sections,
             tls,
+            program_headers,
+            bytes: bytes.to_vec(),
         })
     }
 
@@ -356,12 +450,143 @@ impl Image {
     /// Returns [`ElfError::BadHeader`] when a symbol range falls outside the
     /// segment that contains it.
     pub fn function_bodies(&self) -> Result<Vec<FunctionBody>, ElfError> {
-        // Every address a symbol starts at, which is where a body must stop if
-        // the symbol before it declares a size that runs past it.
+        // The symbol table first, and not only because it is what this loader has
+        // always done: it is the only one of the two sources that names a body, and a
+        // name is what a slot, a fixture and a report are written in terms of. An image
+        // with symbols therefore behaves exactly as it did before the seam existed.
+        match self.symbol_bodies() {
+            Ok(bodies) if !bodies.is_empty() => {
+                return Ok(self.clamp_to_code_sections(bodies));
+            }
+            _ => {}
+        }
+        // No symbols: a distribution binary. The engine's code map reads FDE starts
+        // from `.eh_frame`, which a stripped image keeps, so the bodies come from
+        // there. The map is asked for bodies, not for a layout: this loader still maps
+        // from `Image::segments`, one run per segment, because `image_len` on the
+        // engine's side is the highest `vaddr` rather than a size - for a real image
+        // that is megabytes of mostly-empty span, and mapping it would reserve pages
+        // the image never asked for.
+        // An empty answer here is not this function's error to raise: the caller turns
+        // "no bodies at all" into a stop with a message, and that message now says
+        // neither source named a body rather than blaming the symbol table alone.
+        let mut bodies = self.engine_bodies();
+        // A stripped image names almost nothing, but it still holds the addresses of the
+        // functions it means to call: `.data.rel.ro`, `.init_array` and the GOT are full of
+        // pointers into the text. Walking from the entry point alone left the musl
+        // fixture's startup reachable only through register branches, so the run needed
+        // six discoveries to get through it, and a body entered mid-function is where a
+        // frame goes missing. Seeding the walk from the image's own pointers names those
+        // bodies up front: on the musl fixture it is the difference between six
+        // discoveries and none, and between exit 1 and the 42 the program leaves under
+        // real ARM64.
+        //
+        // A body a table named keeps its place and its extent; the walk only adds what the
+        // tables left out, which is why the merge tests the address against the table's
+        // bodies rather than replacing the list.
+        let mut seeds = vec![self.entry];
+        seeds.extend(crate::discover::pointer_seeds(&self.segments));
+        // The tables' bodies as ranges, sorted once so the merge is a binary search rather
+        // than a scan per walked body: the walk names thousands of bodies on a
+        // distribution image, and a scan of the table's list for each one is the
+        // difference between a map that builds in a quarter of a second and one that takes
+        // two and a half. The ranges a table gives do not overlap, so the last one that
+        // starts at or before an address is the only one that can contain it.
+        let mut named: Vec<(u64, u64)> = bodies
+            .iter()
+            .map(|body| (body.address, body.address + body.bytes.len() as u64))
+            .collect();
+        named.sort_unstable();
+        let inside_named = |address: u64| {
+            let after = named.partition_point(|&(start, _)| start <= address);
+            after > 0 && address < named[after - 1].1
+        };
+        for body in crate::discover::bodies_from_seeds(&self.segments, &seeds) {
+            if !inside_named(body.address) {
+                bodies.push(body);
+            }
+        }
+        bodies.sort_by_key(|body| body.address);
+        Ok(self.clamp_to_code_sections(bodies))
+    }
+
+    /// Cut every body to the executable section that contains its start, and drop
+    /// a body whose start is in none.
+    ///
+    /// This is the rule that keeps data out of a census. A `PT_LOAD` segment
+    /// groups `.text` with `.rodata`, so a walk that stops at the segment's end
+    /// runs on past the last function into the strings and jump tables behind it
+    /// and decodes them as instructions: on the pinned busybox that was 421 of
+    /// 669 refused words, every one of them in `.rodata`. The section table says
+    /// where the code ends, so that is where the body is cut. A body whose start
+    /// is not inside an executable section is not code whatever named it, and is
+    /// dropped rather than cut to nothing.
+    ///
+    /// An image with no section headers has nothing to clamp to, and every body
+    /// comes back as it arrived: the file did not say where its code ends, and
+    /// inventing a boundary would be the same mistake pointing the other way.
+    fn clamp_to_code_sections(&self, bodies: Vec<FunctionBody>) -> Vec<FunctionBody> {
+        if self.code_sections.is_empty() {
+            return bodies;
+        }
+        let mut clamped = Vec::with_capacity(bodies.len());
+        for mut body in bodies {
+            let Some(section) = self
+                .code_sections
+                .iter()
+                .find(|section| body.address >= section.start && body.address < section.end)
+            else {
+                continue;
+            };
+            let room = usize::try_from(section.end - body.address).unwrap_or(usize::MAX);
+            body.bytes.truncate(body.bytes.len().min(room));
+            if body.bytes.is_empty() {
+                continue;
+            }
+            clamped.push(body);
+        }
+        clamped
+    }
+
+    /// The engine's bodies for this image, from its unwind tables.
+    fn engine_bodies(&self) -> Vec<FunctionBody> {
+        let Ok(library) = translation_core::guest::elf::LoadedLibrary::from_bytes(&self.bytes)
+        else {
+            return Vec::new();
+        };
+        let Ok(map) = translation_core::guest::code_map::code_map_for(&library) else {
+            return Vec::new();
+        };
+        let mut bodies: Vec<FunctionBody> = map
+            .addresses()
+            .filter_map(|address| {
+                map.body_at(address).map(|bytes| FunctionBody {
+                    // The engine names no body: an FDE start is an address. The name a
+                    // report would print is the address, in the same shape a symbol-less
+                    // frame has in every tool that prints one.
+                    name: format!("{address:#x}"),
+                    address,
+                    bytes: bytes.to_vec(),
+                })
+            })
+            .collect();
+        bodies.sort_by_key(|body| body.address);
+        bodies
+    }
+
+    /// The bodies the static symbol table names.
+    fn symbol_bodies(&self) -> Result<Vec<FunctionBody>, ElfError> {
+        // Every address a body must stop before, which is where the next symbol
+        // that describes code of its own starts. A local label is not one of
+        // those: `lld` emits a NOTYPE symbol for every label an assembly fixture
+        // writes, and cutting a function at a label inside it would leave the
+        // branch that jumps over the label naming an address no body holds.
+        // A symbol with a size does describe an extent, so it still counts.
         let mut starts: Vec<u64> = self
             .symbols
             .iter()
             .filter(|symbol| symbol.defined && symbol.value != 0)
+            .filter(|symbol| symbol.is_function || symbol.size > 0)
             .map(|symbol| symbol.value)
             .collect();
         starts.sort_unstable();
@@ -423,8 +648,8 @@ impl Image {
     }
 }
 
-/// Split a body after every exception instruction, so the instruction after one
-/// is an address the code map names.
+/// Split a body at every point another body has to start, so that a resumed guest
+/// and a branching one both land on an address the code map names.
 ///
 /// A supervisor call is a place the guest leaves translated code and comes back:
 /// the engine surfaces the instruction and reports no address, and the emulator
@@ -437,14 +662,7 @@ impl Image {
 /// offset into it, which is also what a refusal report wants to say: a segment is
 /// still part of the function it came from.
 fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<FunctionBody> {
-    let mut starts = vec![0usize];
-    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let word = u32::from_le_bytes(*chunk);
-        let after = (index + 1) * 4;
-        if is_exception(word) && after < bytes.len() {
-            starts.push(after);
-        }
-    }
+    let starts = split_points(&bytes);
     if starts.len() == 1 {
         return vec![FunctionBody {
             name: name.to_owned(),
@@ -469,11 +687,93 @@ fn split_at_exceptions(name: &str, address: u64, bytes: Vec<u8>) -> Vec<Function
     segments
 }
 
+/// Every offset inside a body where a new body has to start.
+///
+/// Two things need one: the entry, and the instruction after anything that leaves
+/// translated code and comes back - a supervisor call, a `BL`, a `BLR` - because
+/// the emulator resumes there and the engine enters only a body start.
+///
+/// A branch target is deliberately *not* one. Every rule that makes it one has been
+/// measured against this engine and is wrong, and each for its own reason:
+///
+/// - splitting at every direct branch target, so the target is a body start, makes
+///   the unit carry the body the branch reaches - `syscalls_poll` passes with it -
+///   but it changes what branches *do*: `branch_over_label` exits 1 where it must
+///   exit 9, the taken branch having skipped its own target, and `auxv_walk` fails
+///   with it too. It also makes the 5.1 MB image stop earlier, at `0x264b60` with
+///   "branch target address 0x264b60 was not emitted", where without it the image
+///   reaches `0x264ba4`;
+/// - splitting *after* every direct branch, so each body is a basic block, leaves
+///   the fallthrough running off the end of its body, which stops the run with a
+///   guest fault after one answered call;
+/// - splitting nowhere but after calls and supervisor calls leaves a branch whose
+///   target is inside a body to the engine, and Barzek `4761edf` carries it: the
+///   unit's block starts are the body's first instruction and every instruction a
+///   branch in the unit names, so a mid-body target is emitted as a start of its
+///   own. Fixtures `branch_into_body_32`, `branch_into_body_64` and
+///   `branch_after_branch` cover it, and `syscalls_poll` runs to the end.
+///
+/// What a body may be split at is therefore only the points where the code leaves
+/// and comes back - a call and a supervisor call. A branch that spans one of those
+/// is the engine's to carry, not the loader's.
+fn split_points(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*chunk);
+        let after = (index + 1) * 4;
+        if (is_exception(word) || is_call(word)) && after < bytes.len() {
+            starts.push(after);
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+/// The address a direct branch names, when `word` is one.
+///
+/// It is here because the loader has to know what a branch is even though it does
+/// not split at one: the tests use it to check that the bodies a fixture produces
+/// are the ones the measurement in STATE.md describes.
+#[allow(dead_code)]
+fn branch_target(word: u32, at: u64) -> Option<u64> {
+    // A field is a two's complement displacement in instructions; sign-extending
+    // it from its own width is the whole of the arithmetic.
+    let displacement = |field: u32, bits: u32| -> i64 {
+        let shift = 32 - bits;
+        ((field << shift) as i32 >> shift) as i64
+    };
+    let offset = if word & 0x7c00_0000 == 0x1400_0000 {
+        displacement(word & 0x03ff_ffff, 26) * 4 // B
+    } else if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
+        displacement((word >> 5) & 0x7ffff, 19) * 4 // B.cond, CBZ, CBNZ
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        displacement((word >> 5) & 0x3fff, 14) * 4 // TBZ, TBNZ
+    } else {
+        return None;
+    };
+    Some((at as i64 + offset) as u64)
+}
+
 /// Whether a word is one of the three exception instructions the engine
 /// surfaces: `SVC`, `BRK` and `HLT`, immediate included.
 fn is_exception(word: u32) -> bool {
     const MASK: u32 = 0xffe0_001f;
     matches!(word & MASK, 0xd400_0001 | 0xd420_0000 | 0xd440_0000)
+}
+
+/// Whether `word` is a call, which puts a return address into `X30`.
+///
+/// `BL` is the immediate form and `BLR` the register one. Both are split points
+/// for the same reason a supervisor call is: the guest comes back to the
+/// instruction after the call, and the engine enters only an address the code map
+/// names as a body, so that address has to be one before the run starts.
+fn is_call(word: u32) -> bool {
+    const BL: u32 = 0x9400_0000;
+    const BL_MASK: u32 = 0xfc00_0000;
+    const BLR: u32 = 0xd63f_0000;
+    const BLR_MASK: u32 = 0xffff_fc1f;
+    word & BL_MASK == BL || word & BLR_MASK == BLR
 }
 
 /// Read the `PT_TLS` header into the template a loader copies per thread.

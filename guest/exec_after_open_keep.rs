@@ -1,0 +1,63 @@
+//! Guest fixture: open a file, then run another program.
+//!
+//! `openat(AT_FDCWD, "/hello.txt", 0, 0)` and then `execve("/second", ...)`. The
+//! flags are no O_CLOEXEC: the descriptor is meant to survive, so the second image either
+//! finds descriptor 3 open or finds it closed, and it says which by its exit status.
+//!
+//! Exit status: 3 when the open was refused, otherwise the errno of a refused exec.
+
+#![no_std]
+#![no_main]
+
+use core::arch::global_asm;
+
+global_asm!(
+    ".text",
+    ".p2align 2",
+    ".global _start",
+    ".type _start, %function",
+    "_start:",
+    "  mov x0, #-100",
+    "  adrp x1, path",
+    "  add x1, x1, :lo12:path",
+    "  mov x2, #0",
+    "  mov x3, #0",
+    "  mov x8, #56",
+    "  svc #0",
+    "  cmp x0, #0",
+    "  b.lt fail_open",
+    "  adrp x0, second",
+    "  add x0, x0, :lo12:second",
+    "  adrp x1, argv",
+    "  add x1, x1, :lo12:argv",
+    "  adrp x2, envp",
+    "  add x2, x2, :lo12:envp",
+    "  mov x8, #221",
+    "  svc #0",
+    "  neg x0, x0",
+    "  mov x8, #93",
+    "  svc #0",
+    "fail_open:",
+    "  mov x0, #3",
+    "  mov x8, #93",
+    "  svc #0",
+    "  ret",
+    ".size _start, . - _start",
+    ".section .rodata",
+    "path:",
+    ".asciz \"/hello.txt\"",
+    "second:",
+    ".asciz \"/second\"",
+    ".section .data",
+    ".p2align 3",
+    "argv:",
+    ".quad second",
+    ".quad 0",
+    "envp:",
+    ".quad 0",
+);
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {}
+}

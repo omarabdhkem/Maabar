@@ -1,6 +1,6 @@
 //! Guest fixture 10: a call the emulator has no answer for.
 //!
-//! `_start` asks for `read` (call 63), which the table does not hold, so the
+//! `_start` asks for `futex` (call 98), which the table does not hold, so the
 //! emulator refuses by number instead of guessing what the guest meant or where
 //! it would continue.
 
@@ -15,7 +15,7 @@ global_asm!(
     ".global _start",
     ".type _start, %function",
     "_start:",
-    "  mov x8, #63",
+    "  mov x8, #98",
     "  mov x0, #0",
     "  mov x1, #0",
     "  mov x2, #0",

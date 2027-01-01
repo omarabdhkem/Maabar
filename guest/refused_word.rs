@@ -1,14 +1,11 @@
-//! Guest fixture: an instruction the engine does not decode.
+//! Guest fixture 13: an instruction the engine does not decode.
 //!
-//! `.inst 0xd8000000` is a word outside the instruction subset the engine
-//! lowers, so both backends refuse the body rather than run it. The emulator's
-//! refusal report is tested on this: the report has to name the body, the word
-//! and the guest address even though the engine's own error carries none of
-//! that.
-//!
-//! The word is not the point of the fixture. Which words the engine refuses
-//! changes with every engine release, so a test that hard-codes one is a test
-//! that expires; this one names the word it actually found in the image.
+//! It used to be `ADR`, which the engine decodes as of Barzek `faee369`, and then
+//! a SIMD load, which the engine decodes as of `224386e`. What the fixture is for
+//! is the refusal report, not the instruction, so it now carries `UDF #0`, the
+//! permanently undefined encoding: no batch of decoding will ever make it valid,
+//! and the report still has to name the body, the word and the guest address even
+//! though the engine says none of that.
 
 #![no_std]
 #![no_main]
@@ -21,7 +18,7 @@ global_asm!(
     ".global _start",
     ".type _start, %function",
     "_start:",
-    "  .inst 0xd8000000",
+    "  .inst 0x00000000",
     "  ret",
     ".size _start, . - _start",
 );

@@ -10,5 +10,10 @@ rust-version.workspace = true
 name = "maabar"
 path = "src/main.rs"
 
+[[bin]]
+name = "maabar-census"
+path = "src/census.rs"
+
 [dependencies]
 maabar-core = { path = "../maabar-core" }
+translation-core.workspace = true

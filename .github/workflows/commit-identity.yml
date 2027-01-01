@@ -26,10 +26,13 @@ jobs:
 
       - name: commit identity
         env:
-          # On a push the range is what this push added. On a pull request the
-          # value is empty or all zeroes and the script falls back to
-          # origin/$GITHUB_BASE_REF, which is what CI sets for a pull request.
-          COMMIT_IDENTITY_BASE: ${{ github.event.before }}
+          # On a push the range is what this push added. On a pull request
+          # `github.event.before` is empty, and the fallback to
+          # origin/$GITHUB_BASE_REF does not work here: the checkout fetches the
+          # pull request's merge ref and no branch refs, so origin/main does not
+          # exist and the check correctly refuses rather than passing blind. The
+          # base sha is a parent of that merge commit, so it is always present.
+          COMMIT_IDENTITY_BASE: ${{ github.event.before || github.event.pull_request.base.sha }}
         run: |
           case "$COMMIT_IDENTITY_BASE" in
             ''|0000000000000000000000000000000000000000) unset COMMIT_IDENTITY_BASE ;;

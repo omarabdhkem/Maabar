@@ -106,14 +106,56 @@ measured.
 cargo test --workspace          # the suite
 cargo fmt --all --check         # formatting
 cargo clippy --workspace --all-targets -- -D warnings
+scripts/test-census.sh          # the tests are the ones the census lists
 ```
+
+The last one exists because a change deleted five tests and the suite stayed green: a block
+replacement whose range covered more than it was meant to. The census is a list of test names, and
+the check fails when the tree and the list disagree, so removing a test is a visible two-line change
+rather than a suite that is quietly smaller. `scripts/test-census.sh --update` rewrites it.
 
 All three pass at this commit. The guest fixtures are built by the suite itself, so `rustc` needs
 the `aarch64-unknown-none` target and `rust-lld`, which the standard rustup toolchain has.
 
+Every test binary builds all the guest fixtures the first time it needs one, so running two of them
+at once writes the same output files twice and one of them fails with `guest fixture build failed`.
+That reads like a regression and is not: run the test binaries one at a time. A single binary also
+spends most of a minute in that build, so a wall-clock limit shorter than that will kill a suite
+before its tests start, which reads as no result rather than as a failure.
+
+The order that works when the whole workspace has to be built on a slow or single-core machine, and
+the order the three checks have to be run in for the same reason:
+
+```sh
+cargo test --workspace --no-run -j 8   # build once, up front
+scripts/test-census.sh                 # then the census, which only lists
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The census runs `cargo test --workspace -- --list`, so run against a cold tree it spends its whole
+budget compiling and reports nothing. Building first is not an optimisation here; it is what makes
+the census finish.
+
+An integration test builds every guest fixture the first time it needs one, so a single test binary
+spends about a hundred seconds before it does anything. When a shell call is capped shorter than that,
+build the binary and run it directly, which keeps the fixture build inside the call that runs the test:
+
+```sh
+cargo test -p maabar-tests --test files --no-run
+target/debug/build/maabar-tests/*/out/files-* a_guest_connects_to_a_host_listener
+```
+
+Two things about that command that cost an evening between them. The binary needs the same environment
+a `cargo test` run has, `PATH` included: without `rustc` on it the fixture build fails in a hundredth of
+a second with `guest fixture build failed`, which reads like a broken build and is a missing path. And
+`ls -t target/debug/build/maabar-tests/*/out/files-*` matches the object files beside the binary as
+well, so filter names containing a dot or the shell will try to execute a `.rcgu.o`.
+
 `docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
+`docs/CHAIN-MODEL.md` says what a chain is, who owns its root, and what a return from one
+means, written before the dispatcher that ends one was changed.
 
 ## The engine commit this is built against
 

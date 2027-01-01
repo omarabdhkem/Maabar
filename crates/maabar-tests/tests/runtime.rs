@@ -43,23 +43,31 @@ fn a_direct_call_is_translated_on_demand_with_whole_bodies() {
 }
 
 #[test]
-fn an_unbound_slot_is_refused_at_the_call_site_in_the_caller() {
-    // The fixture calls through a slot the loader never bound, so the call is
-    // refused at the call site inside the caller, and the report says which body
-    // that was. The fixture is a PLT call rather than a call through a register,
-    // because a register target whose slot the map recorded now resolves.
-    let image = Image::parse(&guest("plt_call")).expect("parse");
-    let slot = image.symbol_address("slot").expect("slot");
-    let error = run_image(&image, None, [0; 6]).expect_err("refused");
-    let text = error.to_string();
+fn a_body_the_chain_never_reaches_is_never_translated() {
+    // The fixture's panic handler is a body in the code map and nothing calls it, so
+    // the run translates the four targets it reaches and not that one. This used to be
+    // shown with `sum_blr`, whose callee was never reached because the call through a
+    // register was refused; Barzek `23f84a8` makes that call work, so the fixture had
+    // to change to one where the unreached body is genuinely unreachable.
+    let image = Image::parse(&guest("syscalls_poll")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("run");
     assert!(
-        text.contains("_start"),
-        "the refusal names the caller: {text}"
+        run.bodies
+            .iter()
+            .any(|body| body.contains("rust_begin_unwind")),
+        "the panic handler is in the code map: {:?}",
+        run.bodies
     );
-    assert!(
-        text.contains(&format!("0x{slot:x}")) && text.contains("did not bind"),
-        "and it is the unbound slot that refused it: {text}"
+    // Eight, not four: the map now holds an entry at every address the run can be handed
+    // back to, and a conditional branch whose target leaves its body splits the body at
+    // the fall-through - so each of the four reached targets is translated as two units.
+    // The property this test is about is unchanged: the panic handler is in the map and
+    // is not among them.
+    assert_eq!(
+        run.translations, 8,
+        "the four reached targets, each split at a fall-through, and not the panic handler"
     );
+    assert_eq!(run.bodies.len(), 5, "the map carries one body more");
 }
 
 #[test]
@@ -71,17 +79,22 @@ fn the_engine_sets_the_chain_allowance() {
     let image = Image::parse(&guest("sum_bl")).expect("parse");
     let bodies = image.function_bodies().expect("bodies");
     let (runtime, mut space) = runtime_for(&image);
-    // `pc` is the dispatcher's to set, so the context is the dispatcher's kind.
+    // The runtime dispatches into the block and assigns `pc` itself, so the context
+    // says that rather than naming an address: `pc` is private and there is no
+    // default, which is what makes every construction say which case it is.
     let mut context = GuestContext::dispatched();
+    context.registers = [0; 31];
     context.sp = space.stack_pointer();
     context.memory = space.memory_mut();
     context.steps = 3;
-    let x0 = runtime.call(image.entry, &mut context);
+    let x0 = runtime
+        .call(image.entry, &mut context)
+        .expect("the unit runs");
     assert_eq!(
         context.fault, 0,
         "the chain returned rather than exhausting a budget"
     );
-    assert_eq!(x0, Ok(55), "the whole unit ran");
+    assert_eq!(x0, 55, "the whole unit ran");
     assert!(
         context.steps > 3,
         "the allowance was replaced before the call: {} steps left of the engine's own",

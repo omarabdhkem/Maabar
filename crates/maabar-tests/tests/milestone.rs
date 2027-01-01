@@ -51,10 +51,18 @@ fn loader_reads_the_freestanding_image() {
     let image = Image::parse(&guest("sum_bl")).expect("parse");
     let bodies = image.function_bodies().expect("bodies");
     let names: Vec<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
-    assert_eq!(names, ["_start", "accumulate"]);
+    // `_start` is cut after its call, because the instruction the callee returns
+    // to has to be an address the code map names as a body: the engine enters
+    // only a body start, and a return is a branch to that address.
+    assert_eq!(names, ["_start", "_start+0x14", "accumulate"]);
     assert_eq!(image.entry, image.symbol_address("_start").expect("_start"));
-    assert_eq!(bodies[0].bytes.len(), 28, "_start is seven instructions");
-    assert_eq!(bodies[1].bytes.len(), 20, "accumulate is five instructions");
+    assert_eq!(
+        bodies[0].bytes.len(),
+        20,
+        "_start is five instructions, up to and including the call"
+    );
+    assert_eq!(bodies[1].bytes.len(), 8, "the two instructions after it");
+    assert_eq!(bodies[2].bytes.len(), 20, "accumulate is five instructions");
 }
 
 #[test]
@@ -105,20 +113,19 @@ fn the_two_engine_paths_agree_on_the_same_unit() {
 }
 
 #[test]
-fn an_indirect_call_resolves_through_the_engine() {
-    // The engine resolves a call through a register, and this guards that it
-    // keeps doing so: the emulator would otherwise be unable to run ordinary
-    // code. The translation count is asserted with the value, because a run
-    // that returned 55 without following the call would be a different program.
+fn a_call_through_a_register_reaches_its_callee() {
+    // This used to assert a refusal: the engine could not resolve a call through a
+    // register, so `sum_blr` never ran its callee. Barzek `23f84a8` makes that call a
+    // dispatch - the next instruction goes in `X30`, the register goes to the
+    // dispatcher, and the entry rule decides where control may go - so the fixture now
+    // adds its numbers and returns their sum. The assertions moved with the behaviour
+    // rather than being deleted.
     let image = Image::parse(&guest("sum_blr")).expect("parse");
     let callee = image.symbol_address("accumulate").expect("accumulate");
-    let run = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect("the call resolves");
-    assert_eq!(run.fault, Fault::None, "the chain returned");
-    assert_eq!(run.x0, 55, "the callee summed 1..=10");
-    assert_eq!(
-        run.translations, 2,
-        "the caller and the callee it called through a register"
-    );
+    let run = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect("run");
+    assert_eq!(run.x0, 55, "the callee ran and its result came back");
+    assert_eq!(run.fault, Fault::None);
+    assert_eq!(run.translations, 2, "the caller and the callee it called");
 }
 
 #[test]

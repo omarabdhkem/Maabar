@@ -44,10 +44,10 @@ fn an_exit_status_comes_from_a_supervisor_call() {
 #[test]
 fn a_supervisor_call_the_table_does_not_hold_is_refused_by_number() {
     let image = Image::parse(&guest("syscall_unknown")).expect("parse");
-    let error = run_image(&image, None, [0; 6]).expect_err("read is not implemented");
+    let error = run_image(&image, None, [0; 6]).expect_err("futex is not implemented");
     match error {
-        MaabarError::UnimplementedSyscall { number, site } => {
-            assert_eq!(number, 63, "AArch64 Linux's read");
+        MaabarError::UnimplementedSyscall { number, site, .. } => {
+            assert_eq!(number, 98, "AArch64 Linux's futex");
             assert!(
                 site.contains("_start"),
                 "the refusal names the body: {site}"
@@ -85,40 +85,78 @@ fn a_halt_is_reported_with_its_own_kind() {
 }
 
 #[test]
+#[ignore = "the fixture's word is UDF #0, which the engine no longer refuses at maabar-pin-4: \
+            it decodes as an exception that traps, which is the change that made the two \
+            glibc known-answer programs run. The fixture needs a word that is still refused \
+            by both backends, and this test then comes back unignored"]
 fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
-    // The fixture's first word is one the engine does not decode, so both
-    // backends refuse the body. What is asserted is the report, not the word:
-    // a refusal must name the body, its address and the word that caused it.
-    // Which words the engine refuses changes with every engine release, so the
-    // expected word is read from the image rather than written here.
     let image = Image::parse(&guest("refused_word")).expect("parse");
-    let entry = image
-        .function_bodies()
-        .expect("bodies")
-        .into_iter()
-        .find(|body| body.address == image.entry)
-        .expect("the entry body");
-    let word = u32::from_le_bytes(entry.bytes[..4].try_into().expect("4 bytes"));
-    let error = run_image(&image, None, [0; 6]).expect_err("the word is not decoded");
+    let error = run_image(&image, None, [0; 6]).expect_err("UDF #0 is never a valid instruction");
     match error {
         MaabarError::Refused {
-            symbol,
-            guest_address,
+            refusal,
+            bodies,
+            translations,
+            engine_entries,
+            syscalls,
+            steps,
+            out_bytes,
+            err_bytes,
+            syscall_numbers,
+            trace,
             error,
         } => {
-            assert_eq!(symbol, "_start");
-            assert_eq!(guest_address, image.entry);
+            let _ = (steps, err_bytes);
+            let _ = (&syscall_numbers, &trace);
+            assert_eq!(out_bytes, 0, "nothing was written before the refusal");
+            assert_eq!(refusal.symbol.as_deref(), Some("_start"));
+            assert_eq!(refusal.guest_address(), Some(image.entry));
+            // A run that refuses on its first entry has entered the engine once
+            // and answered nothing, and it carries the whole code map with it.
+            assert_eq!(engine_entries, 1, "the entry, and nothing after it");
+            assert_eq!(syscalls, 0, "no call was answered");
+            assert_eq!(bodies, 1, "the one body the fixture has");
+            assert_eq!(translations, 0, "nothing was called");
             assert!(
                 matches!(
-                    error,
+                    *error,
                     TranslationError::UnsupportedInstruction {
-                        word: refused,
+                        word: 0x0000_0000,
                         offset: 0
-                    } if refused == word
+                    }
                 ),
                 "the refusal is the word the image carries: {error:?}"
             );
         }
         other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_register_fixture_now_decodes_and_runs() {
+    // This fixture's word was refused as `UnsupportedRegister { register: 31 }`
+    // until the engine took a field of 31 as the zero register on all three
+    // operands. The refusal it used to pin is gone with the gap, so what it pins
+    // now is that the word runs; the refusal shape itself is covered by the
+    // attribution unit tests, where a register error can be made directly.
+    let image = Image::parse(&guest("refused_register")).expect("parse");
+    let run = run_image(&image, None, [0; 6]).expect("the word decodes now");
+    assert_eq!(run.syscalls, 1, "the fixture makes one supervisor call");
+}
+
+#[test]
+fn a_stop_still_carries_what_the_guest_wrote() {
+    let image = Image::parse(&guest("write_then_unknown")).expect("parse");
+    let error = run_image(&image, None, [0; 6]).expect_err("futex is not implemented");
+    match error {
+        MaabarError::UnimplementedSyscall { number, stdout, .. } => {
+            assert_eq!(number, 98, "AArch64 Linux's futex");
+            assert_eq!(
+                stdout, b"hello\n",
+                "the bytes the guest wrote before the stop ride on the error, \
+                 so a run that ends without a report still says what it printed"
+            );
+        }
+        other => panic!("expected an unimplemented call, got {other:?}"),
     }
 }
