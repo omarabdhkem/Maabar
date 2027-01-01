@@ -331,3 +331,98 @@ mod syscall_tests {
         assert_eq!(SYS_WRITEV, 66);
     }
 }
+
+/// The errno values, from `include/uapi/asm-generic/errno-base.h` and `errno.h`.
+///
+/// Unlike the syscall numbers, these are architecture-independent: the generic
+/// headers are shared and arm64 does not renumber them (mips and alpha do). So the
+/// values here are much less likely to be wrong than the syscall table was, and the
+/// group's real risk is elsewhere - which errno a call returns for a condition, and
+/// whether the guest sees the one a kernel would.
+///
+/// `EWOULDBLOCK` is not defined here on purpose: the header says
+/// `#define EWOULDBLOCK EAGAIN`, so it is a second name for 11 and not a second
+/// value, and a table with both would diverge the moment one of them moved.
+pub mod errno {
+    pub const ENOENT: u64 = 2;
+    pub const EBADF: u64 = 9;
+    pub const EFAULT: u64 = 14;
+    pub const ENOMEM: u64 = 12;
+    pub const EINVAL: u64 = 22;
+    pub const ENOSYS: u64 = 38;
+    pub const EPERM: u64 = 1;
+    pub const ENOTTY: u64 = 25;
+    pub const ESPIPE: u64 = 29;
+    pub const EIO: u64 = 5;
+    pub const EACCES: u64 = 13;
+    pub const ENOEXEC: u64 = 8;
+    pub const ECHILD: u64 = 10;
+    pub const EEXIST: u64 = 17;
+    pub const EISDIR: u64 = 21;
+    pub const ENOTDIR: u64 = 20;
+    pub const EPIPE: u64 = 32;
+    pub const EAGAIN: u64 = 11;
+    pub const EAFNOSUPPORT: u64 = 97;
+    pub const EOPNOTSUPP: u64 = 95;
+    pub const EMFILE: u64 = 24;
+    pub const ECONNREFUSED: u64 = 111;
+    pub const ETIMEDOUT: u64 = 110;
+    pub const ENOTCONN: u64 = 107;
+    pub const EISCONN: u64 = 106;
+    pub const EADDRINUSE: u64 = 98;
+    pub const EINPROGRESS: u64 = 115;
+    pub const ECONNRESET: u64 = 104;
+    pub const ECONNABORTED: u64 = 103;
+    pub const EADDRNOTAVAIL: u64 = 99;
+    pub const ENETUNREACH: u64 = 101;
+    pub const EINTR: u64 = 4;
+}
+
+#[cfg(test)]
+mod errno_tests {
+    use super::errno::*;
+
+    /// The errno values are pinned to `include/uapi/asm-generic/errno-base.h` and
+    /// `errno.h`.
+    ///
+    /// These are architecture-independent, so this test is the cheap half of the
+    /// group: it catches a value typed wrong, not a condition answered wrongly.
+    /// `EWOULDBLOCK` is absent on purpose - it is `EAGAIN` in the header, and a
+    /// second constant would be a second value the moment one of them moved.
+    #[test]
+    fn the_errno_values_are_the_aarch64_ones() {
+        assert_eq!(ENOENT, 2);
+        assert_eq!(EBADF, 9);
+        assert_eq!(EFAULT, 14);
+        assert_eq!(ENOMEM, 12);
+        assert_eq!(EINVAL, 22);
+        assert_eq!(ENOSYS, 38);
+        assert_eq!(EPERM, 1);
+        assert_eq!(ENOTTY, 25);
+        assert_eq!(ESPIPE, 29);
+        assert_eq!(EIO, 5);
+        assert_eq!(EACCES, 13);
+        assert_eq!(ENOEXEC, 8);
+        assert_eq!(ECHILD, 10);
+        assert_eq!(EEXIST, 17);
+        assert_eq!(EISDIR, 21);
+        assert_eq!(ENOTDIR, 20);
+        assert_eq!(EPIPE, 32);
+        assert_eq!(EAGAIN, 11);
+        assert_eq!(EAFNOSUPPORT, 97);
+        assert_eq!(EOPNOTSUPP, 95);
+        assert_eq!(EMFILE, 24);
+        assert_eq!(ECONNREFUSED, 111);
+        assert_eq!(ETIMEDOUT, 110);
+        assert_eq!(ENOTCONN, 107);
+        assert_eq!(EISCONN, 106);
+        assert_eq!(EADDRINUSE, 98);
+        assert_eq!(EINPROGRESS, 115);
+        assert_eq!(ECONNRESET, 104);
+        assert_eq!(ECONNABORTED, 103);
+        assert_eq!(EADDRNOTAVAIL, 99);
+        assert_eq!(ENETUNREACH, 101);
+        assert_eq!(EINTR, 4);
+        assert_eq!(EAGAIN, 11, "EAGAIN, which is also EWOULDBLOCK");
+    }
+}

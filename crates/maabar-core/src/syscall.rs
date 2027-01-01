@@ -20,58 +20,7 @@ use translation_core::GuestMemory;
 use crate::abi::syscall::*;
 use crate::space::{PAGE_SIZE, STACK_SIZE};
 
-/// Linux's `EBADF`: the descriptor is not open for this.
-pub const ENOENT: u64 = 2;
-pub const EBADF: u64 = 9;
-/// Linux's `EFAULT`: the buffer is not in the process's address space.
-pub const EFAULT: u64 = 14;
-/// Linux's `ENOMEM`: there is no room to map what was asked for.
-pub const ENOMEM: u64 = 12;
-/// Linux's `EINVAL`: the argument is not one this call takes.
-pub const EINVAL: u64 = 22;
-/// Linux's `ENOSYS`: the call is not one this kernel has.
-pub const ENOSYS: u64 = 38;
-/// Linux's `EPERM`: the caller is not allowed to do this.
-pub const EPERM: u64 = 1;
-/// Linux's `ENOTTY`: the descriptor is not a terminal.
-pub const ENOTTY: u64 = 25;
-pub const ESPIPE: u64 = 29;
-/// Linux's `EIO`: the host's answer when nothing better describes it.
-pub const EIO: u64 = 5;
-/// Linux's `EACCES`: the host refused the operation.
-pub const EACCES: u64 = 13;
-/// Linux's `ENOEXEC`: the file is not an image this machine can run.
-pub const ENOEXEC: u64 = 8;
-/// Linux's `ECHILD`: there is no child to wait for.
-pub const ECHILD: u64 = 10;
-/// Linux's `EEXIST`: the file is already there and was not to be replaced.
-pub const EEXIST: u64 = 17;
-/// Linux's `EISDIR`: the path names a directory and the call wanted a file.
-pub const EISDIR: u64 = 21;
-/// Linux's `ENOTDIR`: the path names a file and the call wanted a directory.
-pub const ENOTDIR: u64 = 20;
-/// Linux's `EPIPE`: the read end of the pipe is gone.
-pub const EPIPE: u64 = 32;
-/// Linux's `EAGAIN`: the call would have waited, and this emulator does not wait.
-pub const EAGAIN: u64 = 11;
-/// Linux's `EAFNOSUPPORT`: the address family is not one this emulator makes.
-pub const EAFNOSUPPORT: u64 = 97;
-/// Linux's `EOPNOTSUPP`: the socket type is not one this emulator makes.
-pub const EOPNOTSUPP: u64 = 95;
-/// Linux's `EMFILE`: the descriptor table is full.
-pub const EMFILE: u64 = 24;
-/// Linux's `ECONNREFUSED`: the host was reached and said no.
-pub const ECONNREFUSED: u64 = 111;
-/// Linux's `ETIMEDOUT`: the host did not answer in time.
-pub const ETIMEDOUT: u64 = 110;
-/// Linux's `ENOTCONN`: the socket is not connected to anything.
-pub const ENOTCONN: u64 = 107;
-/// Linux's `EISCONN`: the socket is already connected.
-pub const EISCONN: u64 = 106;
-/// Linux's `EADDRINUSE`: the host already has something on that address.
-pub const EADDRINUSE: u64 = 98;
-/// Linux's `EINPROGRESS`: the connection is being made and has not finished.
-pub const EINPROGRESS: u64 = 115;
+pub use crate::abi::errno::*;
 
 /// `AT_FDCWD`, the working directory as a descriptor.
 pub const AT_FDCWD: u64 = (-100i64) as u64;
@@ -2075,6 +2024,29 @@ fn errno_of(error: &std::io::Error) -> u64 {
         // broken rather than that it asked the wrong question.
         ErrorKind::NotADirectory => ENOTDIR,
         ErrorKind::InvalidInput => EINVAL,
+        // The kinds below are correct today only by accident: every call site that
+        // can reach them catches them first, so the mapping was never exercised and
+        // the catch-all answered `EIO` for all of them. A new call path that reached
+        // this function with one of these told the guest the host's storage broke,
+        // which is a plausible answer and the wrong one - `WouldBlock` is `EAGAIN`,
+        // not "the filesystem failed". Naming them here is what makes the next call
+        // path inherit the right answer instead of the catch-all's.
+        ErrorKind::WouldBlock => EAGAIN,
+        ErrorKind::TimedOut => ETIMEDOUT,
+        ErrorKind::ConnectionRefused => ECONNREFUSED,
+        ErrorKind::ConnectionReset => ECONNRESET,
+        ErrorKind::ConnectionAborted => ECONNABORTED,
+        ErrorKind::BrokenPipe => EPIPE,
+        ErrorKind::AddrInUse => EADDRINUSE,
+        ErrorKind::AddrNotAvailable => EADDRNOTAVAIL,
+        ErrorKind::NetworkUnreachable => ENETUNREACH,
+        ErrorKind::Unsupported => EOPNOTSUPP,
+        ErrorKind::OutOfMemory => ENOMEM,
+        ErrorKind::Interrupted => EINTR,
+        // And the catch-all stays, because a host failure with no guest condition
+        // behind it is `EIO` - the answer Linux gives when the storage itself is the
+        // problem. A mapping where every kind has a guest condition would describe
+        // such a failure as something else, which is a worse answer than a vague one.
         _ => EIO,
     };
     negated(errno)
@@ -2119,6 +2091,14 @@ fn write(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u
         pipe.buffer.extend_from_slice(&bytes);
         return bytes.len() as u64;
     }
+    // A write to a directory is `EISDIR`, and it is the one answer this function
+    // used to get wrong in the worst direction: the descriptor resolved, no branch
+    // claimed it, and it fell through to the standard-io push, which reported the
+    // bytes as written and wrote them nowhere. A guest that wrote a file's bytes
+    // into a directory descriptor was told the write succeeded.
+    if let Stream::Dir(_) = stream {
+        return negated(EISDIR);
+    }
     if let Stream::File(index) = stream {
         use std::io::{Seek, SeekFrom, Write};
         let Some(mut open) = process.file_mut(index) else {
@@ -2158,6 +2138,10 @@ fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
     }
     if count > 1024 {
         return negated(EINVAL);
+    }
+    // The same answer `write` gives, for the same reason.
+    if let Stream::Dir(_) = stream {
+        return negated(EISDIR);
     }
     let mut assembled = Vec::new();
     for index in 0..count {
@@ -6957,6 +6941,122 @@ mod tests {
             answer(146, &[0; 6], &mut memory, &mut process),
             Ok(Answer::Return(negated(EPERM))),
             "setuid(0) is refused as a setuid"
+        );
+    }
+
+    /// A host error becomes the errno a kernel would answer with.
+    ///
+    /// `errno_of` is the one place where the architecture-independence of errno does
+    /// not protect this emulator: the values are fixed, but which of two plausible
+    /// errors a condition produces is a decision. The mapping answered `EIO` for
+    /// every kind it did not name, and the kinds it did not name were the ones that
+    /// matter - `WouldBlock`, `TimedOut`, `ConnectionRefused`, `BrokenPipe`. They
+    /// were right only because the call sites that can reach them catch them first,
+    /// so the mapping was never exercised; the next call path to reach this function
+    /// with one of them would have told the guest the storage broke.
+    #[test]
+    fn a_host_error_becomes_the_errno_a_kernel_would() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [
+            (ErrorKind::NotFound, ENOENT),
+            (ErrorKind::PermissionDenied, EACCES),
+            (ErrorKind::AlreadyExists, EEXIST),
+            (ErrorKind::IsADirectory, EISDIR),
+            (ErrorKind::NotADirectory, ENOTDIR),
+            (ErrorKind::InvalidInput, EINVAL),
+            (ErrorKind::WouldBlock, EAGAIN),
+            (ErrorKind::TimedOut, ETIMEDOUT),
+            (ErrorKind::ConnectionRefused, ECONNREFUSED),
+            (ErrorKind::ConnectionReset, ECONNRESET),
+            (ErrorKind::ConnectionAborted, ECONNABORTED),
+            (ErrorKind::BrokenPipe, EPIPE),
+            (ErrorKind::AddrInUse, EADDRINUSE),
+            (ErrorKind::AddrNotAvailable, EADDRNOTAVAIL),
+            (ErrorKind::NetworkUnreachable, ENETUNREACH),
+            (ErrorKind::Unsupported, EOPNOTSUPP),
+            (ErrorKind::OutOfMemory, ENOMEM),
+            (ErrorKind::Interrupted, EINTR),
+            // And a host failure with no guest condition behind it stays `EIO`,
+            // which is what Linux answers when the storage itself is the problem.
+            (ErrorKind::Other, EIO),
+        ] {
+            assert_eq!(
+                errno_of(&Error::from(kind)),
+                negated(expected),
+                "{kind:?} should answer {expected}"
+            );
+        }
+        // `EWOULDBLOCK` is `EAGAIN` in the header, not a second value.
+        assert_eq!(EAGAIN, 11);
+    }
+
+    /// The same conditions, asked through the calls a guest makes.
+    ///
+    /// The mapping above is a table; this is the half that says the emulator answers
+    /// with the condition's errno rather than with a number that happens to be in the
+    /// table. Each of these has a defensible wrong answer: a bad descriptor could be
+    /// `EINVAL`, a bad flag could be `EBADF`, a write to a directory could be
+    /// `EINVAL`, and a call this kernel does not have could be `EPERM`.
+    #[test]
+    fn each_condition_answers_the_errno_a_kernel_would() {
+        let (mut memory, mut process, _directory) = rooted();
+        // A descriptor that is not open is `EBADF`, not `EINVAL`: the call is fine.
+        assert_eq!(
+            answer(64, &[9, 0x1000, 1, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EBADF))),
+            "write to a descriptor that is not open"
+        );
+        // A flag the call does not take is `EINVAL`, not `EBADF`.
+        assert_eq!(
+            answer(
+                59,
+                &[0x1000, 0x8000_0000, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EINVAL))),
+            "pipe2 with a flag it does not take"
+        );
+        // A write to a directory is `EISDIR`, not `EINVAL` or `EBADF`.
+        let directory = open(&mut memory, &mut process, "/", 0x4000).expect("a directory");
+        assert_eq!(
+            answer(
+                64,
+                &[directory, 0x1100, 1, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EISDIR))),
+            "write to a directory"
+        );
+        // A path whose parent is a file is `ENOTDIR`, not `ENOENT`: the name does
+        // not exist, but the reason it does not is that nothing can be looked up
+        // under a file, and a guest that is told `ENOENT` looks for a missing file
+        // that cannot be created rather than a path that is wrong.
+        assert_eq!(
+            open(&mut memory, &mut process, "/data.txt/inside", 0),
+            Ok(negated(ENOTDIR)),
+            "a path under a file"
+        );
+        // And the same question in the other direction: a read of a directory is
+        // `EISDIR`, not end of file. A guest that reads a directory descriptor and
+        // is told zero bytes concludes the directory is empty.
+        assert_eq!(
+            answer(
+                63,
+                &[directory, 0x1100, 8, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EISDIR))),
+            "read from a directory"
+        );
+        // A call this kernel does not have is `ENOSYS`, never `EPERM` or `EINVAL`:
+        // those tell the guest the call exists and was refused.
+        assert_eq!(
+            answer(293, &[0; 6], &mut memory, &mut process),
+            Ok(Answer::Return(negated(ENOSYS))),
+            "rseq is answered ENOSYS"
         );
     }
 
