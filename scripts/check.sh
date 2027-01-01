@@ -23,6 +23,11 @@ step() {
     printf '\n== %s\n' "$1"
 }
 
+step "commit identity"
+# First, before anything slower: a commit that counts for nobody is a worse
+# failure than a test that fails, because the build goes green either way.
+python3 scripts/check-commit-identity.py
+
 step "format"
 cargo fmt --all -- --check
 
