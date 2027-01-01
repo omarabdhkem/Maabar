@@ -284,14 +284,17 @@ fn main() -> ExitCode {
             }
             // The same shape as the summary a finished run prints, so a refused run is
             // read the same way: what stopped it, where, and how far it got. Steps and
-            // the guest's bytes are unknown here - a refused run never returned - and
-            // the line says so rather than leaving them out.
+            // the guest's bytes used to read `unknown` here, because a refused run
+            // never returned to report them; they are carried on the error now, and a
+            // count is printed where the count is known.
             if let MaabarError::Refused {
                 refusal,
                 translations,
                 engine_entries,
                 syscalls,
+                steps,
                 out_bytes,
+                err_bytes,
                 ..
             } = &error
             {
@@ -326,8 +329,18 @@ fn main() -> ExitCode {
                 // refusal is quoted from, so a run that stops on an
                 // instruction is exactly the run whose provenance matters.
                 eprintln!(
-                    "summary exit=none engine={} fault=Refused word={word} guest={guest} symbol={symbol} steps=unknown translations={translations} entries={engine_entries} syscalls={syscalls} out_bytes={out_bytes} err_bytes=unknown",
-                    translation_core::ENGINE_COMMIT,
+                    "{}",
+                    refused_summary(
+                        &word,
+                        &guest,
+                        symbol,
+                        *steps,
+                        *translations,
+                        *engine_entries,
+                        *syscalls,
+                        *out_bytes,
+                        *err_bytes,
+                    )
                 );
             }
             return fail(&format!("{error}"));
@@ -686,4 +699,48 @@ fn print_layout(image: &Image, argv: &[Vec<u8>]) -> Result<(), MaabarError> {
 fn fail(message: &str) -> ExitCode {
     eprintln!("maabar: {message}");
     ExitCode::FAILURE
+}
+
+/// The summary line a refused run prints, in the same shape a finished run uses.
+///
+/// A function rather than a format string at the call site because the line is
+/// the one a refusal is quoted from, and a count that is known must not be
+/// printed as `unknown`: the run's steps and the bytes on each stream are carried
+/// on `MaabarError::Refused` and this is where they are said out loud.
+#[allow(clippy::too_many_arguments)]
+fn refused_summary(
+    word: &str,
+    guest: &str,
+    symbol: &str,
+    steps: usize,
+    translations: usize,
+    entries: usize,
+    syscalls: usize,
+    out_bytes: usize,
+    err_bytes: usize,
+) -> String {
+    format!(
+        "summary exit=none engine={} fault=Refused word={word} guest={guest} symbol={symbol} \
+         steps={steps} translations={translations} entries={entries} syscalls={syscalls} \
+         out_bytes={out_bytes} err_bytes={err_bytes}",
+        translation_core::ENGINE_COMMIT,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refused_summary;
+
+    /// A refused run reports what it cost. It used to print `steps=unknown` and
+    /// `err_bytes=unknown` for both, because the error did not carry them.
+    #[test]
+    fn a_refused_run_reports_its_steps_and_bytes() {
+        let line = refused_summary("0x00000000", "0x1000", "0x1000", 7241, 20, 21, 20, 0, 3);
+        assert!(line.contains("steps=7241"), "{line}");
+        assert!(line.contains("err_bytes=3"), "{line}");
+        assert!(
+            !line.contains("unknown"),
+            "a known count is not reported as unknown: {line}"
+        );
+    }
 }

@@ -217,6 +217,19 @@ pub enum MaabarError {
         /// one fact worth having on a refused run - whether anything was printed
         /// before it stopped - is lost.
         out_bytes: usize,
+        /// How many guest instructions the run had executed when the refusal
+        /// stopped it.
+        ///
+        /// A refusal is not a run that did nothing: a chain can execute several
+        /// bodies before it reaches a word the engine will not translate, and the
+        /// count is what separates that from a refusal at the entry point. It is
+        /// carried rather than left to the reader because a line that says
+        /// `steps=unknown` beside a known count is the kind of unknown that reads
+        /// as a defect.
+        steps: usize,
+        /// How many bytes the guest had written to standard error by then, on the
+        /// same reasoning as `out_bytes`.
+        err_bytes: usize,
         /// The supervisor calls the run had answered, by number, in order.
         ///
         /// A refusal exits before the run state is built, and the calls a run made

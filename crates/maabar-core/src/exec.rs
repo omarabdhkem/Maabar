@@ -1245,7 +1245,12 @@ fn run_loop(
                             translations: runtime.translations(),
                             engine_entries,
                             syscalls,
+                            // The accumulator above has already charged this
+                            // entry's steps, so this is the run's whole cost and
+                            // not the cost of the entries before it.
+                            steps,
                             out_bytes: process.io.out.len(),
+                            err_bytes: process.io.err.len(),
                             syscall_numbers: syscall_log
                                 .iter()
                                 .map(|call| call.number)
@@ -1274,13 +1279,15 @@ fn run_loop(
                     let starts = bodies.iter().any(|body| body.address == x30);
                     let inside = bodies
                         .iter()
-                        .find(|body| x30 > body.address && x30 < body.address + body.bytes.len() as u64)
+                        .find(|body| {
+                            x30 > body.address && x30 < body.address + body.bytes.len() as u64
+                        })
                         .map(|body| body.address);
                     let segments = entry_segments(bodies);
                     let map_start = segments.iter().any(|(start, _)| *start == x30);
-                    let map_covers = segments.iter().any(|(start, bytes)| {
-                        x30 >= *start && x30 < start + bytes.len() as u64
-                    });
+                    let map_covers = segments
+                        .iter()
+                        .any(|(start, bytes)| x30 >= *start && x30 < start + bytes.len() as u64);
                     for probe in [0x4048c0u64, 0x4048b0] {
                         let entry = segments.iter().any(|(start, _)| *start == probe);
                         let cover = segments.iter().any(|(start, bytes)| {
@@ -1288,13 +1295,13 @@ fn run_loop(
                         });
                         eprintln!("probe {probe:#x}: map entry {entry}, map covers {cover}");
                     }
-                    if let Some((start, bytes)) =
-                        segments.iter().find(|(start, _)| *start == x30)
-                    {
+                    if let Some((start, bytes)) = segments.iter().find(|(start, _)| *start == x30) {
                         let words: Vec<String> = bytes
                             .chunks(4)
                             .take(8)
-                            .map(|word| format!("{:08x}", u32::from_le_bytes(word.try_into().unwrap())))
+                            .map(|word| {
+                                format!("{:08x}", u32::from_le_bytes(word.try_into().unwrap()))
+                            })
                             .collect();
                         eprintln!(
                             "unit at x30: {start:#x} {} bytes: {}",
