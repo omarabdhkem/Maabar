@@ -130,7 +130,7 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the eighteen AArch64 test images
+./scripts/build-guest.sh          # the nineteen AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call
