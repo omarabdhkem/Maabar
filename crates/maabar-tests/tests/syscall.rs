@@ -86,8 +86,20 @@ fn a_halt_is_reported_with_its_own_kind() {
 
 #[test]
 fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
-    let image = Image::parse(&guest("refused_adr")).expect("parse");
-    let error = run_image(&image, None, [0; 6]).expect_err("adr is not decoded");
+    // The fixture's first word is one the engine does not decode, so both
+    // backends refuse the body. What is asserted is the report, not the word:
+    // a refusal must name the body, its address and the word that caused it.
+    // Which words the engine refuses changes with every engine release, so the
+    // expected word is read from the image rather than written here.
+    let image = Image::parse(&guest("refused_word")).expect("parse");
+    let entry = image
+        .function_bodies()
+        .expect("bodies")
+        .into_iter()
+        .find(|body| body.address == image.entry)
+        .expect("the entry body");
+    let word = u32::from_le_bytes(entry.bytes[..4].try_into().expect("4 bytes"));
+    let error = run_image(&image, None, [0; 6]).expect_err("the word is not decoded");
     match error {
         MaabarError::Refused {
             symbol,
@@ -100,9 +112,9 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
                 matches!(
                     error,
                     TranslationError::UnsupportedInstruction {
-                        word: 0x1000_0001,
+                        word: refused,
                         offset: 0
-                    }
+                    } if refused == word
                 ),
                 "the refusal is the word the image carries: {error:?}"
             );

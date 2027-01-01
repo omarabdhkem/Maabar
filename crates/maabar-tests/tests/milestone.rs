@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use maabar_core::{Fault, Image, MaabarError, run_image};
-use translation_core::TranslationError;
+use maabar_core::{Fault, Image, run_image};
 
 static BUILD: Once = Once::new();
 
@@ -106,38 +105,20 @@ fn the_two_engine_paths_agree_on_the_same_unit() {
 }
 
 #[test]
-fn an_indirect_call_is_refused_by_the_engine_by_name() {
-    // At the engine commit this repository pins, a call through a register is
-    // refused when the unit is translated: the engine resolves those through
-    // its runtime, which the emulator does not use yet. The refusal names the
-    // mnemonic, the register and the offset, which is what a person needs.
+fn an_indirect_call_resolves_through_the_engine() {
+    // The engine resolves a call through a register, and this guards that it
+    // keeps doing so: the emulator would otherwise be unable to run ordinary
+    // code. The translation count is asserted with the value, because a run
+    // that returned 55 without following the call would be a different program.
     let image = Image::parse(&guest("sum_blr")).expect("parse");
     let callee = image.symbol_address("accumulate").expect("accumulate");
-    let error = run_image(&image, None, [0, 0, callee, 0, 0, 0])
-        .expect_err("the translator refuses a call through a register");
-    match error {
-        MaabarError::Refused {
-            symbol,
-            guest_address,
-            error,
-        } => {
-            assert_eq!(symbol, "_start", "the refusal is attributed to the caller");
-            assert_eq!(guest_address, image.entry + 16);
-            match error {
-                TranslationError::IndirectCall {
-                    mnemonic,
-                    register,
-                    offset,
-                } => {
-                    assert_eq!(mnemonic, "BLR");
-                    assert_eq!(register, 2, "the register the loader filled");
-                    assert_eq!(offset, 16, "the fifth instruction of _start");
-                }
-                other => panic!("expected an indirect call, got {other:?}"),
-            }
-        }
-        other => panic!("expected the indirect call's refusal, got {other:?}"),
-    }
+    let run = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect("the call resolves");
+    assert_eq!(run.fault, Fault::None, "the chain returned");
+    assert_eq!(run.x0, 55, "the callee summed 1..=10");
+    assert_eq!(
+        run.translations, 2,
+        "the caller and the callee it called through a register"
+    );
 }
 
 #[test]

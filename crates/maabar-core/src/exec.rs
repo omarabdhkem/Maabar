@@ -46,6 +46,10 @@ pub const EXCEPTION_FAULT: u64 = 4;
 pub const BREAKPOINT_FAULT: u64 = 5;
 /// See [`EXCEPTION_FAULT`]: the code for `HLT #imm`.
 pub const HALT_FAULT: u64 = 6;
+/// See [`EXCEPTION_FAULT`]: the code for `UDF #imm`, the permanently-undefined
+/// encoding. The engine gives it its own code because it is a trap rather than
+/// a request: a body that carries alignment padding ends in these words.
+pub const UNDEFINED_FAULT: u64 = 7;
 
 /// How many supervisor calls one run may answer with a value.
 ///
@@ -69,6 +73,8 @@ pub enum Fault {
     Breakpoint,
     /// The guest executed `HLT #imm`.
     Halt,
+    /// The guest executed `UDF #imm`, the permanently-undefined encoding.
+    Undefined,
     /// A call target could not be translated: the engine refused it, or the
     /// address is outside every region the map holds.
     CallTarget,
@@ -86,6 +92,7 @@ impl Fault {
             EXCEPTION_FAULT => Self::SupervisorCall,
             BREAKPOINT_FAULT => Self::Breakpoint,
             HALT_FAULT => Self::Halt,
+            UNDEFINED_FAULT => Self::Undefined,
             other => Self::Unknown(other),
         }
     }
@@ -200,16 +207,14 @@ pub fn run_image_with_slots(
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
     let mut registers = [0u64; 31];
     registers[..arguments.len()].copy_from_slice(&arguments);
-    let mut context = GuestContext {
-        registers,
-        sp: space.stack_pointer(),
-        flags: 0,
-        fault: 0,
-        memory: space.memory_mut(),
-        steps: MAX_EXECUTION_STEPS as u64,
-        thread_pointer,
-        exception: 0,
-    };
+    // The runtime assigns `pc` from the address it enters each block at, so this
+    // is the dispatcher's kind of context and not one this site enters itself.
+    let mut context = GuestContext::dispatched();
+    context.registers = registers;
+    context.sp = space.stack_pointer();
+    context.memory = space.memory_mut();
+    context.steps = MAX_EXECUTION_STEPS as u64;
+    context.thread_pointer = thread_pointer;
     let descriptors = FileDescriptors::standard();
     let mut io = StandardIo::default();
     // Where the next entry happens: the image's entry point, then the
@@ -220,7 +225,10 @@ pub fn run_image_with_slots(
     let mut exception = None;
     let mut guest_fault = None;
     let fault = loop {
-        runtime.call(entry_point, &mut context);
+        // The emulator reads the fault record the call leaves on the context,
+        // which is the block ABI; the returned error is the same record read a
+        // second way, so it is deliberately not the thing this loop branches on.
+        let _ = runtime.call(entry_point, &mut context);
         let fault = Fault::from_code(context.fault);
         match fault {
             Fault::SupervisorCall => {
@@ -290,8 +298,8 @@ pub fn run_image_with_slots(
                 guest_fault = localise(image, entry_address, arguments, MAX_EXECUTION_STEPS);
                 break fault;
             }
-            Fault::Breakpoint | Fault::Halt => {
-                let kind = exception_kind(fault).expect("the two exception faults");
+            Fault::Breakpoint | Fault::Halt | Fault::Undefined => {
+                let kind = exception_kind(fault).expect("the exception faults");
                 exception = Some(attribute_exception(
                     &bodies,
                     kind,
@@ -315,6 +323,15 @@ pub fn run_image_with_slots(
                             error,
                         }
                     }
+                    // An unbound slot names the slot and no offset inside a
+                    // body, so there is nothing to match back against. The body
+                    // the refusal happened in is the one being executed, which
+                    // is the entry this call was made at.
+                    TranslationError::UnresolvedCallTarget { .. } => MaabarError::Refused {
+                        symbol: body_at(&bodies, entry_point),
+                        guest_address: entry_point,
+                        error,
+                    },
                     _ => MaabarError::Engine(error),
                 });
             }
@@ -453,17 +470,16 @@ fn replay_to_identify(
         map.insert_slot(*address, *target);
     }
     let runtime = TranslationRuntime::new(map);
-    let mut replay = GuestContext {
-        registers: context.registers,
-        sp: context.sp,
-        flags: context.flags,
-        fault: 0,
-        memory: context.memory,
-        steps: MAX_EXECUTION_STEPS as u64,
-        thread_pointer: context.thread_pointer,
-        exception: 0,
-    };
-    runtime.call(entry, &mut replay);
+    // Same as the entry context: the runtime sets `pc` on each block it enters.
+    let mut replay = GuestContext::dispatched();
+    replay.registers = context.registers;
+    replay.sp = context.sp;
+    replay.flags = context.flags;
+    replay.memory = context.memory;
+    replay.steps = MAX_EXECUTION_STEPS as u64;
+    replay.thread_pointer = context.thread_pointer;
+    // As at the entry: the fault code on the context is what this reads.
+    let _ = runtime.call(entry, &mut replay);
     if replay.fault != BREAKPOINT_FAULT {
         return None;
     }
@@ -481,6 +497,7 @@ fn exception_kind(fault: Fault) -> Option<ExceptionKind> {
         Fault::SupervisorCall => Some(ExceptionKind::SupervisorCall),
         Fault::Breakpoint => Some(ExceptionKind::Breakpoint),
         Fault::Halt => Some(ExceptionKind::Halt),
+        Fault::Undefined => Some(ExceptionKind::Undefined),
         _ => None,
     }
 }
@@ -541,6 +558,21 @@ fn attribute_exception(
         address,
         candidates: matches.iter().map(|(body, _)| body.name.clone()).collect(),
     }
+}
+
+/// Name the body an address falls in, for a refusal that names no offset.
+///
+/// A refusal that carries an offset is matched back by [`attribute`]. One that
+/// carries only an address - an unbound slot names the slot and nothing else -
+/// is reported against the body being executed, and this is what names it.
+fn body_at(bodies: &[FunctionBody], address: u64) -> String {
+    bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+        .map_or_else(
+            || format!("<no body at 0x{address:x}>"),
+            |body| body.name.clone(),
+        )
 }
 
 /// Name the body a refused word, register or indirect call belongs to.
