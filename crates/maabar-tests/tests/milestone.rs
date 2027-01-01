@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use maabar_core::{Fault, Image, run_image};
+use maabar_core::{Fault, Image, run_image, run_image_traced};
 
 static BUILD: Once = Once::new();
 
@@ -122,10 +122,32 @@ fn a_call_through_a_register_reaches_its_callee() {
     // rather than being deleted.
     let image = Image::parse(&guest("sum_blr")).expect("parse");
     let callee = image.symbol_address("accumulate").expect("accumulate");
-    let run = run_image(&image, None, [0, 0, callee, 0, 0, 0]).expect("run");
+    let run = run_image_traced(&image, None, [0, 0, callee, 0, 0, 0], &[], Some(64)).expect("run");
     assert_eq!(run.x0, 55, "the callee ran and its result came back");
     assert_eq!(run.fault, Fault::None);
-    assert_eq!(run.translations, 2, "the caller and the callee it called");
+    // The units that ran, by the address each was entered at, rather than a count of
+    // them. The caller is two units and not one: an indirect call names no static
+    // target, so the words after the `blr` are a body start of their own - the address
+    // the callee returns to - and a bare `3` would move with any change to how the map
+    // splits a body while saying nothing about which units those three were.
+    let mut units: Vec<u64> = run.trace.iter().map(|entry| entry.body).collect();
+    units.sort_unstable();
+    units.dedup();
+    let head = run.entry_address;
+    let tail = *units
+        .iter()
+        .find(|address| **address != head && **address != callee)
+        .expect("the caller's tail, after the blr");
+    assert!(
+        tail > head && tail < callee,
+        "the tail is inside the caller and before the callee's body: {tail:#x}"
+    );
+    let mut expected = vec![head, callee, tail];
+    expected.sort_unstable();
+    assert_eq!(
+        units, expected,
+        "the caller's head, the callee it called, and the caller's tail after the blr"
+    );
 }
 
 #[test]
