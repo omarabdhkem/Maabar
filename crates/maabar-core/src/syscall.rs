@@ -2842,22 +2842,33 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
     let Some(stream) = process.descriptors.stream(arguments[0]) else {
         return negated(EBADF);
     };
-    let (size, kind) = match stream {
-        Stream::Input | Stream::Null => (0, StatKind::Char),
-        Stream::Output => (process.io.out.len() as u64, StatKind::Char),
-        Stream::Error => (process.io.err.len() as u64, StatKind::Char),
+    use std::os::unix::fs::MetadataExt;
+    let (size, kind, device, inode) = match stream {
+        Stream::Input | Stream::Null => (0, StatKind::Char, 0, 0),
+        Stream::Output => (process.io.out.len() as u64, StatKind::Char, 0, 0),
+        Stream::Error => (process.io.err.len() as u64, StatKind::Char, 0, 0),
         Stream::File(index) => match process.file(index) {
-            Some(open) => (
-                open.file.metadata().map_or(0, |metadata| metadata.len()),
-                StatKind::File,
-            ),
+            Some(open) => match open.file.metadata() {
+                Ok(metadata) => (
+                    metadata.len(),
+                    StatKind::File,
+                    metadata.dev(),
+                    metadata.ino(),
+                ),
+                Err(_) => (0, StatKind::File, 0, 0),
+            },
             None => return negated(EBADF),
         },
         Stream::Dir(index) => match process.dir(index) {
-            Some(dir) => (
-                std::fs::metadata(&dir.host).map_or(0, |metadata| metadata.len()),
-                StatKind::Dir,
-            ),
+            Some(dir) => match std::fs::metadata(&dir.host) {
+                Ok(metadata) => (
+                    metadata.len(),
+                    StatKind::Dir,
+                    metadata.dev(),
+                    metadata.ino(),
+                ),
+                Err(_) => (0, StatKind::Dir, 0, 0),
+            },
             None => return negated(EBADF),
         },
         // A socket's size is what is waiting to be read at its peer, which is the
@@ -2873,18 +2884,18 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
                     // number for them that a guest may rely on.
                     SocketKind::Host(_) => 0,
                 };
-                (waiting, StatKind::Socket)
+                (waiting, StatKind::Socket, 0, 0)
             }
             None => return negated(EBADF),
         },
         // A pipe is not a file and has no size a guest may rely on: a kernel
         // reports the bytes waiting, which is what this reports.
         Stream::Pipe { index, .. } => match process.pipe(index) {
-            Some(pipe) => (pipe.buffer.len() as u64, StatKind::Char),
+            Some(pipe) => (pipe.buffer.len() as u64, StatKind::Char, 0, 0),
             None => return negated(EBADF),
         },
     };
-    match fill_stat(memory, arguments[1], size, kind) {
+    match fill_stat(memory, arguments[1], size, kind, device, inode) {
         Ok(()) => 0,
         Err(errno) => errno,
     }
@@ -2892,12 +2903,53 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
 
 /// `newfstatat(dirfd, path, statbuf, flags)`: there is no filesystem here.
 fn newfstatat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
-    let (dirfd, path) = (arguments[0], arguments[1]);
+    use std::os::unix::fs::MetadataExt;
+    /// `AT_EMPTY_PATH`: an empty path names the object the descriptor is open on.
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let (dirfd, path, flags) = (arguments[0], arguments[1], arguments[3]);
     let Some(shown) = guest_path(memory, path) else {
         return negated(EFAULT);
     };
     if dirfd as u32 != AT_FDCWD as u32 {
-        return negated(EINVAL);
+        // A descriptor names a file only when the call says so: `AT_EMPTY_PATH` and
+        // an empty path is the one form of `newfstatat` that stats the descriptor
+        // itself, and it is the call `busybox ls /` makes after opening a directory.
+        // Without the flag the descriptor is a directory to resolve the path under,
+        // which this emulator does not do, so it is refused rather than guessed at.
+        if flags & AT_EMPTY_PATH == 0 || !shown.is_empty() {
+            return negated(EINVAL);
+        }
+        let metadata = match process.descriptors.stream(dirfd) {
+            Some(Stream::File(index)) => process
+                .file(index)
+                .and_then(|open| open.file.metadata().ok()),
+            Some(Stream::Dir(index)) => process
+                .dir(index)
+                .and_then(|dir| std::fs::metadata(&dir.host).ok()),
+            // A pipe, a socket or a standard stream has no file behind it to stat:
+            // the descriptor is real and the object is not one a guest may stat.
+            Some(_) => None,
+            None => return negated(EBADF),
+        };
+        let Some(metadata) = metadata else {
+            return negated(ENOENT);
+        };
+        let kind = if metadata.is_dir() {
+            StatKind::Dir
+        } else {
+            StatKind::File
+        };
+        return match fill_stat(
+            memory,
+            arguments[2],
+            metadata.len(),
+            kind,
+            metadata.dev(),
+            metadata.ino(),
+        ) {
+            Ok(()) => 0,
+            Err(errno) => errno,
+        };
     }
     let Some(root) = process.root.clone() else {
         // No root, no files: a path that names one is not there.
@@ -2914,7 +2966,14 @@ fn newfstatat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
     } else {
         StatKind::File
     };
-    match fill_stat(memory, arguments[2], metadata.len(), kind) {
+    match fill_stat(
+        memory,
+        arguments[2],
+        metadata.len(),
+        kind,
+        metadata.dev(),
+        metadata.ino(),
+    ) {
         Ok(()) => 0,
         Err(errno) => errno,
     }
@@ -3794,7 +3853,14 @@ fn guest_path(memory: &GuestMemory, address: u64) -> Option<String> {
 }
 
 /// Write a `struct stat` into guest memory from the offsets in [`crate::layout`].
-fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64, kind: StatKind) -> Result<(), u64> {
+fn fill_stat(
+    memory: &mut GuestMemory,
+    address: u64,
+    size: u64,
+    kind: StatKind,
+    device: u64,
+    inode: u64,
+) -> Result<(), u64> {
     use crate::layout::{STAT, STAT_SIZE, field};
     const S_IFCHR: u64 = 0o020000;
     const S_IFREG: u64 = 0o100000;
@@ -3807,6 +3873,12 @@ fn fill_stat(memory: &mut GuestMemory, address: u64, size: u64, kind: StatKind) 
             .map_err(|_| negated(EFAULT))?;
     }
     let fields = [
+        // The two fields that say *which* object this is. They were left at zero,
+        // which made every file in the guest's tree the same object to a program
+        // that compares them - and made a comparison between the descriptor form and
+        // the path form of `stat` hold for two different files.
+        ("st_dev", device, 8),
+        ("st_ino", inode, 8),
         (
             "st_mode",
             match kind {
@@ -7058,6 +7130,89 @@ mod tests {
             Ok(Answer::Return(negated(ENOSYS))),
             "rseq is answered ENOSYS"
         );
+    }
+
+    /// The descriptor form of `stat` answers the same file the path form does.
+    ///
+    /// `busybox ls /` opens the directory, then asks `newfstatat(dirfd, "",
+    /// &st, AT_EMPTY_PATH)` for the descriptor's own metadata, and this emulator
+    /// answers `EINVAL` - so the listing stops before it names an entry. The proof
+    /// that the descriptor form is right is not that it answers, it is that it
+    /// answers **the same file**: the same `st_dev` and `st_ino` (which together
+    /// name the object - `st_ino` alone is unique only within a device, so a stat of
+    /// the parent directory could agree on it), the same `st_mode`, the same
+    /// `st_size`.
+    #[test]
+    fn the_descriptor_form_of_stat_answers_the_same_file_as_the_path_form() {
+        let (mut memory, mut process, _directory) = rooted();
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        let descriptor = open(&mut memory, &mut process, "/data.txt", 0).expect("the file opens");
+        // The descriptor's own metadata, with an empty path.
+        assert!(write_guest(&mut memory, 0x1200, &[0u8]), "a NUL fits");
+        let (by_descriptor, by_path) = (0x1300u64, 0x1400u64);
+        assert_eq!(
+            answer(
+                79,
+                &[descriptor, 0x1200, by_descriptor, AT_EMPTY_PATH, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "newfstatat(dirfd, \"\", &st, AT_EMPTY_PATH) is answered"
+        );
+        let path = b"/data.txt\0";
+        assert!(write_guest(&mut memory, 0x1500, path));
+        assert_eq!(
+            answer(
+                79,
+                &[(-100i64) as u64, 0x1500, by_path, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "the path form is answered"
+        );
+        for (name, width) in [
+            ("st_dev", 8u64),
+            ("st_ino", 8),
+            ("st_mode", 4),
+            ("st_size", 8),
+        ] {
+            let at = crate::layout::field(crate::layout::STAT, name)
+                .expect("the field is in the layout")
+                .offset as u64;
+            let one = memory
+                .read_width(by_descriptor + at, width)
+                .expect("mapped");
+            let other = memory.read_width(by_path + at, width).expect("mapped");
+            assert_eq!(
+                one, other,
+                "{name}: the descriptor form and the path form disagree"
+            );
+        }
+        // And the object is named rather than left as zero: two different files must
+        // not stat alike, or the comparison above would hold for a struct of zeros.
+        let other = open(&mut memory, &mut process, "/", 0x4000).expect("the root opens");
+        let (root_descriptor, root_path) = (0x1600u64, 0x1700u64);
+        assert_eq!(
+            answer(
+                79,
+                &[other, 0x1200, root_descriptor, AT_EMPTY_PATH, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0))
+        );
+        let at = crate::layout::field(crate::layout::STAT, "st_ino")
+            .expect("st_ino")
+            .offset as u64;
+        let file_ino = memory.read_width(by_descriptor + at, 8).expect("mapped");
+        let root_ino = memory.read_width(root_descriptor + at, 8).expect("mapped");
+        assert_ne!(
+            file_ino, root_ino,
+            "two different files have two different inodes"
+        );
+        let _ = root_path;
     }
 
     /// The identity setters answer at the numbers the guest's ABI gives them.
