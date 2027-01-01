@@ -12,12 +12,5 @@ rust-version = "1.90"
 # The engine. Pinned by commit, never by branch: the block entry convention and
 # the cross-function call path are both moving, and every number in this
 # repository was measured at the commit named here.
-#
-# The pin used to be "the engine we shipped against", moved only when a release
-# was cut. It is now "the engine we are testing against": every "next refused
-# instruction" this repository reports is only meaningful if the emulator was
-# linked against an engine that is not already past that instruction. So it moves
-# to the engine's main head whenever the engine lands a family, and a run that
-# names an older engine is a run measuring old work.
-translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "967b8f3b6e4f7d18f5f1ceab87bdb823a36ac7fd" }
+translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "967b8f3" }
 thiserror = "2"
