@@ -13,14 +13,14 @@ use maabar_core::{Fault, Image, run_image};
 
 #[test]
 fn a_guest_continues_with_the_answer_each_call_returned() {
-    // `set_tid_address` answers 1, `prctl` accepts the option it can honour and
-    // answers 0, `ioctl` says this is not a terminal (-ENOTTY, +25 makes it 0),
+    // `set_tid_address` answers 1, `prctl` sets a name and reads it back, both
+    // answering 0 and the sixteen bytes compared without a branch, `ioctl` says this is not a terminal (-ENOTTY, +25 makes it 0),
     // and `mprotect`, `sigaltstack` and `rt_sigaction` answer 0. The fixture sums
     // the answers with each made zero when it is right, so a status of 1 says every
     // call returned what it is documented to return.
     let image = Image::parse(&guest("syscall_noops")).expect("parse");
     let run = run_image(&image, None, [0; 6]).expect("run");
-    assert_eq!(run.syscalls, 7, "six calls and the exit");
+    assert_eq!(run.syscalls, 8, "seven calls and the exit");
     assert_eq!(run.exit, Some(1), "every answer was the documented one");
     assert_eq!(
         run.fault,
