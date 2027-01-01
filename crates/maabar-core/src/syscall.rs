@@ -141,6 +141,7 @@ pub fn call(number: u64) -> Option<Call> {
         132 => "sigaltstack",
         134 => "rt_sigaction",
         167 => "prctl",
+        293 => "rseq",
         174 => "getuid",
         175 => "geteuid",
         176 => "getgid",
@@ -1599,7 +1600,6 @@ fn refusal_name(number: u64) -> Option<&'static str> {
         285 => "connect",
         289 => "sendto",
         291 => "recvfrom",
-        293 => "rseq",
         _ => return None,
     };
     Some(name)
