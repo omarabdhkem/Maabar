@@ -1259,3 +1259,23 @@ What that changed, measured at this head:
 - Reading `/proc/<pid>/status`, `/proc/<pid>/wchan` and `/proc/<pid>/stat` still works, and
   those are what separated a spinning guest from a blocked one.
 - `cargo` in this checkout lives at `~/.cargo/bin` and is not on `PATH` in a non-login shell.
+
+## A placeholder that reads as data
+
+`ls -l` runs end to end now (engine `b2d76f89e31e`, 33 syscalls, exit 0) and the data it prints
+is wrong. That is a better place to be than a refusal: a wrong answer is a bug in the model, a
+refusal is a hole in the subset.
+
+`fill_stat` (`crates/maabar-core/src/syscall.rs:3856`) answers three fields with constants:
+`st_mode` is `S_IFREG | 0o666` for every file in the tree, `st_uid` and `st_gid` are
+`u32::MAX`, `st_nlink` is `1`, and no time field is written at all, so mtime formats as
+midnight. The offsets are right; the values are placeholders.
+
+A placeholder is worse than a refusal. A refusal says "I do not know". `0666` says "I know, and
+the answer is 0666" - and `-rw-rw-rw-` on every file is the kind of wrong that makes someone
+stop trusting the rest of the line.
+
+An audit of the syscall layer for other constants used as answers found the rest are genuine:
+`Ok(()) => 0` is a success return, `mem_unit: 1` is what the auxiliary vector says, and the
+`u32::MAX` pair and `0o666` are the only placeholders. Anything added from here that answers
+with a constant should say in a comment why the constant is the answer.

@@ -2843,10 +2843,10 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
         return negated(EBADF);
     };
     use std::os::unix::fs::MetadataExt;
-    let (size, kind, device, inode) = match stream {
-        Stream::Input | Stream::Null => (0, StatKind::Char, 0, 0),
-        Stream::Output => (process.io.out.len() as u64, StatKind::Char, 0, 0),
-        Stream::Error => (process.io.err.len() as u64, StatKind::Char, 0, 0),
+    let (size, kind, device, inode, metadata) = match stream {
+        Stream::Input | Stream::Null => (0, StatKind::Char, 0, 0, None),
+        Stream::Output => (process.io.out.len() as u64, StatKind::Char, 0, 0, None),
+        Stream::Error => (process.io.err.len() as u64, StatKind::Char, 0, 0, None),
         Stream::File(index) => match process.file(index) {
             Some(open) => match open.file.metadata() {
                 Ok(metadata) => (
@@ -2854,8 +2854,9 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
                     StatKind::File,
                     metadata.dev(),
                     metadata.ino(),
+                    Some(metadata),
                 ),
-                Err(_) => (0, StatKind::File, 0, 0),
+                Err(_) => (0, StatKind::File, 0, 0, None),
             },
             None => return negated(EBADF),
         },
@@ -2866,8 +2867,9 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
                     StatKind::Dir,
                     metadata.dev(),
                     metadata.ino(),
+                    Some(metadata),
                 ),
-                Err(_) => (0, StatKind::Dir, 0, 0),
+                Err(_) => (0, StatKind::Dir, 0, 0, None),
             },
             None => return negated(EBADF),
         },
@@ -2884,18 +2886,26 @@ fn fstat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u
                     // number for them that a guest may rely on.
                     SocketKind::Host(_) => 0,
                 };
-                (waiting, StatKind::Socket, 0, 0)
+                (waiting, StatKind::Socket, 0, 0, None)
             }
             None => return negated(EBADF),
         },
         // A pipe is not a file and has no size a guest may rely on: a kernel
         // reports the bytes waiting, which is what this reports.
         Stream::Pipe { index, .. } => match process.pipe(index) {
-            Some(pipe) => (pipe.buffer.len() as u64, StatKind::Char, 0, 0),
+            Some(pipe) => (pipe.buffer.len() as u64, StatKind::Char, 0, 0, None),
             None => return negated(EBADF),
         },
     };
-    match fill_stat(memory, arguments[1], size, kind, device, inode) {
+    match fill_stat(
+        memory,
+        arguments[1],
+        size,
+        kind,
+        device,
+        inode,
+        metadata.as_ref(),
+    ) {
         Ok(()) => 0,
         Err(errno) => errno,
     }
@@ -2946,6 +2956,7 @@ fn newfstatat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
             kind,
             metadata.dev(),
             metadata.ino(),
+            Some(&metadata),
         ) {
             Ok(()) => 0,
             Err(errno) => errno,
@@ -2973,6 +2984,7 @@ fn newfstatat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
         kind,
         metadata.dev(),
         metadata.ino(),
+        Some(&metadata),
     ) {
         Ok(()) => 0,
         Err(errno) => errno,
@@ -3853,6 +3865,7 @@ fn guest_path(memory: &GuestMemory, address: u64) -> Option<String> {
 }
 
 /// Write a `struct stat` into guest memory from the offsets in [`crate::layout`].
+#[allow(clippy::too_many_arguments)]
 fn fill_stat(
     memory: &mut GuestMemory,
     address: u64,
@@ -3860,12 +3873,18 @@ fn fill_stat(
     kind: StatKind,
     device: u64,
     inode: u64,
+    metadata: Option<&std::fs::Metadata>,
 ) -> Result<(), u64> {
     use crate::layout::{STAT, STAT_SIZE, field};
+    use std::os::unix::fs::MetadataExt;
     const S_IFCHR: u64 = 0o020000;
     const S_IFREG: u64 = 0o100000;
     const S_IFDIR: u64 = 0o040000;
     const S_IFSOCK: u64 = 0o140000;
+    // A stream with no file behind it has no permission bits of its own; the
+    // kernel answers one and this answers the same one. A file always has metadata,
+    // and its own bits are used instead - a constant here printed `-rw-rw-rw-` on
+    // every file in a guest's tree.
     const PERMISSIONS: u64 = 0o666;
     for byte in 0..STAT_SIZE as u64 {
         memory
@@ -3886,15 +3905,37 @@ fn fill_stat(
                 StatKind::Socket => S_IFSOCK,
                 StatKind::File => S_IFREG,
                 StatKind::Dir => S_IFDIR,
-            } | PERMISSIONS,
+            } | metadata.map_or(PERMISSIONS, |metadata| metadata.mode() as u64 & 0o7777),
             4,
         ),
-        ("st_nlink", 1, 4),
-        ("st_uid", u64::from(u32::MAX), 4),
-        ("st_gid", u64::from(u32::MAX), 4),
+        ("st_nlink", metadata.map_or(1, MetadataExt::nlink), 4),
+        // A stream has no owner: `-1` says "no identity", where zero would be a
+        // claim to be root. A file's owner and group are the file's own.
+        (
+            "st_uid",
+            metadata.map_or(u64::from(u32::MAX), |metadata| u64::from(metadata.uid())),
+            4,
+        ),
+        (
+            "st_gid",
+            metadata.map_or(u64::from(u32::MAX), |metadata| u64::from(metadata.gid())),
+            4,
+        ),
         ("st_size", size, 8),
         ("st_blksize", PAGE_SIZE, 4),
         ("st_blocks", size.div_ceil(512), 8),
+        // The times were never written, so a guest read zeros and `ls -l` printed
+        // `Jan 1 00:00` for every file.
+        (
+            "st_mtim.tv_sec",
+            metadata.map_or(0, |metadata| metadata.mtime() as u64),
+            8,
+        ),
+        (
+            "st_mtim.tv_nsec",
+            metadata.map_or(0, |metadata| metadata.mtime_nsec() as u64),
+            8,
+        ),
     ];
     for (name, value, width) in fields {
         let at = field(STAT, name).ok_or(negated(EINVAL))?.offset as u64;
@@ -5489,6 +5530,59 @@ mod tests {
         assert_eq!(mode & 0o170000, 0o100000, "S_IFREG");
         let size = memory.read_width(0x1300 + 48, 8).expect("st_size");
         assert_eq!(size, 6, "the six bytes the file holds");
+
+        // Every field a program reads to describe a file comes from the file. The
+        // three that did not - permission bits, owner and time - are the ones
+        // `busybox ls -l` printed as `-rw-rw-rw- 1 42949672 42949672 Jan 1 00:00`.
+        // Asserted against the host's own metadata for the same path, so a constant
+        // that happens to equal the answer on this machine still fails on another.
+        use std::os::unix::fs::MetadataExt;
+        let host = std::fs::metadata(directory.join("data.txt")).expect("the host file");
+        let stat_field = |name: &str| {
+            crate::layout::field(crate::layout::STAT, name)
+                .expect("the field is in the layout")
+                .offset as u64
+        };
+        let mode = memory
+            .read_width(0x1300 + stat_field("st_mode"), 4)
+            .expect("st_mode");
+        assert_eq!(
+            mode & 0o7777,
+            host.mode() as u64 & 0o7777,
+            "the permission bits are the file's, not a constant 0666"
+        );
+        let uid = memory
+            .read_width(0x1300 + stat_field("st_uid"), 4)
+            .expect("st_uid");
+        assert_eq!(
+            uid,
+            u64::from(host.uid()),
+            "the owner is the file's, not a placeholder"
+        );
+        let gid = memory
+            .read_width(0x1300 + stat_field("st_gid"), 4)
+            .expect("st_gid");
+        assert_eq!(
+            gid,
+            u64::from(host.gid()),
+            "the group is the file's, not a placeholder"
+        );
+        let links = memory
+            .read_width(0x1300 + stat_field("st_nlink"), 4)
+            .expect("st_nlink");
+        assert_eq!(
+            links,
+            host.nlink(),
+            "the link count is the file's, not a constant 1"
+        );
+        let modified = memory
+            .read_width(0x1300 + stat_field("st_mtim.tv_sec"), 8)
+            .expect("st_mtime");
+        assert_eq!(
+            modified,
+            host.mtime() as u64,
+            "the modification time is the file's, not a zero that formats as midnight"
+        );
 
         // And a path that is not there is ENOENT rather than a refusal.
         let mut path = b"absent".to_vec();
