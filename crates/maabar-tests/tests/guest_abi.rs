@@ -29,7 +29,8 @@ fn repository_root() -> PathBuf {
 
 /// Every `pub const O_...: u64 = ...;` in a source file, by name.
 fn open_flags_in(path: &Path) -> BTreeMap<String, u64> {
-    let source = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let source =
+        std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let mut flags = BTreeMap::new();
     for line in source.lines() {
         let Some(rest) = line.trim().strip_prefix("pub const O_") else {

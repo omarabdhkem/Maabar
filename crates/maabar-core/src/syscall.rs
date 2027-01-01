@@ -5129,7 +5129,6 @@ mod tests {
         openat(&[(-100i64) as u64, 0x1000, flags, 0, 0, 0], memory, process)
     }
 
-
     /// The flag numbers are the guest's ABI, and `O_DIRECTORY` is the one that
     /// proves it.
     ///
@@ -5146,11 +5145,19 @@ mod tests {
         // O_DIRECTORY | O_NONBLOCK, the pair `ls` sends.
         let descriptor = open(&mut memory, &mut process, "/", 0x4000 | 0x800)
             .expect("openat(/, O_DIRECTORY|O_NONBLOCK) is answered");
-        assert!(descriptor >= 3, "a descriptor above the three standard ones");
+        assert!(
+            descriptor >= 3,
+            "a descriptor above the three standard ones"
+        );
         // The descriptor is a listing rather than a file: getdents64 reads names
         // out of it, which is what says the guest was handed the thing it asked
         // for and not a descriptor that merely opened.
-        let read = answer(61, &[descriptor, 0x1100, 512, 0, 0, 0], &mut memory, &mut process);
+        let read = answer(
+            61,
+            &[descriptor, 0x1100, 512, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        );
         let Ok(Answer::Return(count)) = read else {
             panic!("getdents64 on the directory descriptor: {read:?}");
         };
