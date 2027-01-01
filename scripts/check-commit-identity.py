@@ -65,6 +65,23 @@ The range, in order of preference:
 2. `origin/$GITHUB_BASE_REF` on a pull request, which is what CI sets.
 3. `origin/main`, then `main`, then `origin/HEAD`.
 
+A base that does not resolve is not a base, and "resolves" is narrower than it
+looks. `git rev-parse --verify --quiet <name>` answers success for any
+well-formed 40-hex name, whether or not the object is in this clone:
+
+    $ git rev-parse --verify --quiet 0000000000000000000000000000000000000001
+    0000000000000000000000000000000000000001
+    $ echo $?
+    0
+
+so it cannot answer "is this commit here". That matters on a force-push:
+`github.event.before` is a real sha that the push has just removed from the
+clone, and a check that trusts `rev-parse --verify` takes it as a base and then
+dies on `<sha>..HEAD: fatal: Invalid revision range` - a red about nothing,
+which is worse than no check because it teaches the reader to ignore the red.
+This file therefore resolves with `<name>^{commit}` and falls through to the
+next candidate rather than refusing.
+
 A shallow clone is refused too: a truncated history cannot say what is being
 pushed, and the range would look empty and pass by not looking.
 
