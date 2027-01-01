@@ -1,10 +1,6 @@
 name: CI
 
-# Every branch, not only main. A `pull_request` filter on `main` means a pull
-# request opened against a feature branch never runs these jobs, and GitHub
-# reports the required checks as permanently "Expected - waiting for status to
-# be reported", so the pull request can never merge. That defect is in Barzek's
-# workflow; this one does not repeat it.
+# Every branch, not only main.
 on:
   pull_request:
   push:
