@@ -1642,6 +1642,22 @@ fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
 }
 
 /// The name of the function that holds `address`, with the offset into it.
+/// The body an address falls in, with the offset the address sits at inside it.
+///
+/// `name+0x4` is the difference between "it is in one of these bodies" and "it
+/// is at +0x4 in this one", and the second is what makes a refusal diagnosable
+/// without opening the library. `name_of` stays name-only for the fields that
+/// already carry the offset beside it.
+fn name_and_offset(bodies: &[FunctionBody], address: u64) -> String {
+    match bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+    {
+        Some(body) => format!("{}+0x{:x}", body.name, address - body.address),
+        None => format!("0x{address:x}"),
+    }
+}
+
 fn name_of(bodies: &[FunctionBody], address: u64) -> String {
     match bodies
         .iter()
@@ -1736,7 +1752,10 @@ fn attribute_exception(
         immediate,
         symbol,
         address,
-        candidates: matches.iter().map(|(body, _)| body.name.clone()).collect(),
+        candidates: matches
+            .iter()
+            .map(|(body, offset)| format!("{}+0x{offset:x}", body.name))
+            .collect(),
     }
 }
 
@@ -1806,7 +1825,7 @@ fn attribute(
             offset,
             candidates: matches
                 .iter()
-                .map(|entry| name_of(bodies, *entry))
+                .map(|entry| name_and_offset(bodies, *entry))
                 .collect(),
         };
     }
@@ -1842,7 +1861,7 @@ fn attribute(
                 word: Some(word),
                 register,
                 offset: (address - entry) as usize,
-                candidates: found.iter().map(|entry| name_of(bodies, *entry)).collect(),
+                candidates: found.iter().map(|entry| name_and_offset(bodies, *entry)).collect(),
             }
         }
         None => Refusal {
@@ -2285,7 +2304,11 @@ mod attribution_tests {
                 offset: 0,
             },
         );
-        assert_eq!(refusal.candidates, vec!["first", "second"]);
+        assert_eq!(
+            refusal.candidates,
+            vec!["first+0x4", "second+0x4"],
+            "each candidate says where in its body the word matched"
+        );
     }
 
     #[test]
