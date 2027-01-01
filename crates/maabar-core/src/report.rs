@@ -45,6 +45,7 @@ impl Exception {
             ExceptionKind::SupervisorCall => "svc",
             ExceptionKind::Breakpoint => "brk",
             ExceptionKind::Halt => "hlt",
+            ExceptionKind::Undefined => "udf",
         }
     }
 
@@ -55,6 +56,10 @@ impl Exception {
             ExceptionKind::SupervisorCall => 0xd400_0001u32,
             ExceptionKind::Breakpoint => 0xd420_0000,
             ExceptionKind::Halt => 0xd440_0000,
+            // `UDF` is the one exception whose immediate is not at bits [20:5]:
+            // the word is zero above bit 15 and the immediate is the low half,
+            // which is how translation-core decodes it (`word >> 16 == 0`).
+            ExceptionKind::Undefined => return u32::from(self.immediate),
         };
         base | (u32::from(self.immediate) << 5)
     }
