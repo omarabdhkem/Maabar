@@ -64,6 +64,7 @@ pub const O_TMPFILE: u64 = 0x40_4000;
 // answer. `open`, `stat` and `lstat` are deliberately absent: they exist only in the
 // 1024-and-up block arm64 reserves and never issues, and a program calls `openat`,
 // `newfstatat` and `statx`.
+#[allow(dead_code)]
 pub mod syscall {
     pub const SYS_ACCEPT: u64 = 202;
     pub const SYS_ACCEPT4: u64 = 242;
