@@ -51,8 +51,11 @@ has no check behind it, that is stated rather than implied.
    that stops happening is the failure those lines exist to catch.
 4. **Every number carries its population, its input set and the commit it was
    measured at**, and a coverage figure says whether it counts Lowered, Entered &
-   Returned, or Matched qemu. **Enforced by review, not by a script, for now** -
-   Maabar has no claims register yet.
+   Returned, or Matched qemu. **The counts that can be read off the tree are enforced by a
+   script**: `scripts/check-doc-counts.py` compares the fixture and census counts README
+   states with `scripts/build-guest.sh` and the census. The rest of it - a number's
+   population, its input set and its commit - is still enforced by review, because Maabar
+   has no claims register yet.
 5. **Versions follow SemVer.** A break bumps MAJOR, backward-compatible
    functionality bumps MINOR, a fix bumps PATCH. Under `0.x` anything may change.
    The tag starts with `v` and the crate version does not, and the two match
@@ -65,3 +68,11 @@ has no check behind it, that is stated rather than implied.
    finding about the engine goes in `docs/ENGINE-FINDINGS.md` attributed to the
    Barzek commit it was measured at, and an engine change that fixes it lands in
    Barzek.
+8. **A hash in a document resolves in a named repository, or it is not there.** A
+   commit id is evidence only if a reader can look it up, and a reader who looks for
+   an engine commit in Maabar and does not find it concludes the document is wrong.
+   A measurement of a head that no longer exists in any history is recorded as a
+   date and a method, not as a hash, and the number keeps the milestone it belongs
+   to. **Enforced by review**: a script cannot tell which repository a bare hash
+   belongs to, so naming the repository at each citation is what would make this
+   checkable, and that is the work it would take.

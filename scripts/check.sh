@@ -63,8 +63,14 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 step "census"
 # The census is a measurement, not a build: it walks the corpus and prints what
 # the translator refused. Kept from the branch's own gate rather than dropped in
-# the merge, because it is the only step here that checks a number.
+# the merge, because a count nothing compares is not a guard.
 sh scripts/test-census.sh
+
+step "doc counts"
+# The numbers the page states are claims about this tree, and nothing read them
+# before this step: the census was compared with the tree, and the page with
+# nothing. Needs no compiler, so it runs before the build.
+python3 scripts/check-doc-counts.py
 
 step "guest fixtures"
 # The tests read generated aarch64 ELFs from guest/bin, and that directory is
