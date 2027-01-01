@@ -26,3 +26,5 @@ page owns; the point of this file is the route.
 It is not a plan and not a status page: `docs/STATE.md` is the status and the
 milestone documents are the plan. It carries no `file:line` reference, because
 those decay every time the code moves.
+
+A shared file has an expected hash. A change to one either lands on that hash in every repository that carries it, or says in its commit message why it does not. A description of what a file should contain is not checkable; the hash is, and it is what told us that six copies had drifted apart while each one looked right on its own.
