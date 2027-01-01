@@ -117,10 +117,10 @@ engine turned up.
 
 ## The engine commit this is built against
 
-Barzek at `c1521ef`, as a git dependency on the `translation-core` crate. That commit is the head
-of the engine's `m3-218-libc-load` branch and is still under review, so it can move: the
-milestone 4 work is written to rebase, and each document says which commit its numbers were
-measured at. Milestones 1 to 3 were measured at `b150ae1`.
+Barzek at `967b8f3`. The pin tracks `main` directly now; the earlier `c1521ef` sat there only
+because the arm64 lowering slice was still under review. The milestone 4 work is written to
+rebase, and each document says which commit its numbers were measured at. Milestones 1 to 3 were
+measured at `b150ae1`.
 
 ## Quick start
 

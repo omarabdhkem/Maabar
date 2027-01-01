@@ -64,5 +64,6 @@ printed anything yet.
 The emulator answers `write`, `exit` and `exit_group` and no other call; there is no `open`, `read`
 or `close`, no page table, no threads, and a call through a bare register is refused by design. The
 argument block's `envp` is empty and its auxiliary vector holds only `AT_NULL`. The extended-register
-`ADD` and the fault address are engine branches, not released engine commits, which is why the pin
-on `main` is still `c1521ef`.
+`ADD` and the fault address are engine branches, not released engine commits. The pin on `main` is
+`967b8f3`. It sat at `c1521ef` while the arm64 lowering slice was under review; that slice merged,
+the full `translation-core` suite passes in release, so the pin moved.
