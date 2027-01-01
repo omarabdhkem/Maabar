@@ -26,6 +26,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -38,7 +44,7 @@ global_asm!(
     "  add x1, x1, :lo12:path",
     "  mov x2, #0",
     "  mov x3, #0",
-    "  mov x8, #56",
+    "  mov x8, #{nr_openat}",
     "  svc #0",
     "  cmp x0, #0",
     "  b.lt fail3",
@@ -47,7 +53,7 @@ global_asm!(
     "  adrp x1, digits",
     "  add x1, x1, :lo12:digits",
     "  mov x2, #16",
-    "  mov x8, #63",
+    "  mov x8, #{nr_read}",
     "  svc #0",
     "  cmp x0, #0",
     "  b.le fail4",
@@ -73,7 +79,7 @@ global_asm!(
     "  mov x0, #2",
     "  mov x1, #1",
     "  mov x2, #0",
-    "  mov x8, #198",
+    "  mov x8, #{nr_socket}",
     "  svc #0",
     "  cmp x0, #0",
     "  b.lt fail5",
@@ -94,7 +100,7 @@ global_asm!(
     "  adrp x1, address",
     "  add x1, x1, :lo12:address",
     "  mov x2, #16",
-    "  mov x8, #203",
+    "  mov x8, #{nr_connect}",
     "  svc #0",
     // A non-blocking connect answers 0 when the handshake finished at once and
     // -EINPROGRESS when it is still going; the outcome arrives through SO_ERROR
@@ -120,7 +126,7 @@ global_asm!(
     "  mov x1, #1",
     "  mov x3, #0",
     "  mov x4, #0",
-    "  mov x8, #73",
+    "  mov x8, #{nr_ppoll}",
     "  svc #0",
     "  cmp x0, #0",
     "  b.gt settled",
@@ -140,7 +146,7 @@ global_asm!(
     "  add x3, x3, :lo12:error",
     "  adrp x4, length",
     "  add x4, x4, :lo12:length",
-    "  mov x8, #209",
+    "  mov x8, #{nr_getsockopt}",
     "  svc #0",
     "  cbnz x0, fail10",
     "  adrp x5, error",
@@ -153,7 +159,7 @@ global_asm!(
     "  adrp x1, message",
     "  add x1, x1, :lo12:message",
     "  mov x2, #5",
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
     "  cmp x0, #5",
     "  b.ne fail7",
@@ -164,7 +170,7 @@ global_asm!(
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
     "  mov x2, #16",
-    "  mov x8, #63",
+    "  mov x8, #{nr_read}",
     "  svc #0",
     "  cmp x0, #-11",
     "  b.ne got",
@@ -182,7 +188,7 @@ global_asm!(
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
     "  mov x2, x20",
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
     "  cmp x0, x20",
     "  b.ne fail9",
@@ -213,7 +219,7 @@ global_asm!(
     "  mov x0, #10",
     "  b done",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
     ".section .rodata",
@@ -237,6 +243,14 @@ global_asm!(
     ".zero 4",
     "length:",
     ".word 4",
+    nr_openat = const abi::syscall::SYS_OPENAT,
+    nr_read = const abi::syscall::SYS_READ,
+    nr_socket = const abi::syscall::SYS_SOCKET,
+    nr_connect = const abi::syscall::SYS_CONNECT,
+    nr_ppoll = const abi::syscall::SYS_PPOLL,
+    nr_getsockopt = const abi::syscall::SYS_GETSOCKOPT,
+    nr_write = const abi::syscall::SYS_WRITE,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

@@ -14,6 +14,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -27,7 +33,7 @@ global_asm!(
     "  mov x3, #0x22",
     "  mov x4, #0",
     "  mov x5, #0",
-    "  mov x8, #222",
+    "  mov x8, #{nr_mmap}",
     "  svc #0",
     "  mov x19, x0",
     // A store into the fresh page, so the page holds something before it is
@@ -38,7 +44,7 @@ global_asm!(
     "  mov x0, x19",
     "  mov x1, #0x1000",
     "  mov x2, #0",
-    "  mov x8, #226",
+    "  mov x8, #{nr_mprotect}",
     "  svc #0",
     "  cbnz x0, failed",
     // The store that has to fault.
@@ -50,9 +56,12 @@ global_asm!(
     "failed:",
     "  mov x0, #1",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
+    nr_mmap = const abi::syscall::SYS_MMAP,
+    nr_mprotect = const abi::syscall::SYS_MPROTECT,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

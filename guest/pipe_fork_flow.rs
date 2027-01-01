@@ -30,6 +30,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -40,7 +46,7 @@ global_asm!(
     "  adrp x0, fds",
     "  add x0, x0, :lo12:fds",
     "  mov x1, #0",
-    "  mov x8, #59",
+    "  mov x8, #{nr_pipe2}",
     "  svc #0",
     "  cmp x0, #0",
     "  b.lt fail_pipe",
@@ -50,7 +56,7 @@ global_asm!(
     "  mov x2, #0",
     "  mov x3, #0",
     "  mov x4, #0",
-    "  mov x8, #220",
+    "  mov x8, #{nr_clone}",
     "  svc #0",
     "  cbz x0, child",
     "  b parent",
@@ -60,7 +66,7 @@ global_asm!(
     "  adrp x9, fds",
     "  add x9, x9, :lo12:fds",
     "  ldr w0, [x9]",
-    "  mov x8, #57",
+    "  mov x8, #{nr_close}",
     "  svc #0",
     "  mov x19, #0", // bytes written
     "  mov x20, #0", // turns answered EAGAIN
@@ -74,7 +80,7 @@ global_asm!(
     "  adrp x1, chunk",
     "  add x1, x1, :lo12:chunk",
     "  mov x2, #0x2000", // 8192
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
     "  cmn x0, #11", // EAGAIN: the pipe is full and nobody has drained it
     "  b.ne child_wrote",
@@ -93,7 +99,7 @@ global_asm!(
     "  adrp x9, fds",
     "  add x9, x9, :lo12:fds",
     "  ldr w0, [x9, #4]",
-    "  mov x8, #57",
+    "  mov x8, #{nr_close}",
     "  svc #0",
     "  mov x0, #0",
     "  b done",
@@ -104,7 +110,7 @@ global_asm!(
     "  adrp x9, fds",
     "  add x9, x9, :lo12:fds",
     "  ldr w0, [x9, #4]",
-    "  mov x8, #57",
+    "  mov x8, #{nr_close}",
     "  svc #0",
     "  mov x19, #0", // bytes read
     "  mov x20, #0", // turns answered EAGAIN
@@ -118,7 +124,7 @@ global_asm!(
     "  adrp x1, buffer",
     "  add x1, x1, :lo12:buffer",
     "  mov x2, #0x2000",
-    "  mov x8, #63",
+    "  mov x8, #{nr_read}",
     "  svc #0",
     "  cmn x0, #11",
     "  b.ne parent_read_some",
@@ -140,7 +146,7 @@ global_asm!(
     "  add x1, x1, :lo12:status",
     "  mov x2, #0",
     "  mov x3, #0",
-    "  mov x8, #260",
+    "  mov x8, #{nr_wait4}",
     "  svc #0",
     // write(1, &report, 24): the bytes read, the turns, the child's status
     "  adrp x9, report",
@@ -154,7 +160,7 @@ global_asm!(
     "  mov x0, #1",
     "  mov x1, x9",
     "  mov x2, #24",
-    "  mov x8, #64",
+    "  mov x8, #{nr_write}",
     "  svc #0",
     "  cmp x0, #24",
     "  b.ne fail_report",
@@ -196,7 +202,7 @@ global_asm!(
     "  mov x0, #8",
     "  b done",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
     ".data",
@@ -212,6 +218,13 @@ global_asm!(
     ".zero 8192",
     "chunk:",
     ".zero 8192",
+    nr_pipe2 = const abi::syscall::SYS_PIPE2,
+    nr_clone = const abi::syscall::SYS_CLONE,
+    nr_close = const abi::syscall::SYS_CLOSE,
+    nr_write = const abi::syscall::SYS_WRITE,
+    nr_read = const abi::syscall::SYS_READ,
+    nr_wait4 = const abi::syscall::SYS_WAIT4,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

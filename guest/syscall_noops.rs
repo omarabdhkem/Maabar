@@ -14,13 +14,19 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
     ".global _start",
     ".type _start, %function",
     "_start:",
-    "  mov x8, #96",
+    "  mov x8, #{nr_set_tid_address}",
     "  mov x0, #0",
     "  svc #0",
     "  mov x9, x0",
@@ -33,13 +39,13 @@ global_asm!(
     "  movk x10, #0x7473, lsl #16",
     "  str x10, [sp]",
     "  str x10, [sp, #8]",
-    "  mov x8, #167",
+    "  mov x8, #{nr_prctl}",
     "  mov x0, #15",
     "  mov x1, sp",
     "  svc #0",
     "  add x9, x9, x0",
     "  add x1, sp, #16",
-    "  mov x8, #167",
+    "  mov x8, #{nr_prctl}",
     "  mov x0, #16",
     "  svc #0",
     "  add x9, x9, x0",
@@ -53,24 +59,24 @@ global_asm!(
     "  ldr x11, [sp, #24]",
     "  eor x10, x10, x11",
     "  orr x9, x9, x10",
-    "  mov x8, #29",
+    "  mov x8, #{nr_ioctl}",
     "  mov x0, #1",
     "  mov x1, #0x5401",
     "  svc #0",
     "  add x0, x0, #25",
     "  add x9, x9, x0",
-    "  mov x8, #226",
+    "  mov x8, #{nr_mprotect}",
     "  mov x0, #0",
     "  mov x1, #0",
     "  mov x2, #0",
     "  svc #0",
     "  add x9, x9, x0",
-    "  mov x8, #132",
+    "  mov x8, #{nr_sigaltstack}",
     "  mov x0, #0",
     "  mov x1, #0",
     "  svc #0",
     "  add x9, x9, x0",
-    "  mov x8, #134",
+    "  mov x8, #{nr_rt_sigaction}",
     "  mov x0, #0",
     "  mov x1, #0",
     "  mov x2, #0",
@@ -78,10 +84,17 @@ global_asm!(
     "  svc #0",
     "  add x9, x9, x0",
     "  mov x0, x9",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     "  ret",
     ".size _start, . - _start",
+    nr_set_tid_address = const abi::syscall::SYS_SET_TID_ADDRESS,
+    nr_prctl = const abi::syscall::SYS_PRCTL,
+    nr_ioctl = const abi::syscall::SYS_IOCTL,
+    nr_mprotect = const abi::syscall::SYS_MPROTECT,
+    nr_sigaltstack = const abi::syscall::SYS_SIGALTSTACK,
+    nr_rt_sigaction = const abi::syscall::SYS_RT_SIGACTION,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]

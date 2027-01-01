@@ -17,6 +17,12 @@
 
 use core::arch::global_asm;
 
+// The guest's syscall numbers, from the fixture tree's one header.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -29,13 +35,13 @@ global_asm!(
     "  mov x0, #1",
     "  mov x1, #0",
     "  mov x2, #0",
-    "  mov x8, #62",
+    "  mov x8, #{nr_lseek}",
     "  svc #0",
     "  add x3, x0, #29",
     "  cbnz x3, fail1",
     // 2. uname: the machine name starts with 'a' for aarch64, at offset 260.
     "  mov x0, x19",
-    "  mov x8, #160",
+    "  mov x8, #{nr_uname}",
     "  svc #0",
     "  cbnz x0, fail2",
     "  ldrb w3, [x19, #260]",
@@ -44,7 +50,7 @@ global_asm!(
     // 3. getrlimit(RLIMIT_STACK): 65536 bytes, which is what the loader maps.
     "  mov x0, #3",
     "  mov x1, x19",
-    "  mov x8, #163",
+    "  mov x8, #{nr_getrlimit}",
     "  svc #0",
     "  cbnz x0, fail3",
     "  ldr x3, [x19]",
@@ -57,7 +63,7 @@ global_asm!(
     "  mov x1, #3",
     "  mov x2, #0",
     "  mov x3, x19",
-    "  mov x8, #261",
+    "  mov x8, #{nr_prlimit64}",
     "  svc #0",
     "  cbnz x0, fail4",
     "  ldr x3, [x19]",
@@ -68,7 +74,7 @@ global_asm!(
     // 5. gettimeofday: a wall clock that has happened.
     "  mov x0, x19",
     "  mov x1, #0",
-    "  mov x8, #169",
+    "  mov x8, #{nr_gettimeofday}",
     "  svc #0",
     "  cbnz x0, fail5",
     "  ldr x3, [x19]",
@@ -76,7 +82,7 @@ global_asm!(
     // 6. set_robust_list.
     "  mov x0, x19",
     "  mov x1, #24",
-    "  mov x8, #99",
+    "  mov x8, #{nr_set_robust_list}",
     "  svc #0",
     "  cbnz x0, fail6",
     "  mov x0, #0",
@@ -99,13 +105,20 @@ global_asm!(
     "fail6:",
     "  mov x0, #6",
     "done:",
-    "  mov x8, #93",
+    "  mov x8, #{nr_exit}",
     "  svc #0",
     ".size _start, . - _start",
     ".data",
     ".p2align 3",
     "buffer:",
     ".zero 512",
+    nr_lseek = const abi::syscall::SYS_LSEEK,
+    nr_uname = const abi::syscall::SYS_UNAME,
+    nr_getrlimit = const abi::syscall::SYS_GETRLIMIT,
+    nr_prlimit64 = const abi::syscall::SYS_PRLIMIT64,
+    nr_gettimeofday = const abi::syscall::SYS_GETTIMEOFDAY,
+    nr_set_robust_list = const abi::syscall::SYS_SET_ROBUST_LIST,
+    nr_exit = const abi::syscall::SYS_EXIT,
 );
 
 #[panic_handler]
