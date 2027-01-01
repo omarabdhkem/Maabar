@@ -1279,3 +1279,33 @@ An audit of the syscall layer for other constants used as answers found the rest
 `Ok(()) => 0` is a success return, `mem_unit: 1` is what the auxiliary vector says, and the
 `u32::MAX` pair and `0o666` are the only placeholders. Anything added from here that answers
 with a constant should say in a comment why the constant is the answer.
+
+## Four applets run to their own end
+
+Measured on the pinned busybox with the engine at `b2d76f89` (SMULH and LDPSW in), root
+holding a subdirectory and two files:
+
+| applet | exit | syscalls | bytes out |
+|---|---|---|---|
+| `ls -lR /` | 0 | 42 | 215 |
+| `wc -l /top.txt` | 0 | 26 | 11 |
+| `du /` | 0 | 35 | 11 |
+| `find /` | 0 | 36 | 27 |
+| `cat /top.txt` | 1 | stopped at syscall 71 (`sendfile`) | 0 |
+
+The earlier milestone - `ls /` completing - was a real program running to completion on the
+smallest possible directory. With the discovery bound at 256 and stat answering the file's own
+fields, four applets now run to completion on a directory with a subdirectory in it.
+
+## A census sorted by count points at the wrong work
+
+`refused_words` on the pinned busybox at the same engine refuses 404 of 356,715 executable
+words (down from 423 before SMULH and LDPSW). The two largest classes are **SVE** -
+`st1b`, `ld1b`, `ptrue`, `whilelo`, 175 words between them - and SVE is a project rather than a
+slice. It is also mostly literal-pool population: those words are in the image, not on the path
+of anything that runs.
+
+Twice now the census has named the wrong next thing and a real program has named the right one:
+LDPSW came from `busybox ls -l` refusing at `0x488460`, and `sendfile` comes from
+`busybox cat` refusing at syscall 71. **The rule: choose the next slice from a program that
+stops, and use the census only to explain why the word it stopped on is refused.**
