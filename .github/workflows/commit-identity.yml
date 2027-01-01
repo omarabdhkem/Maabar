@@ -33,8 +33,6 @@ jobs:
           # exist and the check correctly refuses rather than passing blind. The
           # base sha is a parent of that merge commit, so it is always present.
           COMMIT_IDENTITY_BASE: ${{ github.event.before || github.event.pull_request.base.sha }}
-        run: |
-          case "$COMMIT_IDENTITY_BASE" in
-            ''|0000000000000000000000000000000000000000) unset COMMIT_IDENTITY_BASE ;;
-          esac
-          python3 scripts/check-commit-identity.py
+        # The step, its environment and the all-zero base are defined in
+        # scripts/check.sh --identity, so a local run is the same run.
+        run: ./scripts/check.sh --identity

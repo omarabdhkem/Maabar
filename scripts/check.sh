@@ -15,9 +15,24 @@
 set -euo pipefail
 
 fast=0
-if [ "${1:-}" = "--fast" ]; then
-    fast=1
-fi
+mode=full
+case "${1:-}" in
+    "") ;;
+    --fast) fast=1 ;;
+    --identity) mode=identity ;;
+    *)
+        echo "usage: $0 [--fast|--identity]" >&2
+        exit 2
+        ;;
+esac
+
+# A push reports an all-zero base, and a base of all zeros is not a commit: the
+# check would try to resolve it and refuse for the wrong reason. The workflow
+# used to strip it in a `case` of its own; it lives here now, so the one
+# definition of the step is this file.
+case "${COMMIT_IDENTITY_BASE:-}" in
+    ''|0000000000000000000000000000000000000000) unset COMMIT_IDENTITY_BASE || true ;;
+esac
 
 step() {
     printf '\n== %s\n' "$1"
@@ -27,6 +42,17 @@ step "commit identity"
 # First, before anything slower: a commit that counts for nobody is a worse
 # failure than a test that fails, because the build goes green either way.
 python3 scripts/check-commit-identity.py
+
+step "commit identity: the check itself refuses a stranger and reports an empty range"
+# The check passes on an empty range, and an empty range is what a caller gets by
+# accident when the base resolves to HEAD. So the check is tested rather than
+# trusted: three throwaway repositories, a stranger's commit, the owner's, and an
+# empty range.
+python3 scripts/test-check-commit-identity.py
+
+if [ "$mode" = identity ]; then
+    exit 0
+fi
 
 step "format"
 cargo fmt --all -- --check
