@@ -1485,40 +1485,40 @@ pub fn answer(
         detail: None,
     });
     match number {
-        93 | 94 => Ok(Answer::Exit((arguments[0] & 0xff) as u8)),
-        64 => Ok(Answer::Return(write(arguments, memory, process))),
-        66 => Ok(Answer::Return(writev(arguments, memory, process))),
-        29 => Ok(Answer::Return(ioctl(arguments, process))),
-        17 => Ok(Answer::Return(getcwd(arguments, memory, process))),
-        23 => Ok(Answer::Return(dup(arguments, process, 0))),
-        24 => Ok(Answer::Return(dup3(arguments, process))),
-        25 => fcntl(arguments, process).map(Answer::Return),
-        57 => Ok(Answer::Return(close(arguments, process))),
-        63 => Ok(Answer::Return(read(arguments, memory, process))),
-        79 => Ok(Answer::Return(newfstatat(arguments, memory, process))),
-        80 => Ok(Answer::Return(fstat(arguments, memory, process))),
-        113 => Ok(Answer::Return(clock_gettime(arguments, memory))),
-        135 => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
-        56 => openat(arguments, memory, process).map(Answer::Return),
-        62 => Ok(Answer::Return(lseek(arguments, process))),
-        61 => Ok(Answer::Return(getdents64(arguments, memory, process))),
-        34 => Ok(Answer::Return(mkdirat(arguments, memory, process))),
-        35 => Ok(Answer::Return(unlinkat(arguments, memory, process))),
-        38 => Ok(Answer::Return(renameat(arguments, memory, process))),
-        49 => Ok(Answer::Return(chdir(arguments, memory, process))),
-        59 => Ok(Answer::Return(pipe2(arguments, memory, process))),
-        198 => Ok(Answer::Return(socket(arguments, process))),
-        199 => Ok(Answer::Return(socketpair(arguments, memory, process))),
-        200 => Ok(Answer::Return(bind(arguments, memory, process))),
-        201 => Ok(Answer::Return(listen(arguments, process))),
-        202 => Ok(Answer::Return(accept(arguments, memory, process))),
-        203 => Ok(Answer::Return(connect(arguments, memory, process))),
-        204 => Ok(Answer::Return(getsockname(arguments, memory, process))),
-        205 => Ok(Answer::Return(getpeername(arguments, memory, process))),
-        208 => setsockopt(arguments, memory, process).map(Answer::Return),
-        209 => getsockopt(arguments, memory, process).map(Answer::Return),
-        210 => Ok(Answer::Return(shutdown(arguments, process))),
-        211 | 212 => Err(Unanswered {
+        SYS_EXIT | SYS_EXIT_GROUP => Ok(Answer::Exit((arguments[0] & 0xff) as u8)),
+        SYS_WRITE => Ok(Answer::Return(write(arguments, memory, process))),
+        SYS_WRITEV => Ok(Answer::Return(writev(arguments, memory, process))),
+        SYS_IOCTL => Ok(Answer::Return(ioctl(arguments, process))),
+        SYS_GETCWD => Ok(Answer::Return(getcwd(arguments, memory, process))),
+        SYS_DUP => Ok(Answer::Return(dup(arguments, process, 0))),
+        SYS_DUP3 => Ok(Answer::Return(dup3(arguments, process))),
+        SYS_FCNTL => fcntl(arguments, process).map(Answer::Return),
+        SYS_CLOSE => Ok(Answer::Return(close(arguments, process))),
+        SYS_READ => Ok(Answer::Return(read(arguments, memory, process))),
+        SYS_NEWFSTATAT => Ok(Answer::Return(newfstatat(arguments, memory, process))),
+        SYS_FSTAT => Ok(Answer::Return(fstat(arguments, memory, process))),
+        SYS_CLOCK_GETTIME => Ok(Answer::Return(clock_gettime(arguments, memory))),
+        SYS_RT_SIGPROCMASK => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
+        SYS_OPENAT => openat(arguments, memory, process).map(Answer::Return),
+        SYS_LSEEK => Ok(Answer::Return(lseek(arguments, process))),
+        SYS_GETDENTS64 => Ok(Answer::Return(getdents64(arguments, memory, process))),
+        SYS_MKDIRAT => Ok(Answer::Return(mkdirat(arguments, memory, process))),
+        SYS_UNLINKAT => Ok(Answer::Return(unlinkat(arguments, memory, process))),
+        SYS_RENAMEAT => Ok(Answer::Return(renameat(arguments, memory, process))),
+        SYS_CHDIR => Ok(Answer::Return(chdir(arguments, memory, process))),
+        SYS_PIPE2 => Ok(Answer::Return(pipe2(arguments, memory, process))),
+        SYS_SOCKET => Ok(Answer::Return(socket(arguments, process))),
+        SYS_SOCKETPAIR => Ok(Answer::Return(socketpair(arguments, memory, process))),
+        SYS_BIND => Ok(Answer::Return(bind(arguments, memory, process))),
+        SYS_LISTEN => Ok(Answer::Return(listen(arguments, process))),
+        SYS_ACCEPT => Ok(Answer::Return(accept(arguments, memory, process))),
+        SYS_CONNECT => Ok(Answer::Return(connect(arguments, memory, process))),
+        SYS_GETSOCKNAME => Ok(Answer::Return(getsockname(arguments, memory, process))),
+        SYS_GETPEERNAME => Ok(Answer::Return(getpeername(arguments, memory, process))),
+        SYS_SETSOCKOPT => setsockopt(arguments, memory, process).map(Answer::Return),
+        SYS_GETSOCKOPT => getsockopt(arguments, memory, process).map(Answer::Return),
+        SYS_SHUTDOWN => Ok(Answer::Return(shutdown(arguments, process))),
+        SYS_SENDMSG | SYS_RECVMSG => Err(Unanswered {
             number,
             detail: Some(
                 "a scatter-gather socket message is not implemented; sendto and recvfrom are, and \
@@ -1526,7 +1526,7 @@ pub fn answer(
                     .to_owned(),
             ),
         }),
-        242 => Ok(Answer::Return(accept4(arguments, memory, process))),
+        SYS_ACCEPT4 => Ok(Answer::Return(accept4(arguments, memory, process))),
         // `rseq` is answered the way a kernel built without `CONFIG_RSEQ` answers
         // it, which is the case both glibc and musl handle: the guest reads the
         // refusal as "this kernel has no restartable sequences", turns the feature
@@ -1534,18 +1534,18 @@ pub fn answer(
         // guarantee the emulator cannot keep - a registered area that is never
         // restarted - and the failure would surface somewhere else, in a program
         // that had done nothing wrong.
-        293 => Ok(Answer::Return(negated(ENOSYS))),
-        78 => Ok(Answer::Return(negated(ENOENT))),
-        73 => match ppoll(arguments, memory, process) {
+        SYS_RSEQ => Ok(Answer::Return(negated(ENOSYS))),
+        SYS_READLINKAT => Ok(Answer::Return(negated(ENOENT))),
+        SYS_PPOLL => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
             None => unanswered,
         },
-        99 => Ok(Answer::Return(0)),
-        160 => Ok(Answer::Return(uname(arguments, memory))),
-        163 => Ok(Answer::Return(getrlimit(arguments, memory))),
-        169 => Ok(Answer::Return(gettimeofday(arguments, memory))),
-        261 => Ok(Answer::Return(prlimit64(arguments, memory))),
-        179 => Ok(Answer::Return(sysinfo(arguments, memory))),
+        SYS_SET_ROBUST_LIST => Ok(Answer::Return(0)),
+        SYS_UNAME => Ok(Answer::Return(uname(arguments, memory))),
+        SYS_GETRLIMIT => Ok(Answer::Return(getrlimit(arguments, memory))),
+        SYS_GETTIMEOFDAY => Ok(Answer::Return(gettimeofday(arguments, memory))),
+        SYS_PRLIMIT64 => Ok(Answer::Return(prlimit64(arguments, memory))),
+        SYS_SYSINFO => Ok(Answer::Return(sysinfo(arguments, memory))),
         // The emulator has one identity and no user database: a process it runs
         // is a plain user, and saying "root" would let a guest take a path this
         // emulator cannot honour - a privileged applet would run as if it could
@@ -1561,22 +1561,22 @@ pub fn answer(
         SYS_SETREGID | SYS_SETREUID => Ok(Answer::Return(set_identity(arguments, 2))),
         SYS_SETGID | SYS_SETUID => Ok(Answer::Return(set_identity(arguments, 1))),
         SYS_SETRESUID | SYS_SETRESGID => Ok(Answer::Return(set_identity(arguments, 3))),
-        167 => Ok(Answer::Return(prctl(arguments, memory, process))),
+        SYS_PRCTL => Ok(Answer::Return(prctl(arguments, memory, process))),
         // The two identity calls a program asks about itself. Answered from the
         // process rather than from a constant, because a guest that forks and then
         // asks is asking a question the emulator can answer.
-        172 => Ok(Answer::Return(process.pid)),
-        173 => Ok(Answer::Return(process.parent_pid)),
-        214 => Ok(Answer::Return(brk(arguments, memory, process))),
-        220 => Ok(Answer::Fork),
-        260 => Ok(Answer::Return(wait4(arguments, memory, process))),
-        221 => execve(arguments, memory, process),
-        96 => Ok(Answer::Return(1)),
-        222 => Ok(Answer::Return(mmap(arguments, memory, process))),
-        215 => Ok(Answer::Return(munmap(arguments, memory, process))),
-        226 => Ok(Answer::Return(mprotect(arguments, memory, process))),
-        132 | 134 => Ok(Answer::Return(0)),
-        278 => Ok(Answer::Return(getrandom(arguments, memory))),
+        SYS_GETPID => Ok(Answer::Return(process.pid)),
+        SYS_GETPPID => Ok(Answer::Return(process.parent_pid)),
+        SYS_BRK => Ok(Answer::Return(brk(arguments, memory, process))),
+        SYS_CLONE => Ok(Answer::Fork),
+        SYS_WAIT4 => Ok(Answer::Return(wait4(arguments, memory, process))),
+        SYS_EXECVE => execve(arguments, memory, process),
+        SYS_SET_TID_ADDRESS => Ok(Answer::Return(1)),
+        SYS_MMAP => Ok(Answer::Return(mmap(arguments, memory, process))),
+        SYS_MUNMAP => Ok(Answer::Return(munmap(arguments, memory, process))),
+        SYS_MPROTECT => Ok(Answer::Return(mprotect(arguments, memory, process))),
+        SYS_SIGALTSTACK | SYS_RT_SIGACTION => Ok(Answer::Return(0)),
+        SYS_GETRANDOM => Ok(Answer::Return(getrandom(arguments, memory))),
         // Everything else is refused, and the refusal names the call when this
         // emulator knows the name: a stop that says "fchmodat is not answered"
         // sends the next reader to the right place, and one that says "unanswered
@@ -6912,6 +6912,52 @@ mod tests {
         }
         assert_eq!(&got[..8], b"busybox\0");
         assert_eq!(&got[8..], &[0u8; 8], "and the rest is the padding");
+    }
+
+    /// A refused call is refused at the number the guest's ABI gives it.
+    ///
+    /// The refusal table is a list of numbers and names, and a name at the wrong
+    /// number sends the next reader to the wrong place. `rename` sat at 82, which on
+    /// this ABI is `fsync`: a guest that asked to rename a file would have been told
+    /// it had asked to sync one, and a guest that really called 82 for a sync would
+    /// have been told it had asked to rename. So the test asks for the calls by the
+    /// number a guest uses and reads the name out of the stop, and it checks that the
+    /// two numbers that used to hold x86_64 names carry none now.
+    #[test]
+    fn a_refused_call_is_refused_at_the_number_the_guest_uses() {
+        let (mut memory, mut process) = setup(b"x");
+        for (number, name) in [
+            (276u64, "renameat2"),
+            (36, "symlinkat"),
+            (37, "linkat"),
+            (53, "fchmodat"),
+            (88, "utimensat"),
+            (98, "futex"),
+            (130, "tkill"),
+            (131, "tgkill"),
+        ] {
+            let stop = answer(number, &[0; 6], &mut memory, &mut process)
+                .expect_err("a refused call stops the run");
+            assert_eq!(stop.number, number, "the stop carries the number");
+            let detail = stop.detail.expect("the stop names the call");
+            assert!(
+                detail.starts_with(&format!("{name} ")),
+                "call {number} should stop as {name}: {detail}"
+            );
+        }
+        // 82 and 87 are `fsync` and `timerfd_gettime` on this ABI, not the `rename`
+        // and `unlink` an x86_64 table put there, and this emulator names neither.
+        for number in [82u64, 87] {
+            assert_eq!(refusal_name(number), None, "call {number}");
+        }
+        // And the answered half, from the same place: `setuid` is 146, so a call at
+        // 146 with an id this process does not have is answered `EPERM` by the
+        // setuid path - one argument, and that argument is not the plain user.
+        assert_eq!(
+            answer(146, &[0; 6], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EPERM))),
+            "setuid(0) is refused as a setuid"
+        );
     }
 
     /// The identity setters answer at the numbers the guest's ABI gives them.
