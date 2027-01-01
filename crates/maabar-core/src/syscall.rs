@@ -141,6 +141,8 @@ pub fn call(number: u64) -> Option<Call> {
         132 => "sigaltstack",
         134 => "rt_sigaction",
         167 => "prctl",
+        172 => "getpid",
+        173 => "getppid",
         293 => "rseq",
         174 => "getuid",
         175 => "geteuid",
@@ -705,6 +707,16 @@ pub struct Process {
     heap_end: u64,
     /// The next address an anonymous mapping may take, growing down.
     mapping_top: u64,
+    /// The pid `getpid` answers with.
+    ///
+    /// The emulator runs one guest process and numbers it 1, because the fork path
+    /// already numbers its children from 2 upwards; a guest that prints its pid
+    /// therefore sees a number that is consistent with the pids its own forks are
+    /// given, which a host pid would not be.
+    pub pid: u64,
+    /// The pid `getppid` answers with: the process that forked this one, or 0 for
+    /// the one the emulator started, which has no parent inside the guest.
+    pub parent_pid: u64,
     /// The blocked-signal mask, as the guest set it. Nothing is ever delivered,
     /// so this is bookkeeping and says so.
     sigprocmask: u64,
@@ -738,6 +750,8 @@ impl Process {
     /// A process for an address space whose image ends at `image_end`.
     #[must_use]
     pub fn new(image_end: u64, mapping_top: u64) -> Self {
+        let pid = 1;
+        let parent_pid = 0;
         let heap_start = image_end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
         Self {
             descriptors: FileDescriptors::standard(),
@@ -750,6 +764,8 @@ impl Process {
             heap_end: heap_start,
             mapping_top: mapping_top / PAGE_SIZE * PAGE_SIZE,
             sigprocmask: 0,
+            pid,
+            parent_pid,
             name: *b"maabar\0\0\0\0\0\0\0\0\0\0",
             children: Vec::new(),
             notes: Vec::new(),
@@ -1315,7 +1331,7 @@ impl Process {
     /// are what a kernel shares, and the output, which is the run's rather than the
     /// process's.
     #[must_use]
-    pub fn forked(&self) -> Self {
+    pub fn forked(&self, pid: u64) -> Self {
         let mut child = Self {
             descriptors: self.descriptors.clone(),
             io: StandardIo::default(),
@@ -1327,6 +1343,11 @@ impl Process {
             heap_end: self.heap_end,
             mapping_top: self.mapping_top,
             sigprocmask: self.sigprocmask,
+            // The pid the parent was told, and the parent's own as the child's
+            // parent: a child that asks who its parent is gets the process that
+            // forked it, which is what a kernel answers.
+            pid,
+            parent_pid: self.pid,
             // The name is inherited, as it is across a fork: a child is the same
             // program until it says otherwise.
             name: self.name,
@@ -1536,6 +1557,11 @@ pub fn answer(
         143 | 145 => Ok(Answer::Return(set_identity(arguments, 1))),
         146 | 148 => Ok(Answer::Return(set_identity(arguments, 3))),
         167 => Ok(Answer::Return(prctl(arguments, memory, process))),
+        // The two identity calls a program asks about itself. Answered from the
+        // process rather than from a constant, because a guest that forks and then
+        // asks is asking a question the emulator can answer.
+        172 => Ok(Answer::Return(process.pid)),
+        173 => Ok(Answer::Return(process.parent_pid)),
         214 => Ok(Answer::Return(brk(arguments, memory, process))),
         220 => Ok(Answer::Fork),
         260 => Ok(Answer::Return(wait4(arguments, memory, process))),
@@ -4755,7 +4781,7 @@ mod tests {
         // an empty pipe and this is the test that says so.
         let (mut memory, mut parent) = setup(b"");
         let (read, write) = parent.make_pipe().expect("a pipe");
-        let mut child = parent.forked();
+        let mut child = parent.forked(2);
         assert_eq!(
             parent.descriptors.stream(write),
             child.descriptors.stream(write),
@@ -4801,7 +4827,7 @@ mod tests {
                 offset: 0,
             })
             .expect("a descriptor");
-        let child = parent.forked();
+        let child = parent.forked(2);
         assert_eq!(
             parent.descriptors.stream(descriptor),
             child.descriptors.stream(descriptor)
@@ -7162,4 +7188,35 @@ mod tests {
         let byte = memory.read_width(0x1100, 1).expect("byte");
         assert_eq!(byte, u64::from(b'/'), "the root is still the root");
     }
+}
+
+#[test]
+fn getpid_and_getppid_answer_from_the_process() {
+    // The root process is 1, because the fork path already numbers children from
+    // 2 upwards; a constant would have been the other choice and would disagree
+    // with the pid the parent is handed by its own fork.
+    let mut memory = GuestMemory::new().expect("memory");
+    let mut process = Process::new(0x20_0000, 0x7fff_0000_0000);
+    assert_eq!(
+        answer(172, &[0; 6], &mut memory, &mut process),
+        Ok(Answer::Return(1)),
+        "getpid of the root process"
+    );
+    assert_eq!(
+        answer(173, &[0; 6], &mut memory, &mut process),
+        Ok(Answer::Return(0)),
+        "getppid of the root process, which has no parent inside the guest"
+    );
+
+    let mut child = process.forked(2);
+    assert_eq!(
+        answer(172, &[0; 6], &mut memory, &mut child),
+        Ok(Answer::Return(2)),
+        "getpid in the child, which is the pid its parent was told"
+    );
+    assert_eq!(
+        answer(173, &[0; 6], &mut memory, &mut child),
+        Ok(Answer::Return(1)),
+        "getppid in the child, which is the process that forked it"
+    );
 }

@@ -1035,7 +1035,7 @@ fn run_loop(
                             )?;
                         }
                         let pid = 2 + process.children().len() as u64;
-                        let mut child_process = process.forked();
+                        let mut child_process = process.forked(pid);
                         let mut child_space = space.duplicate()?;
                         let (child_map, _) = code_map(bodies, slots)?;
                         let mut child_runtime = TranslationRuntime::new(child_map);
