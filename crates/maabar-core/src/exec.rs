@@ -808,6 +808,10 @@ fn discover_body(
     Ok(())
 }
 
+// The loop is the one place that holds the whole run: the image, the map, the
+// runtime, the context, the counters and the two output streams. Splitting it into
+// a struct to satisfy the count would move the state without making anything
+// clearer, so the count is allowed here and nowhere else.
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     image: &Image,
@@ -886,6 +890,9 @@ fn run_loop(
                 context.sp, context.registers[0], context.registers[30]
             );
         }
+        // The result is the run's own state, which the context already holds and
+        // the loop reads from there: discarding it is the intent, and `let _` says
+        // so where a bare call reads as a forgotten check.
         if engine_entries == 1 {
             let _ = runtime.call(entry_point, &mut context);
         } else {
