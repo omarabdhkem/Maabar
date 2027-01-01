@@ -14,6 +14,17 @@
 
 use core::arch::global_asm;
 
+// The guest's open flags, from the fixture tree's one header. A fixture that names
+// a flag by its number is describing the machine that built it, not the machine it
+// is for.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
+/// `O_WRONLY|O_CREAT`: open for writing, making the file if it is not there.
+const CREATE_WRITE: u64 = abi::O_WRONLY | abi::O_CREAT;
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -56,7 +67,7 @@ global_asm!(
     "  mov x0, #-100",
     "  adrp x1, file_name",
     "  add x1, x1, :lo12:file_name",
-    "  mov x2, #0x41",
+    "  mov x2, #{create_write}",
     "  mov x3, #0644",
     "  mov x8, #56",
     "  svc #0",
@@ -180,6 +191,7 @@ global_asm!(
     ".p2align 3",
     "cwd:",
     ".zero 64",
+    create_write = const CREATE_WRITE,
 );
 
 #[panic_handler]

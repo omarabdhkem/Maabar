@@ -1664,27 +1664,15 @@ fn openat(
     /// The longest path this emulator will read, so a guest pointer that runs off
     /// the end of a mapping stops here rather than walking memory.
     const PATH_LIMIT: usize = 4096;
-    /// `O_ACCMODE`: the two bits that name read, write or both.
-    // The guest's ABI, not the host's. These are the `asm-generic` numbers an
-    // AArch64 kernel uses, and they are not the x86 ones this table carried
-    // first: `O_DIRECTORY` is 0x4000 here and 0x10000 there, `O_NOFOLLOW` is
-    // 0x8000 and not 0x20000, and 0x10000 means `O_DIRECT` and 0x20000
-    // `O_LARGEFILE`. Read from the host's numbers, a guest asking for a directory
-    // was told it had named an unimplemented open mode - `busybox ls /` asks for
-    // `0x4800`, which is `O_DIRECTORY|O_NONBLOCK`, and was refused for it.
-    const O_ACCMODE: u64 = 3;
-    const O_CREAT: u64 = 0x40;
-    const O_EXCL: u64 = 0x80;
-    const O_TRUNC: u64 = 0x200;
-    const O_APPEND: u64 = 0x400;
-    const O_NONBLOCK: u64 = 0x800;
-    const O_DSYNC: u64 = 0x1000;
-    const O_DIRECTORY: u64 = 0x4000;
-    const O_NOFOLLOW: u64 = 0x8000;
-    const O_DIRECT: u64 = 0x1_0000;
-    const O_LARGEFILE: u64 = 0x2_0000;
-    const O_NOATIME: u64 = 0x4_0000;
-    const O_CLOEXEC: u64 = 0x8_0000;
+    // The flag numbers are the guest's, from `crate::abi::open`, and they are not
+    // the x86 ones this table carried first. The table here is not the numbers: it
+    // is which of the guest's flags this emulator acts on, which it accepts and
+    // ignores and why, and which it refuses by name.
+    use crate::abi::open::{
+        O_ACCMODE, O_APPEND, O_ASYNC, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL,
+        O_LARGEFILE, O_NOATIME, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_SYNC, O_TMPFILE,
+        O_TRUNC,
+    };
     let (dirfd, path, flags) = (arguments[0], arguments[1], arguments[2]);
     let mut bytes = Vec::new();
     for offset in 0..PATH_LIMIT {
@@ -1751,11 +1739,26 @@ fn openat(
     // tests and the bit an error text prints cannot drift apart - and a constant
     // that documents the guest's ABI without being compared against anything is
     // exactly how the host's numbers survived in this function for as long as they
-    // did.
-    const REFUSED: [(u64, &str); 3] = [
+    // did. Every flag in the guest's set is either above or here, so no bit a guest
+    // can name comes back as a bare hexadecimal number.
+    //
+    // Four change what the open does and are refused rather than approximated:
+    // `O_EXCL` asks that a create not reuse an existing file, `O_TMPFILE` asks for
+    // an unnamed file, `O_PATH` for a descriptor that only resolves a name, and
+    // `O_DIRECT` for I/O that skips the cache. Three ask for semantics this model
+    // does not have: `O_NOCTTY` because there is no controlling terminal to decline,
+    // `O_ASYNC` because nothing here sends a signal when a descriptor is ready, and
+    // `O_SYNC` because it asks for the metadata to be on the medium too, which is
+    // more than the flush `O_DSYNC` above is accepted for. Refusing them says so;
+    // accepting them would hand back a descriptor that quietly did less than asked.
+    const REFUSED: [(u64, &str); 7] = [
         (O_EXCL, "O_EXCL"),
+        (O_NOCTTY, "O_NOCTTY"),
+        (O_ASYNC, "O_ASYNC"),
         (O_DIRECT, "O_DIRECT"),
-        (0x20_0000, "O_PATH"),
+        (O_SYNC, "O_SYNC"),
+        (O_PATH, "O_PATH"),
+        (O_TMPFILE, "O_TMPFILE"),
     ];
     let refused = flags & !supported;
     if refused != 0 {
@@ -3766,8 +3769,7 @@ fn socketpair(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
 /// nothing is inherited across an `exec` here, and every read that would block
 /// answers `EAGAIN` anyway, which is what non-blocking means.
 fn pipe2(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
-    const O_CLOEXEC: u64 = 0x8_0000;
-    const O_NONBLOCK: u64 = 0x800;
+    use crate::abi::open::{O_CLOEXEC, O_NONBLOCK};
     let (array, flags) = (arguments[0], arguments[1]);
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return negated(EINVAL);
