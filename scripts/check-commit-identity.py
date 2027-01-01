@@ -106,7 +106,11 @@ def git(repo: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def resolves(repo: str, ref: str) -> bool:
-    return git(repo, "rev-parse", "--verify", "--quiet", ref).returncode == 0
+    # `^{commit}` is load-bearing: without it `git rev-parse --verify` answers
+    # success for any well-formed 40-hex name, whether or not the object is in
+    # this clone. A base that is not here then passes this test and the check
+    # dies later on an invalid revision range instead of falling back.
+    return git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0
 
 
 def is_shallow(repo: str) -> bool:
@@ -124,8 +128,13 @@ def default_branch(repo: str) -> str | None:
 
 def pick_base(repo: str) -> str | None:
     explicit = os.environ.get("COMMIT_IDENTITY_BASE")
-    if explicit:
-        return explicit if resolves(repo, explicit) else None
+    if explicit and resolves(repo, explicit):
+        return explicit
+    # An explicit base that does not resolve is not the end of the search: a
+    # force-push removes the commit `github.event.before` names from the clone,
+    # so the base this push was compared against is gone while the default
+    # branch is still there. Falling through to it is what keeps the check
+    # looking at something real instead of refusing on its own force-push.
     base_ref = os.environ.get("GITHUB_BASE_REF")
     if base_ref and resolves(repo, f"origin/{base_ref}"):
         return f"origin/{base_ref}"
