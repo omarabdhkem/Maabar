@@ -1,43 +1,73 @@
-# State, 30 December 2026, 18:10 EET
+# State, 1 January 2027, 10:20 EET
 
-Where the repository is, what closed, and what is open. Read this section before the rest: the
-document below it is the history of one night and several of its sections are superseded - the ones
-that say the image does not print, that there is no `qemu-aarch64` here, that `openat` is `ENOENT`
-for every path, and that the third gate line is read by hand. Each of those is now false, and the
-section that says otherwise is kept for its evidence rather than its conclusion.
+Where the repository is, what runs, and what stops. **Everything below this section is dated
+history** - the 30 December block, then the 28 December one - and several of their conclusions are
+superseded. They are kept for their evidence, not their conclusions. Where this section and one of
+them disagree, this section is what the tree does.
 
 ## Where the work is
 
-`main` is still `2cf1b27`. Everything since is on the branch `kernel-gate-prot-none`: the branch that
-was `map-interior-entries` at `880d926`, with a night and a day of slices on top of it. Nothing is
-merged or tagged. The branch reaches the remote as a bundle its owner pushes, so the remote can be
-behind the local branch; the local branch is the record and the remote is the backup.
+`main` is `2175a29`. The branch `kernel-gate-prot-none` is merged: PR #4 landed it at `724c6e7`,
+and the class-241 slices land on top of it. The engine pin is `967b8f3` (short form in
+`Cargo.toml`), and every run stamps `engine=967b8f3b6e4f` on its summary line.
 
-The slices, in the order they landed:
+Measured at `f7576b4`, with the real image present:
 
-- the third gate line as a test, `the_record_is_what_a_kernel_still_does`: it runs the kernel
-  implementation the ground truth names and compares what it does with what the record claims. The
-  ground truth carries the image's SHA-256 and the kernel's own `--version` line, and both are
-  checked;
-- `PROT_NONE` enforced: the page is taken out of the engine's memory, which is the only way to make
-  an access fault at the guest's own address, and its bytes are kept so a page protected and
-  protected back still holds what the guest wrote;
-- the file model (`docs/MILESTONE-11.md`), pipes (`docs/MILESTONE-12.md`), and the directory listing
-  made live rather than a snapshot;
-- refusals that name themselves in a stop, and a test that a call is not both answered and refused;
-- `scripts/test-census.sh`: the tree's test names against `crates/maabar-tests/census.txt`, so a
-  test that disappears is two visible lines in a diff rather than a suite that is quietly smaller.
-  It fails first when cargo lists nothing, because that arrived as 143 deletions once;
-- execve, steps 1 to 3 of `docs/MILESTONE-13.md`: one image per function with a process that
-  outlives it, the outer loop over images, and `Answer::Exec` with the ELF and root policy;
-- fork and wait (`docs/MILESTONE-14.md`): a process that outlives its image, and `wait4` taking the
-  status away, with a second wait for the same pid answering `ECHILD`;
-- directories (`docs/MILESTONE-15.md`): a listing that is live with a position a guest can seek to,
-  `.` and `..` first with a type for every entry, and `chdir` with relative paths.
+```
+cargo clippy --workspace --all-targets -- -D warnings   clean
+cargo test --workspace                                 221 passed, 0 failed
+cargo test --workspace --release                        221 passed, 0 failed
+```
 
-171 tests at `01bcb61`, the head these numbers were measured on, `cargo fmt --all --check` clean,
-`cargo clippy --workspace --all-targets -- -D warnings` clean, with the real image present.
-`scripts/test-census.sh` prints `171 test(s), all in the census`.
+Those are the numbers as measured at `f7576b4`, by the author of this section. They are not
+re-measured at `2175a29`, which is main as of this commit: the only change to what the tests run
+between the two heads is `[profile.release] overflow-checks = true`, which is the next paragraph.
+
+Both profiles, because `overflow-checks = true` is on in the release profile now: a release-only
+gate cannot see an arithmetic overflow that panics in debug, and one slice reported 650 passing
+tests on a release-only run while three panicked in debug.
+
+**The gate is not self-contained in a fresh clone.** The guest fixtures are generated, not
+committed, so a clone that has never run `scripts/build-guest.sh` fails
+`a_discovery_in_a_forked_child_leaves_the_parent_its_own_run` on a missing `guest/bin/fork_child.elf`
+and looks like a regression. Run the script first - it builds 58 fixtures and needs
+`rustup target add aarch64-unknown-none` - and then the numbers above are the numbers.
+
+## What runs, and what stops
+
+The image is busybox for AArch64, sha256
+`61781806ad3650b0b9d2b3fc6971e2bffdca967af1a95375abd0578bafff14fb`.
+
+Runs to its own exit, at `f7576b4`:
+
+```
+busybox sh -c 'echo hi'
+summary exit=0 engine=967b8f3b6e4f fault_address=none steps=23570 translations=98 entries=37 syscalls=32 out_bytes=3 err_bytes=0
+```
+
+and prints `hi`. `echo hi` exits 0, `true` 0, `false` 1, `pwd` 0 with `/`, `uname` 0.
+
+Stops in the engine:
+
+```
+busybox ls --root /
+summary exit=none engine=967b8f3b6e4f fault=Refused word=0x3c820460 guest=0x400b30 symbol=0x400a40 steps=7241 translations=20 entries=21 syscalls=20 out_bytes=0 err_bytes=0
+```
+
+Twenty supervisor calls are answered before the refusal, including the directory descriptor, and
+the process exits 1. The word is a 128-bit vector load or store row.
+
+## The census
+
+`maabar-census` over the same image at this head: **216 of 224 refused words, in 40 classes covering
+48 in all**. The count is over function bodies, so it is smaller than a sweep of every executable
+section, and it moves when the walk's own splitting rules move: bounding each body to the section
+containing its start took it from 647 words in 118 classes to this, because 552 bodies had been
+starting in `.rodata` where a pointer seed pointed.
+
+`BUSYBOX_BODIES` in `crates/maabar-tests/tests/bodies_without_symbols.rs` is **39,507**. It moves
+when the engine's decode set changes, when the walk's splitting rules change, and not when the image
+changes - the test is pinned to one image by sha256.
 
 ## A socket reaches whatever the host can reach
 
