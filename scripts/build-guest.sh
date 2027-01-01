@@ -13,11 +13,13 @@ mkdir -p "$out"
 # binary. The whole set is about a hundred seconds to build, which every test
 # binary that touches a fixture pays on its first use - and a suite that rebuilds
 # thirteen unchanged images to run one test is measuring the build, not the engine.
-# The cache key is the source, this script and the compiler. A toolchain that
-# changes can change what a fixture's source produces - a codegen difference is
-# exactly the kind of thing a stale binary would hide - so a different `rustc`
-# throws the whole set away. Nothing else is an input: a fixture is one file with
-# no includes, and its link flags are in this script.
+# The cache key is the source, the shared header, this script and the compiler. A
+# toolchain that changes can change what a fixture's source produces - a codegen
+# difference is exactly the kind of thing a stale binary would hide - so a different
+# `rustc` throws the whole set away. A fixture is one file plus `guest/abi.rs`, the
+# header that holds the guest's open-flag numbers, so a change to the header rebuilds
+# every fixture rather than leaving the ones that include it at the old numbers; its
+# link flags are in this script.
 version=$(rustc --version 2>/dev/null || echo "no rustc")
 stamp="$out/.rustc-version"
 if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$version" ]; then
@@ -28,6 +30,7 @@ fi
 stale() {
     [ -f "$out/$1.elf" ] || return 0
     [ "$out/$1.elf" -nt "guest/$1.rs" ] || return 0
+    [ "$out/$1.elf" -nt "guest/abi.rs" ] || return 0
     [ "$out/$1.elf" -nt "$0" ] || return 0
     return 1
 }

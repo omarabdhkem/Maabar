@@ -1,6 +1,6 @@
 //! Guest fixture: open a file, then run another program.
 //!
-//! `openat(AT_FDCWD, "/hello.txt", 0x80000, 0)` and then `execve("/second", ...)`. The
+//! `openat(AT_FDCWD, "/hello.txt", O_CLOEXEC, 0)` and then `execve("/second", ...)`. The
 //! flags are O_CLOEXEC: the descriptor must not survive, so the second image either
 //! finds descriptor 3 open or finds it closed, and it says which by its exit status.
 //!
@@ -11,6 +11,14 @@
 
 use core::arch::global_asm;
 
+// The guest's open flags, from the fixture tree's one header. A fixture that names
+// a flag by its number is describing the machine that built it, not the machine it
+// is for.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -20,7 +28,7 @@ global_asm!(
     "  mov x0, #-100",
     "  adrp x1, path",
     "  add x1, x1, :lo12:path",
-    "  mov x2, #0x80000",
+    "  mov x2, #{ocloexec}",
     "  mov x3, #0",
     "  mov x8, #56",
     "  svc #0",
@@ -55,6 +63,7 @@ global_asm!(
     ".quad 0",
     "envp:",
     ".quad 0",
+    ocloexec = const abi::O_CLOEXEC,
 );
 
 #[panic_handler]

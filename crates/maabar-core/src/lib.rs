@@ -11,6 +11,7 @@
 //! which bodies make up a unit, where they live, and what to do when the engine
 //! refuses one.
 
+pub mod abi;
 pub mod discover;
 mod elf;
 pub mod error;

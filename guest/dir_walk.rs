@@ -15,6 +15,14 @@
 
 use core::arch::global_asm;
 
+// The guest's open flags, from the fixture tree's one header. A fixture that names
+// a flag by its number is describing the machine that built it, not the machine it
+// is for.
+#[allow(dead_code)]
+mod abi {
+    include!("abi.rs");
+}
+
 global_asm!(
     ".text",
     ".p2align 2",
@@ -25,7 +33,7 @@ global_asm!(
     "  mov x0, #-100",
     "  adrp x1, path",
     "  add x1, x1, :lo12:path",
-    "  mov x2, #0x10000",
+    "  mov x2, #{odirectory}",
     "  mov x3, #0",
     "  mov x8, #56",
     "  svc #0",
@@ -103,6 +111,7 @@ global_asm!(
     ".p2align 3",
     "buffer:",
     ".zero 512",
+    odirectory = const abi::O_DIRECTORY,
 );
 
 #[panic_handler]
