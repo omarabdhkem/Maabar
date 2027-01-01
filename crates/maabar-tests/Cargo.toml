@@ -14,4 +14,4 @@ translation-core.workspace = true
 # The third gate line names the image its numbers belong to by hash, so a
 # rebuilt image is reported as a different image rather than as a run that
 # changed its mind.
-sha2 = "0.10"
+sha2 = "0.11"
