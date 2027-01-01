@@ -51,6 +51,10 @@ step "tests"
 cargo test --workspace --locked
 
 if [ "$fast" -eq 0 ]; then
+    # The release profile carries overflow-checks = true on purpose, set in the
+    # workspace Cargo.toml. Do not turn it off for speed: a release run that
+    # cannot panic the way debug does is a green run that measured less than it
+    # claims.
     step "tests, release profile"
     cargo test --workspace --locked --release
 fi
