@@ -1664,14 +1664,15 @@ fn openat(
     /// The longest path this emulator will read, so a guest pointer that runs off
     /// the end of a mapping stops here rather than walking memory.
     const PATH_LIMIT: usize = 4096;
-    /// `O_ACCMODE`: the two bits that name read, write or both.
-    const O_ACCMODE: u64 = 3;
-    const O_CREAT: u64 = 0x40;
-    const O_TRUNC: u64 = 0x200;
-    const O_APPEND: u64 = 0x400;
-    const O_DIRECTORY: u64 = 0x1_0000;
-    const O_NOFOLLOW: u64 = 0x2_0000;
-    const O_CLOEXEC: u64 = 0x8_0000;
+    // The flag numbers are the guest's, from `crate::abi::open`, and they are not
+    // the x86 ones this table carried first. The table here is not the numbers: it
+    // is which of the guest's flags this emulator acts on, which it accepts and
+    // ignores and why, and which it refuses by name.
+    use crate::abi::open::{
+        O_ACCMODE, O_APPEND, O_ASYNC, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL,
+        O_LARGEFILE, O_NOATIME, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_SYNC, O_TMPFILE,
+        O_TRUNC,
+    };
     let (dirfd, path, flags) = (arguments[0], arguments[1], arguments[2]);
     let mut bytes = Vec::new();
     for offset in 0..PATH_LIMIT {
@@ -1713,13 +1714,68 @@ fn openat(
         }
         return Ok(descriptor);
     }
-    let supported = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    if flags & !supported != 0 {
+    // The flags that change what this emulator must *do*. The rest of the
+    // vocabulary is accepted and ignored because the kernel semantics behind them
+    // are already what a guest gets here: `O_NONBLOCK` on a regular file or a
+    // directory never blocks, `O_LARGEFILE` is a no-op on a 64-bit ABI,
+    // `O_NOATIME` asks about an access time this loader does not track, and
+    // `O_DSYNC` asks for a flush the host file already has. `O_DIRECT`, `O_EXCL`
+    // and `O_PATH` are not accepted: each changes what a descriptor means or what
+    // the open does, and answering one without implementing it would hand back a
+    // descriptor that lies.
+    let supported = O_ACCMODE
+        | O_CREAT
+        | O_TRUNC
+        | O_APPEND
+        | O_NONBLOCK
+        | O_DSYNC
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_LARGEFILE
+        | O_NOATIME
+        | O_CLOEXEC;
+    // The bits this emulator refuses on purpose, with the names it knows them by.
+    // The table is the comparison and the message at once, so the bit a branch
+    // tests and the bit an error text prints cannot drift apart - and a constant
+    // that documents the guest's ABI without being compared against anything is
+    // exactly how the host's numbers survived in this function for as long as they
+    // did. Every flag in the guest's set is either above or here, so no bit a guest
+    // can name comes back as a bare hexadecimal number.
+    //
+    // Four change what the open does and are refused rather than approximated:
+    // `O_EXCL` asks that a create not reuse an existing file, `O_TMPFILE` asks for
+    // an unnamed file, `O_PATH` for a descriptor that only resolves a name, and
+    // `O_DIRECT` for I/O that skips the cache. Three ask for semantics this model
+    // does not have: `O_NOCTTY` because there is no controlling terminal to decline,
+    // `O_ASYNC` because nothing here sends a signal when a descriptor is ready, and
+    // `O_SYNC` because it asks for the metadata to be on the medium too, which is
+    // more than the flush `O_DSYNC` above is accepted for. Refusing them says so;
+    // accepting them would hand back a descriptor that quietly did less than asked.
+    const REFUSED: [(u64, &str); 7] = [
+        (O_EXCL, "O_EXCL"),
+        (O_NOCTTY, "O_NOCTTY"),
+        (O_ASYNC, "O_ASYNC"),
+        (O_DIRECT, "O_DIRECT"),
+        (O_SYNC, "O_SYNC"),
+        (O_PATH, "O_PATH"),
+        (O_TMPFILE, "O_TMPFILE"),
+    ];
+    let refused = flags & !supported;
+    if refused != 0 {
+        let named: Vec<&str> = REFUSED
+            .iter()
+            .filter(|(bit, _)| refused & bit != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        let what = if named.is_empty() {
+            format!("0x{refused:x}")
+        } else {
+            format!("0x{refused:x} ({})", named.join(", "))
+        };
         return Err(Unanswered {
             number: 56,
             detail: Some(format!(
-                "openat refused for the path `{shown}`: the flags 0x{:x} name an open mode this emulator does not implement",
-                flags & !supported
+                "openat refused for the path `{shown}`: the flags {what} name an open mode this emulator does not implement"
             )),
         });
     }
@@ -2021,6 +2077,10 @@ fn errno_of(error: &std::io::Error) -> u64 {
         ErrorKind::PermissionDenied => EACCES,
         ErrorKind::AlreadyExists => EEXIST,
         ErrorKind::IsADirectory => EISDIR,
+        // `O_DIRECTORY` on something that is not one: `read_dir` answers this
+        // kind, and mapping it to `EIO` would tell the guest the filesystem was
+        // broken rather than that it asked the wrong question.
+        ErrorKind::NotADirectory => ENOTDIR,
         ErrorKind::InvalidInput => EINVAL,
         _ => EIO,
     };
@@ -3709,8 +3769,7 @@ fn socketpair(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Proc
 /// nothing is inherited across an `exec` here, and every read that would block
 /// answers `EAGAIN` anyway, which is what non-blocking means.
 fn pipe2(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
-    const O_CLOEXEC: u64 = 0x8_0000;
-    const O_NONBLOCK: u64 = 0x800;
+    use crate::abi::open::{O_CLOEXEC, O_NONBLOCK};
     let (array, flags) = (arguments[0], arguments[1]);
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return negated(EINVAL);
@@ -4382,6 +4441,11 @@ fn guest_bytes(memory: &GuestMemory, address: u64, count: u64) -> Option<&[u8]> 
 
 #[cfg(test)]
 mod tests {
+    /// `O_DIRECTORY` in the guest's ABI: `0x4000`, not the host's `0x10000`.
+    /// Three tests in this file carried the host's number, which is how the table
+    /// came to be read that way in the first place.
+    const O_DIRECTORY_OF_THE_GUEST_ABI: u64 = 0x4000;
+
     use super::*;
 
     /// A memory with one region at `0x1000`, and a process whose image ends at
@@ -4529,7 +4593,7 @@ mod tests {
         let (mut memory, mut process) = with_paths(&root, &["/"]);
         let opened = answer(
             56,
-            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &[AT_FDCWD, 0x1000, O_DIRECTORY_OF_THE_GUEST_ABI, 0, 0, 0],
             &mut memory,
             &mut process,
         )
@@ -4681,7 +4745,7 @@ mod tests {
         // openat(AT_FDCWD, "/", O_DIRECTORY, 0)
         let opened = answer(
             56,
-            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &[AT_FDCWD, 0x1000, O_DIRECTORY_OF_THE_GUEST_ABI, 0, 0, 0],
             &mut memory,
             &mut process,
         )
@@ -5065,6 +5129,76 @@ mod tests {
         openat(&[(-100i64) as u64, 0x1000, flags, 0, 0, 0], memory, process)
     }
 
+    /// The flag numbers are the guest's ABI, and `O_DIRECTORY` is the one that
+    /// proves it.
+    ///
+    /// `busybox ls /` asks for `O_DIRECTORY|O_NONBLOCK`, which is `0x4800` on an
+    /// AArch64 kernel. The table carried the x86 numbers first, where `0x4000` is
+    /// nothing, `O_DIRECTORY` is `0x10000` (`O_DIRECT` here) and `O_NONBLOCK` is
+    /// missing - so the guest was told it had named an unimplemented open mode and
+    /// `ls` never reached the directory it asked for. A per-value fix would have
+    /// made `0x4800` work and left the next combination to fail the same way,
+    /// which is why the vocabulary is the whole ABI's.
+    #[test]
+    fn the_open_flags_are_the_guest_abis_and_o_directory_means_a_directory() {
+        let (mut memory, mut process, _directory) = rooted();
+        // O_DIRECTORY | O_NONBLOCK, the pair `ls` sends.
+        let descriptor = open(&mut memory, &mut process, "/", 0x4000 | 0x800)
+            .expect("openat(/, O_DIRECTORY|O_NONBLOCK) is answered");
+        assert!(
+            descriptor >= 3,
+            "a descriptor above the three standard ones"
+        );
+        // The descriptor is a listing rather than a file: getdents64 reads names
+        // out of it, which is what says the guest was handed the thing it asked
+        // for and not a descriptor that merely opened.
+        let read = answer(
+            61,
+            &[descriptor, 0x1100, 512, 0, 0, 0],
+            &mut memory,
+            &mut process,
+        );
+        let Ok(Answer::Return(count)) = read else {
+            panic!("getdents64 on the directory descriptor: {read:?}");
+        };
+        assert!(count > 0, "the listing has entries, not an empty read");
+        let mut names = Vec::new();
+        for offset in 0..count {
+            let byte = memory
+                .read_width(0x1100 + offset, 1)
+                .expect("the listing is in guest memory") as u8;
+            if byte.is_ascii_graphic() {
+                names.push(byte as char);
+            }
+        }
+        let names: String = names.into_iter().collect();
+        assert!(
+            names.contains("data.txt"),
+            "the listing names the file in the root: {names}"
+        );
+
+        // The same flag on a file is `ENOTDIR`, not `EIO`: the guest asked the
+        // wrong question and the answer has to say so.
+        assert_eq!(
+            open(&mut memory, &mut process, "/data.txt", 0x4000),
+            Ok(negated(ENOTDIR)),
+            "O_DIRECTORY on a regular file"
+        );
+
+        // A flag that changes what the open does, and is not implemented, is still
+        // refused by name rather than accepted and ignored.
+        let refused = open(&mut memory, &mut process, "/data.txt", 0x20_0000)
+            .expect_err("O_PATH is not implemented");
+        assert_eq!(refused.number, 56);
+        assert!(
+            refused
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("0x200000") && detail.contains("O_PATH")),
+            "the refusal names the bit and the flag: {refused:?}"
+        );
+    }
+
     #[test]
     fn a_path_cannot_walk_out_of_the_root_and_dot_dot_stops_at_it() {
         let (mut memory, mut process, directory) = rooted();
@@ -5293,7 +5427,7 @@ mod tests {
         path.push(0);
         assert!(write_guest(&mut memory, 0x1000, &path));
         let descriptor = openat(
-            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &[AT_FDCWD, 0x1000, O_DIRECTORY_OF_THE_GUEST_ABI, 0, 0, 0],
             &memory,
             &mut process,
         )
@@ -5749,8 +5883,16 @@ mod tests {
     /// other thread, so the count is the only thing moving.
     #[test]
     fn a_socket_open_when_the_process_ends_leaves_no_host_descriptor_behind() {
+        // The assertion is on the descriptor this run's socket got, not on how many
+        // the process holds. Counting `/proc/self/fd` before and after compares this
+        // test's run against every other test in the binary: `cargo test` runs them
+        // on threads, so a socket another test holds across this window moved the
+        // number and failed a branch that changed a markdown file. A count is what a
+        // leak moves, and it is also what a neighbour moves, so the count is the
+        // evidence printed beside a failure and the descriptor is the verdict.
         let count = || std::fs::read_dir("/proc/self/fd").map(|entries| entries.count());
         let before = count().expect("this host has /proc");
+        let listener_fd;
         {
             let (mut memory, mut process) = page();
             // This test reaches the host, so it says so: the default is deny.
@@ -5769,16 +5911,32 @@ mod tests {
                 Ok(Answer::Return(0)),
                 "the socket is bound, so a host handle exists"
             );
+            // The number the host gave the listener, read out of the process that
+            // owns it: this is the descriptor that has to be gone afterwards.
+            listener_fd = {
+                let objects = process.objects.borrow();
+                objects
+                    .sockets
+                    .iter()
+                    .flatten()
+                    .find_map(|socket| match &socket.kind {
+                        SocketKind::Host(HostStream::Listener(listener)) => {
+                            Some(std::os::fd::AsRawFd::as_raw_fd(listener))
+                        }
+                        _ => None,
+                    })
+                    .expect("the bound listener is a host socket")
+            };
             assert!(
-                count().expect("this host has /proc") > before,
-                "the bound listener is a descriptor the host holds"
+                std::path::Path::new(&format!("/proc/self/fd/{listener_fd}")).exists(),
+                "descriptor {listener_fd} is open while the process that bound it is alive"
             );
             // The guest never closes it: the process simply ends here.
         }
         let after = count().expect("this host has /proc");
-        assert_eq!(
-            after, before,
-            "the host descriptor count was {before} before the run and {after} after it: a handle outlived the process"
+        assert!(
+            !std::path::Path::new(&format!("/proc/self/fd/{listener_fd}")).exists(),
+            "host descriptor {listener_fd}, the listener this run bound, is still open after the process ended: {before} descriptors before the run and {after} after it"
         );
     }
 
