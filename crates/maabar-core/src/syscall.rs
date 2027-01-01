@@ -4496,6 +4496,12 @@ mod tests {
     const O_DIRECTORY_OF_THE_GUEST_ABI: u64 = 0x4000;
 
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Which fixture directory this is within the process. One per `rooted()`
+    /// call, because the tests are parallel threads of one binary and a root
+    /// keyed only by the process id is one root for all of them at once.
+    static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
 
     /// A memory with one region at `0x1000`, and a process whose image ends at
     /// `0x2000` so the heap starts at `0x2000`.
@@ -5154,13 +5160,50 @@ mod tests {
 
     /// A process whose guest paths resolve under a directory of its own, with
     /// `data.txt` in it.
+    ///
+    /// One directory per call, not one per process. These tests are threads of
+    /// one binary and cargo runs them in parallel, so a root keyed only by the
+    /// process id was one root for every test at once: one test's fixture write
+    /// was another test's truncated or grown `data.txt`, and `std::fs::write`
+    /// truncates before it writes, so a read landing in that window sees an
+    /// empty file.
+    ///
+    /// Measured on the tree before this, guest fixtures built, one core.
+    /// `a_file_is_read_written_seeked_and_reported_through_its_descriptor` and
+    /// `a_directory_listing_is_refused_on_a_file_and_a_directory_can_be_made`,
+    /// run as the only two tests at `--test-threads=2`, failed **15 runs in 20**:
+    /// the listing test found eight bytes in a file it had opened as six. The
+    /// whole binary at `--test-threads=9` failed 5 runs in 30, where the read
+    /// test saw `"abcdef"` in place of `"abcdefab"`, six zero bytes and `ab`,
+    /// and - in CI, on both renovate branches - `Ok(Return(0))` where
+    /// `Ok(Return(3))` was owed. After this change: 0 in 20 and 0 in 10.
     fn rooted() -> (GuestMemory, Process, std::path::PathBuf) {
         let (memory, mut process) = page();
-        let directory = std::env::temp_dir().join(format!("maabar-unit-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!(
+            "maabar-unit-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&directory).expect("create the root");
         std::fs::write(directory.join("data.txt"), b"abcdef").expect("write the file");
         process.set_root(Some(directory.clone()));
         (memory, process, directory)
+    }
+
+    /// The property the fixture above rests on, and the one that was false: two
+    /// roots are two directories, so a write in one is not a file another test
+    /// reads.
+    #[test]
+    fn every_fixture_root_is_a_directory_of_its_own() {
+        let (_memory, _process, first) = rooted();
+        let (_memory, _process, second) = rooted();
+        assert_ne!(first, second, "two fixtures, one directory");
+        std::fs::write(second.join("data.txt"), b"changed").expect("write the second");
+        assert_eq!(
+            std::fs::read(first.join("data.txt")).expect("read the first"),
+            b"abcdef",
+            "a write to the second fixture reached the first fixture's file"
+        );
     }
 
     /// Open a path in the rooted process, answering with the descriptor.
