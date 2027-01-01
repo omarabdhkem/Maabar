@@ -406,3 +406,30 @@ fn a_file_written_after_the_directory_was_opened_appears_in_its_listing() {
         "and the file is listed again"
     );
 }
+
+#[test]
+fn a_failing_syscall_carries_its_errno_into_the_bytes_and_the_status() {
+    // The chain this proves, in one run: `openat` of a path that is not there
+    // answers `-ENOENT`; the guest compares the answer and branches on it; the
+    // bytes on descriptor 2 and the exit status both come from that branch. A
+    // guest that only checked "the call failed" would pass on any error, and a
+    // getter that answered a default would pass on none - so the message is
+    // asserted as bytes and the status as a number that only one branch produces.
+    let directory = root("open-missing", "present.txt", b"here\n");
+    let image = Image::parse(&guest("open_missing")).expect("parse");
+    let run = run_image_with_root(&image, None, [0; 6], Some(&directory))
+        .expect("the run reaches its own exit");
+    assert_eq!(
+        run.exit,
+        Some(3),
+        "the open answered ENOENT and the guest took that branch"
+    );
+    assert_eq!(
+        run.stderr, b"enoent\n",
+        "the message is the branch's own, not a fixed string the fixture always writes"
+    );
+    assert!(
+        run.stdout.is_empty(),
+        "a failed open wrote nothing to standard output"
+    );
+}
