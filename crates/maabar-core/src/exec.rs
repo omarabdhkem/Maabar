@@ -245,6 +245,15 @@ pub struct Run {
     /// range can only be the second: a branch to an address outside every region is
     /// the call-target fault, which is a different code.
     pub chain_exit: Option<u64>,
+    /// The step ceiling this run was given, if any.
+    ///
+    /// A run that stops here did not finish: it ran out of the budget the caller
+    /// set, which is a diagnostic stop and not an answer about the guest. It is a
+    /// separate field from `exit` and `fault` for exactly that reason - a run the
+    /// ceiling ended must never read as a run that completed.
+    pub step_ceiling: Option<usize>,
+    /// Whether the ceiling is what ended this run.
+    pub ceiling_reached: bool,
     /// The exception instruction the run stopped on, when it stopped on one.
     pub exception: Option<Exception>,
     /// The status a guest asked for with `exit` or `exit_group`.
@@ -537,6 +546,74 @@ pub fn run_image_watching_with_argv(
     permissions: syscall::Permissions,
     argv: &[Vec<u8>],
 ) -> Result<Run, MaabarError> {
+    run_image_watching_with_argv_and_ceiling(
+        image,
+        entry_symbol,
+        arguments,
+        slots,
+        trace,
+        peeks,
+        watched_register,
+        diverge,
+        root,
+        permissions,
+        argv,
+        None,
+    )
+}
+
+/// The same run, with a step ceiling.
+///
+/// The ceiling is the emulator's own budget: the engine gives each block entry an
+/// allowance, so a guest that keeps entering blocks can run for ever without ever
+/// exhausting it. A run that reaches the ceiling stops with [`Run::ceiling_reached`]
+/// set, which is a diagnostic stop and not a finished run - a guest loop shows in
+/// the last trace entries before the stop, which is the only way to see a run that
+/// would otherwise never end.
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_with_step_ceiling(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+    root: Option<&std::path::Path>,
+    permissions: syscall::Permissions,
+    argv: &[Vec<u8>],
+    ceiling: usize,
+) -> Result<Run, MaabarError> {
+    run_image_watching_with_argv_and_ceiling(
+        image,
+        entry_symbol,
+        arguments,
+        slots,
+        trace,
+        peeks,
+        None,
+        false,
+        root,
+        permissions,
+        argv,
+        Some(ceiling),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_image_watching_with_argv_and_ceiling(
+    image: &Image,
+    entry_symbol: Option<&str>,
+    arguments: [u64; 6],
+    slots: &[(u64, u64)],
+    trace: Option<usize>,
+    peeks: &[u64],
+    watched_register: Option<u8>,
+    diverge: bool,
+    root: Option<&std::path::Path>,
+    permissions: syscall::Permissions,
+    argv: &[Vec<u8>],
+    ceiling: Option<usize>,
+) -> Result<Run, MaabarError> {
     let mut process = syscall::Process::new(0, 0);
     process.set_root(root.map(std::path::Path::to_path_buf));
     process.set_permissions(permissions);
@@ -560,6 +637,7 @@ pub fn run_image_watching_with_argv(
             diverge,
             &mut process,
             exec_request.as_ref(),
+            ceiling,
         )? {
             Step::Ended(run) => {
                 return Ok(match so_far {
@@ -612,6 +690,7 @@ fn run_one_image(
     diverge: bool,
     process: &mut syscall::Process,
     exec: Option<&ExecRequest>,
+    ceiling: Option<usize>,
 ) -> Result<Step, MaabarError> {
     let mut bodies = image.function_bodies()?;
     if bodies.is_empty() {
@@ -694,6 +773,7 @@ fn run_one_image(
         trace,
         watched_register,
         trace.is_some(),
+        ceiling,
     )
 }
 
@@ -829,6 +909,7 @@ fn run_loop(
     trace: Option<usize>,
     watched_register: Option<u8>,
     traced: bool,
+    ceiling: Option<usize>,
 ) -> Result<Step, MaabarError> {
     // The engine's context names the address it was entered at, and `pc` is private
     // so every construction says which case it is: this one enters the block itself,
@@ -838,7 +919,13 @@ fn run_loop(
     context.sp = sp;
     context.flags = flags;
     context.memory = space.memory_mut();
-    context.steps = MAX_EXECUTION_STEPS as u64;
+    // The ceiling caps what this entry is allowed, so a guest that would
+    // run for ever returns to this loop at the ceiling rather than a million
+    // steps later. Without this the ceiling could only be checked between
+    // entries, and one entry is allowed a million steps.
+    context.steps = ceiling.map_or(MAX_EXECUTION_STEPS as u64, |limit| {
+        (limit as u64).min(MAX_EXECUTION_STEPS as u64)
+    });
     context.thread_pointer = thread_pointer;
     // Where the next entry happens: the image's entry point, then the
     // instruction after each supervisor call the emulator answers with a value.
@@ -853,6 +940,7 @@ fn run_loop(
     let mut exception = None;
     let mut exec_request = None;
     let mut guest_fault = None;
+    let mut stopped_by_ceiling = false;
     let mut chain_exit = None;
     // The addresses this run has discovered a body at. It lives with the loop's other
     // state because the invariant is about the run: an address is discovered once, and a
@@ -895,6 +983,15 @@ fn run_loop(
         // Each entry is handed the whole allowance, so what this one used is the
         // difference between the allowance and what came back.
         steps += (MAX_EXECUTION_STEPS as u64).saturating_sub(context.steps) as usize;
+        // The ceiling is the emulator's own budget, not the engine's: the engine
+        // allows each entry a block's worth of steps, so a guest that keeps entering
+        // blocks can run for ever without ever exhausting it. A run that reaches the
+        // ceiling stops here, with `ceiling_reached` set, and the trace it carries is
+        // the last entries before the stop rather than a run that finished.
+        if ceiling.is_some_and(|limit| steps >= limit) {
+            stopped_by_ceiling = true;
+            break Fault::None;
+        }
         let fault = Fault::from_code(context.fault);
         match fault {
             Fault::SupervisorCall => {
@@ -1068,6 +1165,7 @@ fn run_loop(
                             trace,
                             watched_register,
                             traced,
+                            ceiling,
                         )?;
                         // A child that execs runs the new image the way the top of a
                         // run does, on its own process, until it exits.
@@ -1088,6 +1186,7 @@ fn run_loop(
                                         diverge,
                                         &mut child_process,
                                         Some(&request),
+                                        ceiling,
                                     )?;
                                 }
                             }
@@ -1409,7 +1508,13 @@ fn run_loop(
         context.sp = sp;
         context.flags = flags;
         context.memory = &mut memory;
-        context.steps = MAX_EXECUTION_STEPS as u64;
+        // The ceiling caps what this entry is allowed, so a guest that would
+        // run for ever returns to this loop at the ceiling rather than a million
+        // steps later. Without this the ceiling could only be checked between
+        // entries, and one entry is allowed a million steps.
+        context.steps = ceiling.map_or(MAX_EXECUTION_STEPS as u64, |limit| {
+            (limit.saturating_sub(steps) as u64).min(MAX_EXECUTION_STEPS as u64)
+        });
         let next = step.call(address, &mut context);
         let next = match next {
             Ok(value) => format!("0x{value:x}"),
@@ -1449,6 +1554,8 @@ fn run_loop(
         fault,
         guest_fault,
         chain_exit,
+        step_ceiling: ceiling,
+        ceiling_reached: stopped_by_ceiling,
         exception,
         exit,
         stdout: std::mem::take(&mut process.io.out),

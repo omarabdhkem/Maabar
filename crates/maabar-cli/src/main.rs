@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use maabar_core::{
     AddressSpace, Fault, Image, MaabarError, Permissions, RegionKind, interpret_image,
-    run_image_watching_with_argv,
+    run_image_watching_with_argv, run_image_with_step_ceiling,
 };
 
 const USAGE: &str = "\
@@ -73,6 +73,12 @@ fn main() -> ExitCode {
     let mut pending: Vec<Argument> = Vec::new();
     let mut slot_names: Vec<(String, String)> = Vec::new();
     let mut root: Option<std::path::PathBuf> = None;
+    // A ceiling on the steps a run may take, off unless asked for. It is not on by
+    // default because a legitimate run's length is not something this command can
+    // bound: busybox starting up is millions of steps and a program that reads a big
+    // file is more. A ceiling that guessed would truncate a real run and report it as
+    // a stop, which is the failure this option exists to avoid.
+    let mut max_steps: Option<usize> = None;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--entry" => match arguments.next() {
@@ -139,6 +145,13 @@ fn main() -> ExitCode {
             "--layout" => layout = true,
             "--stats" => stats = true,
             "--guest-output" => guest_output = true,
+            "--max-steps" => match arguments.next() {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(steps) if steps > 0 => max_steps = Some(steps),
+                    _ => return fail(&format!("`{value}` is not a positive number of steps")),
+                },
+                None => return fail("--max-steps needs a number of steps"),
+            },
             "--arg-string" => match arguments.next() {
                 Some(value) => guest_argv.push(value.into_bytes()),
                 None => {
@@ -229,23 +242,39 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let run = match run_image_watching_with_argv(
-        &image,
-        entry.as_deref(),
-        registers,
-        &slots,
-        trace,
-        &peeks,
-        watch,
-        diverge,
-        root.as_deref(),
-        if network {
-            Permissions::network()
-        } else {
-            Permissions::none()
-        },
-        &guest_argv,
-    ) {
+    let permissions = if network {
+        Permissions::network()
+    } else {
+        Permissions::none()
+    };
+    let outcome = match max_steps {
+        Some(ceiling) => run_image_with_step_ceiling(
+            &image,
+            entry.as_deref(),
+            registers,
+            &slots,
+            trace,
+            &peeks,
+            root.as_deref(),
+            permissions,
+            &guest_argv,
+            ceiling,
+        ),
+        None => run_image_watching_with_argv(
+            &image,
+            entry.as_deref(),
+            registers,
+            &slots,
+            trace,
+            &peeks,
+            watch,
+            diverge,
+            root.as_deref(),
+            permissions,
+            &guest_argv,
+        ),
+    };
+    let run = match outcome {
         Ok(run) => run,
         Err(error) => {
             // A stop must not hide what the guest wrote. The bytes ride on the
@@ -595,6 +624,18 @@ fn main() -> ExitCode {
         Some(status) => {
             eprintln!("exit {status}");
             ExitCode::from(status)
+        }
+        None if run.ceiling_reached => {
+            // A run the ceiling ended did not finish, and saying so in the same words
+            // as any other stop would let a hang read as a completed run with a short
+            // trace. The reason is its own line, with the ceiling and the steps it
+            // reached, and the trace printed beside it is the last entries before the
+            // stop - which is the only view of a guest loop there is.
+            eprintln!(
+                "stopped by --max-steps {}: the run did not finish, and what follows is the last of it",
+                run.step_ceiling.unwrap_or(0)
+            );
+            ExitCode::FAILURE
         }
         None => {
             // A run that never reached `exit` is a run the emulator stopped, and

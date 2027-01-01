@@ -242,3 +242,38 @@ fn the_first_image_can_be_run_without_ever_execing() {
     assert_eq!(run.exit, Some(42));
     assert_eq!(run.syscalls, 1, "the exit, and no exec");
 }
+
+/// A run stopped by the step ceiling says so, and is not a finished run.
+///
+/// The ceiling exists because a guest loop never ends, and the only view of one is
+/// the trace a stopped run carries. That makes the distinction load-bearing: a run
+/// the ceiling ended must not read as a run that finished with a short trace, which
+/// is why it has its own field and its own line in the CLI rather than reusing the
+/// stop path. This proves the field on a fixture that would otherwise finish: with
+/// a ceiling of one step it cannot, and nothing else about the run looks complete.
+#[test]
+fn a_run_stopped_by_the_step_ceiling_says_so() {
+    let image = Image::parse(&guest("write_hello")).expect("parse");
+    let stopped = maabar_core::run_image_with_step_ceiling(
+        &image,
+        None,
+        [0; 6],
+        &[],
+        None,
+        &[],
+        None,
+        maabar_core::syscall::Permissions::none(),
+        &[],
+        1,
+    )
+    .expect("a ceiling is not an error");
+    assert!(stopped.ceiling_reached, "the ceiling is what ended it");
+    assert_eq!(stopped.step_ceiling, Some(1), "the run carries the ceiling");
+    assert_eq!(stopped.exit, None, "and it did not finish");
+    assert_eq!(stopped.stdout, Vec::<u8>::new(), "nothing was written");
+    // The same fixture with no ceiling finishes, so the ceiling is what ended the
+    // run above rather than the guest stopping on its own.
+    let finished = run_image(&image, None, [0; 6]).expect("run");
+    assert!(!finished.ceiling_reached);
+    assert_eq!(finished.exit, Some(0));
+}
