@@ -16,7 +16,7 @@ permissions:
 jobs:
   identity:
     name: every commit in the range carries an accepted address
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
         with:
