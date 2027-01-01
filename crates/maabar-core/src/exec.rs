@@ -56,11 +56,20 @@ pub const MAX_SYSCALLS: usize = 100_000;
 
 /// How many bodies one run may discover at a refusal site.
 ///
-/// A discovery costs a map rebuild - measured at 176 ms on the pinned busybox, which is
-/// the number in `docs/MILESTONE-18.md` - so the bound is what keeps a guest that branches
-/// into garbage from paying it without end. Past this many, the map is order-dependent by
-/// construction and the refusal says so rather than looking like a property of the program.
-pub const MAX_DISCOVERIES: usize = 32;
+/// A discovery costs a map rebuild - 39 ms mean per body on the pinned busybox at forty
+/// thousand bodies, after the extent fix in `unit_body_at` - so the bound is what keeps a
+/// guest that branches into garbage from paying it without end.
+///
+/// It was 32, and 32 was too small to be a property of the program: `busybox ls -l` on a
+/// directory with two entries discovers more than that and stopped with the bound's own
+/// message, which reads as a defect in the emulator rather than as the size of the
+/// directory. 256 covers the directories a real program lists while still being a bound a
+/// run reaches in seconds rather than in minutes if the guest walks into garbage.
+///
+/// `the_same_binary_gives_the_same_run_twice` asserts what the size of this bound must
+/// not cost: the same image gives the same bytes, status, registers, syscall count and
+/// step count on every run, so a run is a measurement and not a sample.
+pub const MAX_DISCOVERIES: usize = 256;
 
 #[cfg(test)]
 thread_local! {
@@ -2139,6 +2148,31 @@ mod map_tests {
     /// the walk, and six was not enough to reach the program's own end - the run exited 1
     /// instead of 42. The bound below the fixture's number must still stop the run; that
     /// assertion is what keeps this test able to fail, and it is checked first.
+    /// The same binary gives the same run, twice.
+    ///
+    /// A discovery rebuilds the map and hands the run a fresh runtime, so the run is
+    /// a function of what was discovered and when. If that function is not
+    /// deterministic, every number taken from a run is a sample rather than a
+    /// measurement, and nothing downstream can be compared with anything.
+    #[test]
+    fn the_same_binary_gives_the_same_run_twice() {
+        let bytes = corpus("hello-nosym");
+        let image = Image::parse(&bytes).expect("the fixture parses");
+        let first = run_image(&image, None, [0; 6]).expect("the first run ends");
+        let second = run_image(&image, None, [0; 6]).expect("the second run ends");
+        assert_eq!(first.stdout, second.stdout, "the same bytes come out");
+        assert_eq!(first.exit, second.exit, "and the same status");
+        assert_eq!(
+            first.state.registers, second.state.registers,
+            "and the same registers"
+        );
+        assert_eq!(
+            first.syscalls, second.syscalls,
+            "and the same syscall count"
+        );
+        assert_eq!(first.steps, second.steps, "and the same step count");
+    }
+
     #[test]
     fn the_discovery_bound_does_not_change_what_the_program_does() {
         let bytes = corpus("hello-nosym");
