@@ -3912,11 +3912,17 @@ fn prctl(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) 
         PR_SET_NAME => {
             // Sixteen bytes, and a name that fills the buffer is not terminated
             // - the kernel's rule, and the reason the field is fixed width.
+            //
+            // A buffer the guest cannot read is `EFAULT`, not a name of zeros:
+            // `unwrap_or(0)` here answered a call whose pointer named nothing
+            // with success and an empty name, which is the shape of answer this
+            // emulator refuses to give.
             let mut name = [0u8; 16];
             for (index, byte) in name.iter_mut().enumerate() {
-                *byte = memory
-                    .read_width(arguments[1] + index as u64, 1)
-                    .unwrap_or(0) as u8;
+                let Ok(value) = memory.read_width(arguments[1] + index as u64, 1) else {
+                    return negated(EFAULT);
+                };
+                *byte = value as u8;
             }
             process.name = name;
             0
@@ -6709,6 +6715,26 @@ mod tests {
         }
         assert_eq!(&got[..8], b"busybox\0");
         assert_eq!(&got[8..], &[0u8; 8], "and the rest is the padding");
+    }
+
+    /// A name pointer that names nothing is `EFAULT`. The first version read
+    /// sixteen bytes with `unwrap_or(0)`, so a null pointer set the name to
+    /// sixteen zero bytes and answered success - and the guest fixture beside
+    /// this test passes exactly that pointer, which is how it went unnoticed.
+    #[test]
+    fn a_name_pointer_that_names_nothing_is_refused() {
+        let (mut memory, mut process) = setup(b"x");
+        assert_eq!(
+            answer(167, &[15, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EFAULT))),
+            "PR_SET_NAME from an unmapped address"
+        );
+        let mut expected = [0u8; 16];
+        expected[..6].copy_from_slice(b"maabar");
+        assert_eq!(
+            process.name, expected,
+            "and the name it already had is left alone"
+        );
     }
 
     fn prctl_answers_the_options_it_can_and_refuses_the_rest() {
