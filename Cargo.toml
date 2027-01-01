@@ -19,5 +19,5 @@ rust-version = "1.90"
 # linked against an engine that is not already past that instruction. So it moves
 # to the engine's main head whenever the engine lands a family, and a run that
 # names an older engine is a run measuring old work.
-translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "22f53e5f4eea5c14c5568489e3b439488242ad60" }
+translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "967b8f3b6e4f7d18f5f1ceab87bdb823a36ac7fd" }
 thiserror = "2"
