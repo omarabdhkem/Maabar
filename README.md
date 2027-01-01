@@ -114,7 +114,7 @@ The census check exists because a change deleted five tests and the suite stayed
 replacement whose range covered more than it was meant to. The census is a list of test names, and
 the check fails when the tree and the list disagree, so removing a test is a visible two-line change
 rather than a suite that is quietly smaller. `scripts/test-census.sh --update` rewrites it. It holds
-242 test names, and the count below is checked rather than trusted.
+244 test names, and the count below is checked rather than trusted.
 
 The last one is the same idea for this page. It holds 60 guest fixtures, and the number of fixtures
 and the number of tests above are compared with `scripts/build-guest.sh` and the census by
