@@ -151,7 +151,8 @@ a second with `guest fixture build failed`, which reads like a broken build and 
 `ls -t target/debug/build/maabar-tests/*/out/files-*` matches the object files beside the binary as
 well, so filter names containing a dot or the shell will try to execute a `.rcgu.o`.
 
-`docs/MILESTONE-1.md` to `docs/MILESTONE-9.md` have the milestones with their numbers,
+`docs/MILESTONE-1.md` to `docs/MILESTONE-18.md` have the milestones with their numbers
+(there is no 7 and no 10),
 `docs/SEAM.md` has the split, and `docs/ENGINE-FINDINGS.md` records what building against the
 engine turned up.
 `docs/CHAIN-MODEL.md` says what a chain is, who owns its root, and what a return from one
@@ -172,7 +173,7 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the nineteen AArch64 test images
+./scripts/build-guest.sh          # the fifty-eight AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call

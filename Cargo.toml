@@ -14,3 +14,13 @@ rust-version = "1.90"
 # repository was measured at the commit named here.
 translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "967b8f3" }
 thiserror = "2"
+
+# The release half of the gate must be able to fail the way the debug half does.
+# Without this line an overflow in a fixture helper or in the emulator's own
+# arithmetic wraps silently in release, so a test passes there while the debug
+# run panics on it - the two halves disagree and the one that reports green is
+# the one nobody questions. Barzek carries the same line for the same reason,
+# after a release-only slice reported 650 passed against a pattern the debug
+# build panics on.
+[profile.release]
+overflow-checks = true
