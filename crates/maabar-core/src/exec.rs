@@ -1641,13 +1641,30 @@ fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
     Some(body.bytes[offset..].to_vec())
 }
 
-/// The name of the function that holds `address`, with the offset into it.
+/// The name of the function that holds `address`. The offset, where a caller
+/// needs one, is carried beside this rather than in it.
 fn name_of(bodies: &[FunctionBody], address: u64) -> String {
     match bodies
         .iter()
         .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
     {
         Some(body) => body.name.clone(),
+        None => format!("0x{address:x}"),
+    }
+}
+
+/// The body an address falls in, with the offset the address sits at inside it.
+///
+/// `name+0x4` is the difference between "it is in one of these bodies" and "it
+/// is at +0x4 in this one", and the second is what makes a refusal diagnosable
+/// without opening the library. `name_of` stays name-only for the fields that
+/// already carry the offset beside them.
+fn name_and_offset(bodies: &[FunctionBody], address: u64) -> String {
+    match bodies
+        .iter()
+        .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
+    {
+        Some(body) => format!("{}+0x{:x}", body.name, address - body.address),
         None => format!("0x{address:x}"),
     }
 }
@@ -1736,7 +1753,10 @@ fn attribute_exception(
         immediate,
         symbol,
         address,
-        candidates: matches.iter().map(|(body, _)| body.name.clone()).collect(),
+        candidates: matches
+            .iter()
+            .map(|(body, offset)| format!("{}+0x{offset:x}", body.name))
+            .collect(),
     }
 }
 
@@ -1806,7 +1826,7 @@ fn attribute(
             offset,
             candidates: matches
                 .iter()
-                .map(|entry| name_of(bodies, *entry))
+                .map(|entry| name_and_offset(bodies, *entry))
                 .collect(),
         };
     }
@@ -1842,7 +1862,10 @@ fn attribute(
                 word: Some(word),
                 register,
                 offset: (address - entry) as usize,
-                candidates: found.iter().map(|entry| name_of(bodies, *entry)).collect(),
+                candidates: found
+                    .iter()
+                    .map(|entry| name_and_offset(bodies, *entry))
+                    .collect(),
             }
         }
         None => Refusal {
@@ -1899,6 +1922,22 @@ mod map_tests {
             address,
             bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
         }
+    }
+
+    /// A candidate names the body it sits in and where inside it the word
+    /// matched. A name alone cannot tell two occurrences apart: the report lists
+    /// the candidates so a reader can look at each one, and two entries that both
+    /// read `memset` send them to whichever one the name finder reached first.
+    #[test]
+    fn a_candidate_names_its_body_and_its_offset() {
+        let bodies = vec![body(0x1000, &[NOP, NOP, NOP, NOP])];
+        assert_eq!(name_and_offset(&bodies, 0x1000), "body-1000+0x0");
+        assert_eq!(name_and_offset(&bodies, 0x1008), "body-1000+0x8");
+        assert_eq!(
+            name_and_offset(&bodies, 0x2000),
+            "0x2000",
+            "an address in no body is named by its address, not by a body"
+        );
     }
 
     const NOP: u32 = 0xd503_201f;
@@ -2285,7 +2324,11 @@ mod attribution_tests {
                 offset: 0,
             },
         );
-        assert_eq!(refusal.candidates, vec!["first", "second"]);
+        assert_eq!(
+            refusal.candidates,
+            vec!["first+0x4", "second+0x4"],
+            "each candidate says where in its body the word matched"
+        );
     }
 
     #[test]
