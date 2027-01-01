@@ -38,6 +38,22 @@ if [ ! -s "$names" ]; then
     exit 1
 fi
 
+# The listing is a population selected by rule, so it can be smaller than the
+# tree: a test in a target Cargo skips (unmet `required-features`), or one a
+# filter hides, is in neither the listing nor the census, and the diff stays
+# green while the suite shrinks. The tree is therefore counted directly.
+declared=$(grep -rhE '^[[:space:]]*#\[test\]' --include='*.rs' \
+    --exclude-dir=target --exclude-dir=.git . 2>/dev/null | wc -l | tr -d ' ')
+listed=$(wc -l < "$names" | tr -d ' ')
+if [ "$declared" -ne "$listed" ]; then
+    printf 'the tree declares %s #[test](s) and cargo listed %s:\n\n' \
+        "$declared" "$listed" >&2
+    printf 'A test the listing does not carry is one the census cannot count, so\n' >&2
+    printf 'this is a listing problem before it is a census problem. Check for a\n' >&2
+    printf 'test target skipped for unmet required-features, then for a filter.\n' >&2
+    exit 1
+fi
+
 if [ "${1:-}" = "--update" ]; then
     cp "$names" "$census"
     printf 'wrote %s: %s test(s)\n' "$census" "$(wc -l < "$census" | tr -d ' ')"
