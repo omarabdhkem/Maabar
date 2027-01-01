@@ -5883,8 +5883,16 @@ mod tests {
     /// other thread, so the count is the only thing moving.
     #[test]
     fn a_socket_open_when_the_process_ends_leaves_no_host_descriptor_behind() {
+        // The assertion is on the descriptor this run's socket got, not on how many
+        // the process holds. Counting `/proc/self/fd` before and after compares this
+        // test's run against every other test in the binary: `cargo test` runs them
+        // on threads, so a socket another test holds across this window moved the
+        // number and failed a branch that changed a markdown file. A count is what a
+        // leak moves, and it is also what a neighbour moves, so the count is the
+        // evidence printed beside a failure and the descriptor is the verdict.
         let count = || std::fs::read_dir("/proc/self/fd").map(|entries| entries.count());
         let before = count().expect("this host has /proc");
+        let listener_fd;
         {
             let (mut memory, mut process) = page();
             // This test reaches the host, so it says so: the default is deny.
@@ -5903,16 +5911,32 @@ mod tests {
                 Ok(Answer::Return(0)),
                 "the socket is bound, so a host handle exists"
             );
+            // The number the host gave the listener, read out of the process that
+            // owns it: this is the descriptor that has to be gone afterwards.
+            listener_fd = {
+                let objects = process.objects.borrow();
+                objects
+                    .sockets
+                    .iter()
+                    .flatten()
+                    .find_map(|socket| match &socket.kind {
+                        SocketKind::Host(HostStream::Listener(listener)) => {
+                            Some(std::os::fd::AsRawFd::as_raw_fd(listener))
+                        }
+                        _ => None,
+                    })
+                    .expect("the bound listener is a host socket")
+            };
             assert!(
-                count().expect("this host has /proc") > before,
-                "the bound listener is a descriptor the host holds"
+                std::path::Path::new(&format!("/proc/self/fd/{listener_fd}")).exists(),
+                "descriptor {listener_fd} is open while the process that bound it is alive"
             );
             // The guest never closes it: the process simply ends here.
         }
         let after = count().expect("this host has /proc");
-        assert_eq!(
-            after, before,
-            "the host descriptor count was {before} before the run and {after} after it: a handle outlived the process"
+        assert!(
+            !std::path::Path::new(&format!("/proc/self/fd/{listener_fd}")).exists(),
+            "host descriptor {listener_fd}, the listener this run bound, is still open after the process ended: {before} descriptors before the run and {after} after it"
         );
     }
 
