@@ -1665,12 +1665,25 @@ fn openat(
     /// the end of a mapping stops here rather than walking memory.
     const PATH_LIMIT: usize = 4096;
     /// `O_ACCMODE`: the two bits that name read, write or both.
+    // The guest's ABI, not the host's. These are the `asm-generic` numbers an
+    // AArch64 kernel uses, and they are not the x86 ones this table carried
+    // first: `O_DIRECTORY` is 0x4000 here and 0x10000 there, `O_NOFOLLOW` is
+    // 0x8000 and not 0x20000, and 0x10000 means `O_DIRECT` and 0x20000
+    // `O_LARGEFILE`. Read from the host's numbers, a guest asking for a directory
+    // was told it had named an unimplemented open mode - `busybox ls /` asks for
+    // `0x4800`, which is `O_DIRECTORY|O_NONBLOCK`, and was refused for it.
     const O_ACCMODE: u64 = 3;
     const O_CREAT: u64 = 0x40;
+    const O_EXCL: u64 = 0x80;
     const O_TRUNC: u64 = 0x200;
     const O_APPEND: u64 = 0x400;
-    const O_DIRECTORY: u64 = 0x1_0000;
-    const O_NOFOLLOW: u64 = 0x2_0000;
+    const O_NONBLOCK: u64 = 0x800;
+    const O_DSYNC: u64 = 0x1000;
+    const O_DIRECTORY: u64 = 0x4000;
+    const O_NOFOLLOW: u64 = 0x8000;
+    const O_DIRECT: u64 = 0x1_0000;
+    const O_LARGEFILE: u64 = 0x2_0000;
+    const O_NOATIME: u64 = 0x4_0000;
     const O_CLOEXEC: u64 = 0x8_0000;
     let (dirfd, path, flags) = (arguments[0], arguments[1], arguments[2]);
     let mut bytes = Vec::new();
@@ -1713,13 +1726,53 @@ fn openat(
         }
         return Ok(descriptor);
     }
-    let supported = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    if flags & !supported != 0 {
+    // The flags that change what this emulator must *do*. The rest of the
+    // vocabulary is accepted and ignored because the kernel semantics behind them
+    // are already what a guest gets here: `O_NONBLOCK` on a regular file or a
+    // directory never blocks, `O_LARGEFILE` is a no-op on a 64-bit ABI,
+    // `O_NOATIME` asks about an access time this loader does not track, and
+    // `O_DSYNC` asks for a flush the host file already has. `O_DIRECT`, `O_EXCL`
+    // and `O_PATH` are not accepted: each changes what a descriptor means or what
+    // the open does, and answering one without implementing it would hand back a
+    // descriptor that lies.
+    let supported = O_ACCMODE
+        | O_CREAT
+        | O_TRUNC
+        | O_APPEND
+        | O_NONBLOCK
+        | O_DSYNC
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_LARGEFILE
+        | O_NOATIME
+        | O_CLOEXEC;
+    // The bits this emulator refuses on purpose, with the names it knows them by.
+    // The table is the comparison and the message at once, so the bit a branch
+    // tests and the bit an error text prints cannot drift apart - and a constant
+    // that documents the guest's ABI without being compared against anything is
+    // exactly how the host's numbers survived in this function for as long as they
+    // did.
+    const REFUSED: [(u64, &str); 3] = [
+        (O_EXCL, "O_EXCL"),
+        (O_DIRECT, "O_DIRECT"),
+        (0x20_0000, "O_PATH"),
+    ];
+    let refused = flags & !supported;
+    if refused != 0 {
+        let named: Vec<&str> = REFUSED
+            .iter()
+            .filter(|(bit, _)| refused & bit != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        let what = if named.is_empty() {
+            format!("0x{refused:x}")
+        } else {
+            format!("0x{refused:x} ({})", named.join(", "))
+        };
         return Err(Unanswered {
             number: 56,
             detail: Some(format!(
-                "openat refused for the path `{shown}`: the flags 0x{:x} name an open mode this emulator does not implement",
-                flags & !supported
+                "openat refused for the path `{shown}`: the flags {what} name an open mode this emulator does not implement"
             )),
         });
     }
@@ -2021,6 +2074,10 @@ fn errno_of(error: &std::io::Error) -> u64 {
         ErrorKind::PermissionDenied => EACCES,
         ErrorKind::AlreadyExists => EEXIST,
         ErrorKind::IsADirectory => EISDIR,
+        // `O_DIRECTORY` on something that is not one: `read_dir` answers this
+        // kind, and mapping it to `EIO` would tell the guest the filesystem was
+        // broken rather than that it asked the wrong question.
+        ErrorKind::NotADirectory => ENOTDIR,
         ErrorKind::InvalidInput => EINVAL,
         _ => EIO,
     };
@@ -4382,6 +4439,11 @@ fn guest_bytes(memory: &GuestMemory, address: u64, count: u64) -> Option<&[u8]> 
 
 #[cfg(test)]
 mod tests {
+    /// `O_DIRECTORY` in the guest's ABI: `0x4000`, not the host's `0x10000`.
+    /// Three tests in this file carried the host's number, which is how the table
+    /// came to be read that way in the first place.
+    const O_DIRECTORY_OF_THE_GUEST_ABI: u64 = 0x4000;
+
     use super::*;
 
     /// A memory with one region at `0x1000`, and a process whose image ends at
@@ -4529,7 +4591,7 @@ mod tests {
         let (mut memory, mut process) = with_paths(&root, &["/"]);
         let opened = answer(
             56,
-            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &[AT_FDCWD, 0x1000, O_DIRECTORY_OF_THE_GUEST_ABI, 0, 0, 0],
             &mut memory,
             &mut process,
         )
@@ -4681,7 +4743,7 @@ mod tests {
         // openat(AT_FDCWD, "/", O_DIRECTORY, 0)
         let opened = answer(
             56,
-            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &[AT_FDCWD, 0x1000, O_DIRECTORY_OF_THE_GUEST_ABI, 0, 0, 0],
             &mut memory,
             &mut process,
         )
@@ -5065,6 +5127,69 @@ mod tests {
         openat(&[(-100i64) as u64, 0x1000, flags, 0, 0, 0], memory, process)
     }
 
+
+    /// The flag numbers are the guest's ABI, and `O_DIRECTORY` is the one that
+    /// proves it.
+    ///
+    /// `busybox ls /` asks for `O_DIRECTORY|O_NONBLOCK`, which is `0x4800` on an
+    /// AArch64 kernel. The table carried the x86 numbers first, where `0x4000` is
+    /// nothing, `O_DIRECTORY` is `0x10000` (`O_DIRECT` here) and `O_NONBLOCK` is
+    /// missing - so the guest was told it had named an unimplemented open mode and
+    /// `ls` never reached the directory it asked for. A per-value fix would have
+    /// made `0x4800` work and left the next combination to fail the same way,
+    /// which is why the vocabulary is the whole ABI's.
+    #[test]
+    fn the_open_flags_are_the_guest_abis_and_o_directory_means_a_directory() {
+        let (mut memory, mut process, _directory) = rooted();
+        // O_DIRECTORY | O_NONBLOCK, the pair `ls` sends.
+        let descriptor = open(&mut memory, &mut process, "/", 0x4000 | 0x800)
+            .expect("openat(/, O_DIRECTORY|O_NONBLOCK) is answered");
+        assert!(descriptor >= 3, "a descriptor above the three standard ones");
+        // The descriptor is a listing rather than a file: getdents64 reads names
+        // out of it, which is what says the guest was handed the thing it asked
+        // for and not a descriptor that merely opened.
+        let read = answer(61, &[descriptor, 0x1100, 512, 0, 0, 0], &mut memory, &mut process);
+        let Ok(Answer::Return(count)) = read else {
+            panic!("getdents64 on the directory descriptor: {read:?}");
+        };
+        assert!(count > 0, "the listing has entries, not an empty read");
+        let mut names = Vec::new();
+        for offset in 0..count {
+            let byte = memory
+                .read_width(0x1100 + offset, 1)
+                .expect("the listing is in guest memory") as u8;
+            if byte.is_ascii_graphic() {
+                names.push(byte as char);
+            }
+        }
+        let names: String = names.into_iter().collect();
+        assert!(
+            names.contains("data.txt"),
+            "the listing names the file in the root: {names}"
+        );
+
+        // The same flag on a file is `ENOTDIR`, not `EIO`: the guest asked the
+        // wrong question and the answer has to say so.
+        assert_eq!(
+            open(&mut memory, &mut process, "/data.txt", 0x4000),
+            Ok(negated(ENOTDIR)),
+            "O_DIRECTORY on a regular file"
+        );
+
+        // A flag that changes what the open does, and is not implemented, is still
+        // refused by name rather than accepted and ignored.
+        let refused = open(&mut memory, &mut process, "/data.txt", 0x20_0000)
+            .expect_err("O_PATH is not implemented");
+        assert_eq!(refused.number, 56);
+        assert!(
+            refused
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("0x200000") && detail.contains("O_PATH")),
+            "the refusal names the bit and the flag: {refused:?}"
+        );
+    }
+
     #[test]
     fn a_path_cannot_walk_out_of_the_root_and_dot_dot_stops_at_it() {
         let (mut memory, mut process, directory) = rooted();
@@ -5293,7 +5418,7 @@ mod tests {
         path.push(0);
         assert!(write_guest(&mut memory, 0x1000, &path));
         let descriptor = openat(
-            &[AT_FDCWD, 0x1000, 0x1_0000, 0, 0, 0],
+            &[AT_FDCWD, 0x1000, O_DIRECTORY_OF_THE_GUEST_ABI, 0, 0, 0],
             &memory,
             &mut process,
         )
