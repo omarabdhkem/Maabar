@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use translation_core::GuestMemory;
 
+use crate::abi::syscall::*;
 use crate::space::{PAGE_SIZE, STACK_SIZE};
 
 /// Linux's `EBADF`: the descriptor is not open for this.
@@ -94,84 +95,84 @@ pub struct Call {
 #[must_use]
 pub fn call(number: u64) -> Option<Call> {
     let name = match number {
-        17 => "getcwd",
-        34 => "mkdirat",
-        35 => "unlinkat",
-        38 => "renameat",
-        49 => "chdir",
-        59 => "pipe2",
-        198 => "socket",
-        199 => "socketpair",
-        200 => "bind",
-        201 => "listen",
-        202 => "accept",
-        203 => "connect",
-        204 => "getsockname",
-        205 => "getpeername",
-        208 => "setsockopt",
-        209 => "getsockopt",
-        210 => "shutdown",
-        211 => "sendmsg",
-        212 => "recvmsg",
-        242 => "accept4",
-        56 => "openat",
-        61 => "getdents64",
-        62 => "lseek",
-        73 => "ppoll",
-        78 => "readlinkat",
-        99 => "set_robust_list",
+        SYS_GETCWD => "getcwd",
+        SYS_MKDIRAT => "mkdirat",
+        SYS_UNLINKAT => "unlinkat",
+        SYS_RENAMEAT => "renameat",
+        SYS_CHDIR => "chdir",
+        SYS_PIPE2 => "pipe2",
+        SYS_SOCKET => "socket",
+        SYS_SOCKETPAIR => "socketpair",
+        SYS_BIND => "bind",
+        SYS_LISTEN => "listen",
+        SYS_ACCEPT => "accept",
+        SYS_CONNECT => "connect",
+        SYS_GETSOCKNAME => "getsockname",
+        SYS_GETPEERNAME => "getpeername",
+        SYS_SETSOCKOPT => "setsockopt",
+        SYS_GETSOCKOPT => "getsockopt",
+        SYS_SHUTDOWN => "shutdown",
+        SYS_SENDMSG => "sendmsg",
+        SYS_RECVMSG => "recvmsg",
+        SYS_ACCEPT4 => "accept4",
+        SYS_OPENAT => "openat",
+        SYS_GETDENTS64 => "getdents64",
+        SYS_LSEEK => "lseek",
+        SYS_PPOLL => "ppoll",
+        SYS_READLINKAT => "readlinkat",
+        SYS_SET_ROBUST_LIST => "set_robust_list",
         // `rseq` is answered, not refused: the answer is the `ENOSYS` a kernel built
         // without `CONFIG_RSEQ` gives, which is a value the guest acts on rather than
         // a call this emulator does not know. It belongs in this table, and listing
         // it in both is what the test beside it exists to catch.
-        293 => "rseq",
-        160 => "uname",
-        163 => "getrlimit",
-        169 => "gettimeofday",
-        179 => "sysinfo",
-        261 => "prlimit64",
-        23 => "dup",
-        24 => "dup3",
-        25 => "fcntl",
-        57 => "close",
-        63 => "read",
-        79 => "newfstatat",
-        80 => "fstat",
-        113 => "clock_gettime",
-        135 => "rt_sigprocmask",
-        64 => "write",
-        66 => "writev",
-        93 => "exit",
-        94 => "exit_group",
-        132 => "sigaltstack",
-        134 => "rt_sigaction",
-        167 => "prctl",
-        172 => "getpid",
-        173 => "getppid",
-        174 => "getuid",
-        175 => "geteuid",
-        176 => "getgid",
-        177 => "getegid",
-        142 => "setregid",
-        143 => "setgid",
-        144 => "setreuid",
-        145 => "setuid",
-        146 => "setresuid",
-        148 => "setresgid",
-        214 => "brk",
-        220 => "clone",
-        221 => "execve",
-        260 => "wait4",
+        SYS_RSEQ => "rseq",
+        SYS_UNAME => "uname",
+        SYS_GETRLIMIT => "getrlimit",
+        SYS_GETTIMEOFDAY => "gettimeofday",
+        SYS_SYSINFO => "sysinfo",
+        SYS_PRLIMIT64 => "prlimit64",
+        SYS_DUP => "dup",
+        SYS_DUP3 => "dup3",
+        SYS_FCNTL => "fcntl",
+        SYS_CLOSE => "close",
+        SYS_READ => "read",
+        SYS_NEWFSTATAT => "newfstatat",
+        SYS_FSTAT => "fstat",
+        SYS_CLOCK_GETTIME => "clock_gettime",
+        SYS_RT_SIGPROCMASK => "rt_sigprocmask",
+        SYS_WRITE => "write",
+        SYS_WRITEV => "writev",
+        SYS_EXIT => "exit",
+        SYS_EXIT_GROUP => "exit_group",
+        SYS_SIGALTSTACK => "sigaltstack",
+        SYS_RT_SIGACTION => "rt_sigaction",
+        SYS_PRCTL => "prctl",
+        SYS_GETPID => "getpid",
+        SYS_GETPPID => "getppid",
+        SYS_GETUID => "getuid",
+        SYS_GETEUID => "geteuid",
+        SYS_GETGID => "getgid",
+        SYS_GETEGID => "getegid",
+        SYS_SETREGID => "setregid",
+        SYS_SETGID => "setgid",
+        SYS_SETREUID => "setreuid",
+        SYS_SETUID => "setuid",
+        SYS_SETRESUID => "setresuid",
+        SYS_SETRESGID => "setresgid",
+        SYS_BRK => "brk",
+        SYS_CLONE => "clone",
+        SYS_EXECVE => "execve",
+        SYS_WAIT4 => "wait4",
         // 96, not 218: this ABI is the asm-generic table, where 96 is
         // set_tid_address and 218 is request_key. 218 is the x86_64 number, and the
         // fixture carried it too, so the two agreed with each other and not with the
         // guest. The image's __init_tp is what settled it: it calls 96.
-        96 => "set_tid_address",
-        215 => "munmap",
-        222 => "mmap",
-        226 => "mprotect",
-        278 => "getrandom",
-        29 => "ioctl",
+        SYS_SET_TID_ADDRESS => "set_tid_address",
+        SYS_MUNMAP => "munmap",
+        SYS_MMAP => "mmap",
+        SYS_MPROTECT => "mprotect",
+        SYS_GETRANDOM => "getrandom",
+        SYS_IOCTL => "ioctl",
         _ => return None,
     };
     Some(Call { number, name })
@@ -1557,9 +1558,9 @@ pub fn answer(
         // everything would tell the guest it had dropped privileges it never
         // had, and the next thing it did would assume a capability this
         // emulator does not have.
-        142 | 144 => Ok(Answer::Return(set_identity(arguments, 2))),
-        143 | 145 => Ok(Answer::Return(set_identity(arguments, 1))),
-        146 | 148 => Ok(Answer::Return(set_identity(arguments, 3))),
+        SYS_SETREGID | SYS_SETREUID => Ok(Answer::Return(set_identity(arguments, 2))),
+        SYS_SETGID | SYS_SETUID => Ok(Answer::Return(set_identity(arguments, 1))),
+        SYS_SETRESUID | SYS_SETRESGID => Ok(Answer::Return(set_identity(arguments, 3))),
         167 => Ok(Answer::Return(prctl(arguments, memory, process))),
         // The two identity calls a program asks about itself. Answered from the
         // process rather than from a constant, because a guest that forks and then
@@ -1598,38 +1599,30 @@ pub fn answer(
 /// emulator does not have.
 fn refusal_name(number: u64) -> Option<&'static str> {
     let name = match number {
-        36 => "symlinkat",
-        37 => "linkat",
-        53 => "fchmodat",
-        88 => "utimensat",
-        45 => "truncate",
-        52 => "fchmod",
-        54 => "fchownat",
-        55 => "fchown",
-        82 => "rename",
-        87 => "unlink",
-        43 => "statfs",
-        44 => "fstatfs",
-        67 => "pread64",
-        68 => "pwrite64",
-        69 => "preadv",
-        70 => "pwritev",
-        72 => "pselect6",
-        75 => "vmsplice",
-        76 => "splice",
-        77 => "tee",
-        98 => "futex",
-        129 => "kill",
-        130 => "tgkill",
-        131 => "sigaltstack is answered, sigqueue is not",
-        139 => "rt_sigreturn",
-        281 => "socket",
-        282 => "bind",
-        283 => "listen",
-        284 => "accept",
-        285 => "connect",
-        289 => "sendto",
-        291 => "recvfrom",
+        SYS_SYMLINKAT => "symlinkat",
+        SYS_LINKAT => "linkat",
+        SYS_FCHMODAT => "fchmodat",
+        SYS_UTIMENSAT => "utimensat",
+        SYS_TRUNCATE => "truncate",
+        SYS_FCHMOD => "fchmod",
+        SYS_FCHOWNAT => "fchownat",
+        SYS_FCHOWN => "fchown",
+        SYS_RENAMEAT2 => "renameat2",
+        SYS_STATFS => "statfs",
+        SYS_FSTATFS => "fstatfs",
+        SYS_PREAD64 => "pread64",
+        SYS_PWRITE64 => "pwrite64",
+        SYS_PREADV => "preadv",
+        SYS_PWRITEV => "pwritev",
+        SYS_PSELECT6 => "pselect6",
+        SYS_VMSPLICE => "vmsplice",
+        SYS_SPLICE => "splice",
+        SYS_TEE => "tee",
+        SYS_FUTEX => "futex",
+        SYS_KILL => "kill",
+        SYS_TKILL => "tkill",
+        SYS_TGKILL => "tgkill",
+        SYS_RT_SIGRETURN => "rt_sigreturn",
         _ => return None,
     };
     Some(name)
@@ -6835,15 +6828,32 @@ mod tests {
         // The setters: the identity the guest already has is a no-op, and any
         // other identity is refused rather than pretended.
         assert_eq!(
-            answer(144, &[1000, 1000, 0, 0, 0, 0], &mut memory, &mut process),
+            answer(
+                SYS_SETGID,
+                &[1000, 1000, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
             Ok(Answer::Return(0))
         );
         assert_eq!(
-            answer(145, &[u64::MAX, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            answer(
+                SYS_SETREUID,
+                &[u64::MAX, u64::MAX, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
             Ok(Answer::Return(0)),
             "leaving the identity alone is allowed"
         );
-        for number in [142, 143, 144, 145, 146, 148] {
+        for number in [
+            SYS_SETREGID,
+            SYS_SETGID,
+            SYS_SETREUID,
+            SYS_SETUID,
+            SYS_SETRESUID,
+            SYS_SETRESGID,
+        ] {
             assert_eq!(
                 answer(number, &[0, 0, 0, 0, 0, 0], &mut memory, &mut process),
                 Ok(Answer::Return(negated(EPERM))),
@@ -6902,6 +6912,29 @@ mod tests {
         }
         assert_eq!(&got[..8], b"busybox\0");
         assert_eq!(&got[8..], &[0u8; 8], "and the rest is the padding");
+    }
+
+    /// The identity setters answer at the numbers the guest's ABI gives them.
+    ///
+    /// `setuid` is 146 and `setresuid` is 147, and they take a different number of
+    /// arguments: `setuid` one, `setresuid` three. So `(1000, 2000, 2000)` succeeds
+    /// at 146 - the one id it names is the id this process has - and is `EPERM` at
+    /// 147, where two of the three are not. The literal table answered 146 with the
+    /// three-argument call, which refused a `setuid` a kernel allows and named the
+    /// wrong syscall in the trace while it did it.
+    #[test]
+    fn setuid_answers_at_146_and_setresuid_at_147() {
+        let (mut memory, mut process) = setup(b"x");
+        assert_eq!(
+            answer(146, &[1000, 2000, 2000, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0)),
+            "setuid(1000) asks for the id the process already has"
+        );
+        assert_eq!(
+            answer(147, &[1000, 2000, 2000, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(negated(EPERM))),
+            "setresuid(1000, 2000, 2000) asks to become two ids it is not"
+        );
     }
 
     /// A name pointer that names nothing is `EFAULT`. The first version read

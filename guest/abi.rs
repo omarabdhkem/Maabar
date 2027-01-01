@@ -55,3 +55,108 @@ pub const O_SYNC: u64 = 0x10_1000;
 pub const O_PATH: u64 = 0x20_0000;
 /// `O_TMPFILE` is a directory open with a bit above it: unnamed, deleted on close.
 pub const O_TMPFILE: u64 = 0x40_4000;
+
+// The syscall numbers, from `include/uapi/asm-generic/unistd.h`, which
+// `arch/arm64/include/asm/unistd.h` includes whole - so the file that governs a
+// guest here is the generic one, not an arch-specific table. A fixture that writes
+// `mov x8, #56` is describing the machine it was built on, not the machine it is
+// for; a wrong number calls a different syscall and comes back with a plausible
+// answer. `open`, `stat` and `lstat` are deliberately absent: they exist only in the
+// 1024-and-up block arm64 reserves and never issues, and a program calls `openat`,
+// `newfstatat` and `statx`.
+pub mod syscall {
+    pub const SYS_ACCEPT: u64 = 202;
+    pub const SYS_ACCEPT4: u64 = 242;
+    pub const SYS_BIND: u64 = 200;
+    pub const SYS_BRK: u64 = 214;
+    pub const SYS_CHDIR: u64 = 49;
+    pub const SYS_CLOCK_GETTIME: u64 = 113;
+    pub const SYS_CLONE: u64 = 220;
+    pub const SYS_CLOSE: u64 = 57;
+    pub const SYS_CONNECT: u64 = 203;
+    pub const SYS_DUP: u64 = 23;
+    pub const SYS_DUP3: u64 = 24;
+    pub const SYS_EXECVE: u64 = 221;
+    pub const SYS_EXIT: u64 = 93;
+    pub const SYS_EXIT_GROUP: u64 = 94;
+    pub const SYS_FCHMOD: u64 = 52;
+    pub const SYS_FCHMODAT: u64 = 53;
+    pub const SYS_FCHOWN: u64 = 55;
+    pub const SYS_FCHOWNAT: u64 = 54;
+    pub const SYS_FCNTL: u64 = 25;
+    pub const SYS_FSTAT: u64 = 80;
+    pub const SYS_FSTATFS: u64 = 44;
+    pub const SYS_FUTEX: u64 = 98;
+    pub const SYS_GETCWD: u64 = 17;
+    pub const SYS_GETDENTS64: u64 = 61;
+    pub const SYS_GETEGID: u64 = 177;
+    pub const SYS_GETEUID: u64 = 175;
+    pub const SYS_GETGID: u64 = 176;
+    pub const SYS_GETPEERNAME: u64 = 205;
+    pub const SYS_GETPID: u64 = 172;
+    pub const SYS_GETPPID: u64 = 173;
+    pub const SYS_GETRANDOM: u64 = 278;
+    pub const SYS_GETRLIMIT: u64 = 163;
+    pub const SYS_GETSOCKNAME: u64 = 204;
+    pub const SYS_GETSOCKOPT: u64 = 209;
+    pub const SYS_GETTIMEOFDAY: u64 = 169;
+    pub const SYS_GETUID: u64 = 174;
+    pub const SYS_IOCTL: u64 = 29;
+    pub const SYS_KILL: u64 = 129;
+    pub const SYS_LINKAT: u64 = 37;
+    pub const SYS_LISTEN: u64 = 201;
+    pub const SYS_LSEEK: u64 = 62;
+    pub const SYS_MKDIRAT: u64 = 34;
+    pub const SYS_MMAP: u64 = 222;
+    pub const SYS_MPROTECT: u64 = 226;
+    pub const SYS_MUNMAP: u64 = 215;
+    pub const SYS_NEWFSTATAT: u64 = 79;
+    pub const SYS_OPENAT: u64 = 56;
+    pub const SYS_PIPE2: u64 = 59;
+    pub const SYS_PPOLL: u64 = 73;
+    pub const SYS_PRCTL: u64 = 167;
+    pub const SYS_PREAD64: u64 = 67;
+    pub const SYS_PREADV: u64 = 69;
+    pub const SYS_PRLIMIT64: u64 = 261;
+    pub const SYS_PSELECT6: u64 = 72;
+    pub const SYS_PWRITE64: u64 = 68;
+    pub const SYS_PWRITEV: u64 = 70;
+    pub const SYS_READ: u64 = 63;
+    pub const SYS_READLINKAT: u64 = 78;
+    pub const SYS_RECVMSG: u64 = 212;
+    pub const SYS_RENAMEAT: u64 = 38;
+    pub const SYS_RENAMEAT2: u64 = 276;
+    pub const SYS_RSEQ: u64 = 293;
+    pub const SYS_RT_SIGACTION: u64 = 134;
+    pub const SYS_RT_SIGPROCMASK: u64 = 135;
+    pub const SYS_RT_SIGRETURN: u64 = 139;
+    pub const SYS_SENDMSG: u64 = 211;
+    pub const SYS_SET_ROBUST_LIST: u64 = 99;
+    pub const SYS_SET_TID_ADDRESS: u64 = 96;
+    pub const SYS_SETGID: u64 = 144;
+    pub const SYS_SETREGID: u64 = 143;
+    pub const SYS_SETRESGID: u64 = 149;
+    pub const SYS_SETRESUID: u64 = 147;
+    pub const SYS_SETREUID: u64 = 145;
+    pub const SYS_SETSOCKOPT: u64 = 208;
+    pub const SYS_SETUID: u64 = 146;
+    pub const SYS_SHUTDOWN: u64 = 210;
+    pub const SYS_SIGALTSTACK: u64 = 132;
+    pub const SYS_SOCKET: u64 = 198;
+    pub const SYS_SOCKETPAIR: u64 = 199;
+    pub const SYS_SPLICE: u64 = 76;
+    pub const SYS_STATFS: u64 = 43;
+    pub const SYS_SYMLINKAT: u64 = 36;
+    pub const SYS_SYSINFO: u64 = 179;
+    pub const SYS_TEE: u64 = 77;
+    pub const SYS_TGKILL: u64 = 131;
+    pub const SYS_TKILL: u64 = 130;
+    pub const SYS_TRUNCATE: u64 = 45;
+    pub const SYS_UNAME: u64 = 160;
+    pub const SYS_UNLINKAT: u64 = 35;
+    pub const SYS_UTIMENSAT: u64 = 88;
+    pub const SYS_VMSPLICE: u64 = 75;
+    pub const SYS_WAIT4: u64 = 260;
+    pub const SYS_WRITE: u64 = 64;
+    pub const SYS_WRITEV: u64 = 66;
+}

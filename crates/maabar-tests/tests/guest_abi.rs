@@ -27,13 +27,16 @@ fn repository_root() -> PathBuf {
         .expect("repository root")
 }
 
-/// Every `pub const O_...: u64 = ...;` in a source file, by name.
-fn open_flags_in(path: &Path) -> BTreeMap<String, u64> {
+/// Every `pub const <prefix>...: u64 = ...;` in a source file, by name.
+fn open_flags_in(path: &Path, prefix: &str) -> BTreeMap<String, u64> {
     let source =
         std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let mut flags = BTreeMap::new();
     for line in source.lines() {
-        let Some(rest) = line.trim().strip_prefix("pub const O_") else {
+        let Some(rest) = line.trim().strip_prefix("pub const ") else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix(prefix) else {
             continue;
         };
         let Some((name, value)) = rest.split_once(": u64 = ") else {
@@ -45,7 +48,7 @@ fn open_flags_in(path: &Path) -> BTreeMap<String, u64> {
             None => value.parse(),
         }
         .unwrap_or_else(|error| panic!("O_{name} = {value}: {error}"));
-        flags.insert(format!("O_{name}"), number);
+        flags.insert(format!("{prefix}{name}"), number);
     }
     flags
 }
@@ -60,8 +63,8 @@ fn open_flags_in(path: &Path) -> BTreeMap<String, u64> {
 #[test]
 fn the_fixture_header_and_the_emulator_name_the_same_flags() {
     let root = repository_root();
-    let guest = open_flags_in(&root.join("guest/abi.rs"));
-    let emulator = open_flags_in(&root.join("crates/maabar-core/src/abi.rs"));
+    let guest = open_flags_in(&root.join("guest/abi.rs"), "O_");
+    let emulator = open_flags_in(&root.join("crates/maabar-core/src/abi.rs"), "O_");
     assert!(!guest.is_empty(), "the fixture header names no flags");
     assert_eq!(
         guest.keys().collect::<Vec<_>>(),
@@ -109,4 +112,35 @@ fn the_fixture_header_holds_the_aarch64_numbers() {
     // The one that caused this: the number a host's headers call `O_DIRECTORY` is
     // a guest's `O_DIRECT`.
     assert_eq!(guest_abi::O_DIRECT, 0x1_0000);
+}
+
+/// The two syscall tables name the same calls at the same numbers.
+///
+/// The same argument as the open flags, with a worse failure: a wrong open flag is
+/// refused by name, while a wrong syscall number calls a different syscall and comes
+/// back with a plausible answer. Six entries in the emulator's answered table and
+/// ten in its refusal table disagreed with the guest's own header when this test was
+/// written, and nothing in either tree could see it.
+#[test]
+fn the_fixture_header_and_the_emulator_agree_on_every_syscall_number() {
+    let root = repository_root();
+    let guest = open_flags_in(&root.join("guest/abi.rs"), "SYS_");
+    let emulator = open_flags_in(&root.join("crates/maabar-core/src/abi.rs"), "SYS_");
+    assert!(
+        !guest.is_empty(),
+        "the fixture header names no syscall numbers"
+    );
+    assert_eq!(
+        guest.keys().collect::<Vec<_>>(),
+        emulator.keys().collect::<Vec<_>>(),
+        "the two tables name different syscalls"
+    );
+    for (name, number) in &guest {
+        assert_eq!(
+            Some(number),
+            emulator.get(name),
+            "{name}: the fixture header says {number}, the emulator says {}",
+            emulator.get(name).copied().unwrap_or(0)
+        );
+    }
 }
