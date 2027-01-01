@@ -1924,6 +1924,22 @@ mod map_tests {
         }
     }
 
+    /// A candidate names the body it sits in and where inside it the word
+    /// matched. A name alone cannot tell two occurrences apart: the report lists
+    /// the candidates so a reader can look at each one, and two entries that both
+    /// read `memset` send them to whichever one the name finder reached first.
+    #[test]
+    fn a_candidate_names_its_body_and_its_offset() {
+        let bodies = vec![body(0x1000, &[NOP, NOP, NOP, NOP])];
+        assert_eq!(name_and_offset(&bodies, 0x1000), "body-1000+0x0");
+        assert_eq!(name_and_offset(&bodies, 0x1008), "body-1000+0x8");
+        assert_eq!(
+            name_and_offset(&bodies, 0x2000),
+            "0x2000",
+            "an address in no body is named by its address, not by a body"
+        );
+    }
+
     const NOP: u32 = 0xd503_201f;
     const RET: u32 = 0xd65f_03c0;
 
