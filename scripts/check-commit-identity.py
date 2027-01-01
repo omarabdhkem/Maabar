@@ -33,12 +33,21 @@ answer to "is this the owner's" is a list and not a shape:
   Accepted, because a commit authored as it is attributed correctly; reported
   as a warning, because it counts on that account and not the main one. A
   mistake worth flagging is not a violation worth failing.
-- `agent@instinct.com` - the agent that writes these commits. It is accepted by
-  name rather than rewritten to the owner's address, because an agent authoring
-  a commit is a true statement about what happened and re-attributing it to him
-  would be a lie sitting in the history permanently. It also means those commits
-  do not count on his contribution graph, which is correct: a bot wrote them,
-  and the answer to that is never to re-attribute them to him.
+- `agent@instinct.com` - the agent that writes some of these commits. Accepted
+  by name, because an agent authoring a commit is a true statement about what
+  happened.
+
+  Two consequences, both deliberate. Commits authored with this address do not
+  count on the owner's contribution graph, because GitHub credits an address
+  that is on an account and this one is on none. That is the honest record of
+  who wrote the commit, and it is worth more than a graph that flatters it. If
+  he ever wants that work to count, the answer is a trailer or a co-author line
+  that marks agent authorship - not a rewritten author field, and not a looser
+  check.
+
+  The same file, with the same list, is in every one of his repositories. Six
+  copies that each believe something slightly different is how one of them
+  quietly stops matching the others.
 - a bot's own `[bot]@users.noreply.github.com` address, because a bot cannot
   author as the owner and its own address is the correct attribution for it.
 
