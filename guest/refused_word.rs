@@ -11,12 +11,23 @@
 //! was ignored, and the reason written here went on reading as if it still held.
 //! A fixture whose comment outlives its premise is how the next person reuses it.
 //!
-//! So the word is `RET X1` (`0xd65f0020`): this engine lowers only the static
-//! return, `ret` with `Rn` = 30, and refuses any other register. That is a design
-//! refusal rather than a gap - there is no batch of decoding that makes a return
-//! through `x1` something this engine means to support - which is what the fixture
-//! needs. `0xd65f0010` (`ret x16`) and `0x9b417c00` (`smulh`) are refused the same
-//! way if a second is ever wanted.
+//! Then it was `RET X1` (`0xd65f0020`), on the argument that lowering only the
+//! static return is a design refusal and not a gap. That argument was wrong the
+//! same way `UDF` was: on 2 January the engine took `RET Xn` for every register but
+//! `X30`, the word stopped being refused, and this fixture's premise closed under
+//! it for the third time. A refusal that rests on what the engine does not do yet
+//! is a gap with a longer fuse.
+//!
+//! So the word is `0xd65f0010`, and the reason is not about this engine at all:
+//! `RET Xn` is `0xd65f0000 | (n << 5)` with bits 4..0 fixed at zero, so `0x10`
+//! sets bit 4 inside a field the architecture requires to be zero. The encoding is
+//! unallocated - it is not `ret x16`, which is what the previous version of this
+//! comment called it - and no decode can ever make it legal, because making it
+//! legal would be redefining the instruction set.
+//!
+//! The rule the three rewrites teach: **a refusal fixture uses an unallocated
+//! encoding, never an unimplemented one.** `0x9b417c00` (`smulh`) is refused today
+//! and is the wrong kind of word for exactly that reason.
 //!
 //! The report still has to name the body, the word and the guest address even
 //! though the engine says none of that.
@@ -32,7 +43,7 @@ global_asm!(
     ".global _start",
     ".type _start, %function",
     "_start:",
-    "  .inst 0xd65f0020",
+    "  .inst 0xd65f0010",
     "  ret",
     ".size _start, . - _start",
 );
