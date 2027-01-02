@@ -117,7 +117,7 @@ fn an_instruction_both_backends_refuse_is_reported_with_its_symbol() {
                 matches!(
                     *error,
                     TranslationError::UnsupportedInstruction {
-                        word: 0xd65f_0020,
+                        word: 0xd65f_0010,
                         offset: 0
                     }
                 ),
