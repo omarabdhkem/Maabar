@@ -1421,3 +1421,28 @@ Two limits on the oracles, both measured, and neither is a plan:
   the run entered (`exec.rs`, `divergence`), replayed for up to `DIVERGENCE_INSTRUCTIONS`.
   A defect inside printf is long past by then, so this oracle cannot see it. Comparing every
   body entered, not the last, is a change in its own right.
+
+### Candidate oracle: compare every body entered, not the last
+
+Recorded as a candidate, not a decision, so the reasons travel with it.
+
+`--diverge` today builds one `DivergenceReport` from the snapshot of the last body the run
+entered. The candidate is to snapshot every entry and replay each body as it runs, reporting
+the first entry whose translated path and interpreter replay disagree.
+
+Why it is attractive: the disagreement would be localised to one body at one entry with the
+state it was entered with, which is what a report about "this instruction ran differently"
+needs, and it would not depend on a defect happening to survive to the end of the run.
+
+Why it is not chosen yet, and the correction to an earlier reading of it: it does **not**
+avoid needing a second implementation. The replay is the engine's interpreter, so every
+instruction in the compared body has to decode there - `ret xN` still refuses, and a body
+containing it would report a divergence that is the interpreter's gap rather than the
+translator's bug. What it narrows is how much of the image the interpreter must support:
+the bodies actually compared, instead of the whole program as `--interpret` needs. It also
+costs a replay per entry - 81 entries on `busybox stat /` - so the price has to be measured
+before it is adopted.
+
+Neither oracle is free, and the interpreter is the one that has to exist either way: an
+interpreter that reproduces the same 293 bytes as the translated run is a reference before it
+is allowed to disagree.
