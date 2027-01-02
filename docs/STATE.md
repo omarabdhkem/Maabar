@@ -1367,17 +1367,82 @@ f353778   40.728 s, 41.670 s, 42.06 s   20 discoveries
 fe9af83   28.833 s, 28.546 s, 28.55 s   36 discoveries
 ```
 
-Two numbers are **not explained** and are written down as open, not as done:
+Two numbers were written here as open. One is now closed as noise and the other stands:
 
-- the engine is entered 117 times before and 81 after, which is what fewer and larger bodies
-  should look like;
-- steps are 39463 before and 39414 after, and nothing in the change accounts for 49 guest
-  steps. The 26 syscall calls and the 293 bytes of output are identical, so the program's
-  calls did not change; the step count did.
+- the engine is entered 117 times before and 81 after, the same number in every run of each
+  binary, which is what fewer and larger bodies should look like;
+- steps were written down as 39463 before and 39414 after and called unexplained. They are
+  not evidence of anything: the *same* binary on the same command gives 39463 and 39420, so
+  the step count is not deterministic run to run on this image and moves by about 43. The
+  before/after difference of 49 sits inside that band.
 
-The next measurement is whether those 49 steps are the accounting or the program.
+What is deterministic and does hold: the 26 syscall calls, in the same order with the same
+arguments, and the 293 bytes of guest output. That is the statement about behaviour, and it
+is stronger than a step count that moves on its own.
 
 ![busybox stat / before and after, with the gate](evidence/2027-01-02-stat-discovery-fe9af83.png)
 
 The image is the run at `fe9af83`, which is the code in this tree; `4d29aa4` on top of it is
 this section and the image itself.
+
+## 2 January 2027, 07:35: `busybox stat /` prints a garbled Device/Inode line
+
+Reproduced at `201e5cd` with the pinned image:
+
+```
+$ maabar /tmp/busybox-arm64 --root /tmp/root1 --max-seconds 90 --guest-output \
+        --arg-string busybox --arg-string stat --arg-string /
+  File: /
+  Size: 4096      	Blocks: 8          IO Block: 4096   directory
+Device: fe00h/NULdd	Inode: %65024d	Inode: NUL8522      2
+Access: (0755/drwxr-xr-x)  Uid: ( 1000/ UNKNOWN)   Gid: ( 1000/ UNKNOWN)
+```
+
+The intended format is busybox 1.35 `coreutils/stat.c:723`:
+`"Device: %llxh/%llud\tInode: %-10llu Links: %-5lu"`.
+
+What the bytes say: the decimal device number (65024 = 0xFE00, the same device the `fe00h`
+on that line is) appears *inside the format text* where `%-10llu` was, a NUL byte stands
+where the `62` of `%llud` belongs, and the `Inode:` label appears twice. That is the format
+pointer and the argument slots out of step - printf reading part of its own format as data -
+not a number formatted wrongly. The shape to test is a variadic call whose width argument is
+preceded by a wide integer.
+
+Two limits on the oracles, both measured, and neither is a plan:
+
+- `--interpret` cannot run this image: it refuses `ret x15` (`0xd65f01e0`) at code offset 4.
+  The gap is in the engine's decoder, not in this repository: at `38ab23c6`,
+  `translation-core/src/arm64.rs` matches `RET X30` only and returns `UnsupportedInstruction`
+  for `ret xN` with N != 30. So the first piece is an engine change (a `Return { register }`
+  form, a Barzek PR) and a pin bump here, before any case can be asserted against the
+  interpreter.
+- `--diverge` runs `stat /` to its own end and reports no divergence, and that is expected
+  rather than informative: `DivergenceReport` is built from the snapshot of the **last** body
+  the run entered (`exec.rs`, `divergence`), replayed for up to `DIVERGENCE_INSTRUCTIONS`.
+  A defect inside printf is long past by then, so this oracle cannot see it. Comparing every
+  body entered, not the last, is a change in its own right.
+
+### Candidate oracle: compare every body entered, not the last
+
+Recorded as a candidate, not a decision, so the reasons travel with it.
+
+`--diverge` today builds one `DivergenceReport` from the snapshot of the last body the run
+entered. The candidate is to snapshot every entry and replay each body as it runs, reporting
+the first entry whose translated path and interpreter replay disagree.
+
+Why it is attractive: the disagreement would be localised to one body at one entry with the
+state it was entered with, which is what a report about "this instruction ran differently"
+needs, and it would not depend on a defect happening to survive to the end of the run.
+
+Why it is not chosen yet, and the correction to an earlier reading of it: it does **not**
+avoid needing a second implementation. The replay is the engine's interpreter, so every
+instruction in the compared body has to decode there - `ret xN` still refuses, and a body
+containing it would report a divergence that is the interpreter's gap rather than the
+translator's bug. What it narrows is how much of the image the interpreter must support:
+the bodies actually compared, instead of the whole program as `--interpret` needs. It also
+costs a replay per entry - 81 entries on `busybox stat /` - so the price has to be measured
+before it is adopted.
+
+Neither oracle is free, and the interpreter is the one that has to exist either way: an
+interpreter that reproduces the same 293 bytes as the translated run is a reference before it
+is allowed to disagree.
