@@ -1346,3 +1346,33 @@ noted. `exit=0` means the applet ran to its own end.
 
 This table is the map of what is left: every row that completes is a program that ran to its
 own end, and every row that stops names the syscall or instruction to write next.
+
+## 2 January 2027, 06:50: the discovery record, and two numbers that are not accounted for
+
+Discovery state is per runtime as of `fe9af83`. `MapRecord` holds the map's segments and the
+addresses this run has discovered, and a run's record travels with the runtime it dispatches
+from; a fork's child builds its record from the map `code_map` returns for the child. Before
+that, `segments`, `discovered` and the mirror inside `insert_into_map` were shared across the
+fork, so a body inserted for the child was recorded as done for the parent, whose runtime
+never received it and asked for that address for ever. A discovery is also one body now
+(`body_containing`) rather than the closure `entry_following_bodies` returned.
+
+`busybox stat /` on the pinned image, debug build, `--max-seconds 90`, three runs on the
+machine this was measured on (not the machine behind the 57.6 s figure in the notes - a
+number is only comparable against the same machine, and the baseline here is `f353778`
+measured beside it):
+
+```
+f353778   40.728 s, 41.670 s, 42.06 s   20 discoveries
+fe9af83   28.833 s, 28.546 s, 28.55 s   36 discoveries
+```
+
+Two numbers are **not explained** and are written down as open, not as done:
+
+- the engine is entered 117 times before and 81 after, which is what fewer and larger bodies
+  should look like;
+- steps are 39463 before and 39414 after, and nothing in the change accounts for 49 guest
+  steps. The 26 syscall calls and the 293 bytes of output are identical, so the program's
+  calls did not change; the step count did.
+
+The next measurement is whether those 49 steps are the accounting or the program.
