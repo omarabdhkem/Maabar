@@ -12,7 +12,7 @@ rust-version = "1.90"
 # The engine. Pinned by commit, never by branch: the block entry convention and
 # the cross-function call path are both moving, and every number in this
 # repository was measured at the commit named here.
-translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "1134f3e3a6530e7d58a1a1bb7a15d90ca48f3d9d" }
+translation-core = { git = "https://github.com/omarabdhkem/Barzek", rev = "43bc8790cf49cf2f1895217cbecfb257da1ee255" }
 thiserror = "2"
 
 # The release half of the gate must be able to fail the way the debug half does.
