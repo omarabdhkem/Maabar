@@ -806,6 +806,19 @@ fn run_one_image(
             None => runtime.arm_snapshots(),
         }
     }
+    // Every store that lands in one address range, with the register file at the store. This is
+    // the only instrument that sees inside a block translated whole, where the formatter builds
+    // its line without the dispatcher ever entering a body for it.
+    if let Some(range) = std::env::var("MAABAR_STORE_WATCH").ok() {
+        if let Some((start, end)) = range.split_once(':') {
+            if let (Ok(start), Ok(end)) = (
+                u64::from_str_radix(start.trim_start_matches("0x"), 16),
+                u64::from_str_radix(end.trim_start_matches("0x"), 16),
+            ) {
+                translation_core::runtime::arm_store_watch(start, end, 4096);
+            }
+        }
+    }
     // The every-body comparison: an entry state per body, which carries no memory, so it is
     // affordable for every entry where a `BodySnapshot` is not. Off unless asked for.
     if std::env::var_os("MAABAR_COMPARE_ENTRIES").is_some() {
@@ -1721,6 +1734,33 @@ fn run_loop(
                 state.flags,
                 near.join(","),
                 registers.join(" ")
+            );
+        }
+    }
+    if std::env::var_os("MAABAR_STORE_WATCH").is_some() {
+        let (hits, total) = translation_core::runtime::store_watch_records();
+        eprintln!(
+            "store-watch: {total} store(s) landed in the range, {} held",
+            hits.len()
+        );
+        for hit in hits.iter() {
+            let bytes = hit.value.to_le_bytes();
+            eprintln!(
+                "store 0x{:x} w={} value=0x{:x} {:?} block=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x19=0x{:x} x20=0x{:x} x21=0x{:x}",
+                hit.address,
+                hit.width,
+                hit.value,
+                &bytes[..hit.width as usize],
+                hit.pc,
+                hit.registers[0],
+                hit.registers[1],
+                hit.registers[2],
+                hit.registers[3],
+                hit.registers[4],
+                hit.registers[5],
+                hit.registers[19],
+                hit.registers[20],
+                hit.registers[21]
             );
         }
     }
