@@ -41,6 +41,71 @@ pub fn entry_following_bodies(segments: &[Segment], entry: u64) -> Vec<FunctionB
     bodies_from_seeds(segments, &[entry])
 }
 
+/// The body that contains `address`: one straight run from there to its end.
+///
+/// A discovery site asks this question and only this one - the engine stopped at an
+/// address and needs the body that starts there. `entry_following_bodies` answers a
+/// different question, every body reachable from a seed by following direct branches,
+/// which is what the image's own layout wants and what made a discovery at the resume
+/// point `0x496f78` in the pinned busybox return 4,736 bodies, each one paid for by a map
+/// rebuild. That was the whole cost of `busybox stat /` not finishing.
+///
+/// The run ends the way the extent rule in `bodies_from_seeds` ends: at a terminator or a
+/// word that does not decode. A conditional branch and a call both come back, so the run
+/// carries on through them.
+#[must_use]
+pub fn body_containing(segments: &[Segment], address: u64) -> Option<FunctionBody> {
+    let word_at = |address: u64| -> Option<u32> {
+        segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .find_map(|segment| {
+                let start = segment.vaddr;
+                let bytes = segment.bytes.as_slice();
+                if address >= start && address + 4 <= start + bytes.len() as u64 {
+                    let offset = (address - start) as usize;
+                    Some(u32::from_le_bytes(
+                        bytes[offset..offset + 4].try_into().ok()?,
+                    ))
+                } else {
+                    None
+                }
+            })
+    };
+    let mut end = address;
+    let mut cursor = address;
+    while let Some(word) = word_at(cursor) {
+        end = cursor + 4;
+        let Ok(instruction) = decode(word, 0) else {
+            break;
+        };
+        if matches!(
+            instruction,
+            Arm64Instruction::Branch { .. }
+                | Arm64Instruction::BranchRegister { .. }
+                | Arm64Instruction::BranchLinkRegister { .. }
+                | Arm64Instruction::Return
+                | Arm64Instruction::Exception { .. }
+        ) {
+            break;
+        }
+        cursor += 4;
+    }
+    if end <= address {
+        return None;
+    }
+    let bytes: Vec<u8> = (address..end)
+        .step_by(4)
+        .filter_map(|address| word_at(address).map(|word| word.to_le_bytes()))
+        .flatten()
+        .collect();
+    Some(FunctionBody {
+        name: format!("{address:#x}"),
+        address,
+        bytes,
+    })
+}
+
 /// Every body reachable from any of `seeds` by decoding and following direct branches.
 ///
 /// One walk for the whole seed set rather than one walk per seed: the words already
@@ -362,5 +427,48 @@ mod tests {
         let bodies = entry_following_bodies(&[segment(0x1000, &words)], 0x1000);
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0].bytes.len(), 4);
+    }
+
+    /// A discovery site asks "which body contains this address" and gets one. The image's
+    /// own layout asks for the closure and still gets it. Both are pinned, because the
+    /// closure answer at a resume point is what made `stat /` take minutes: 4,736 bodies
+    /// from one seed at `0x496f78` in the pinned busybox, each paying a map rebuild.
+    #[test]
+    fn a_resume_point_names_the_body_that_contains_it_and_not_the_closure() {
+        // 0x1000 nop, 0x1004 bl 0x1100, 0x1008 cbz x0, .+8, 0x100c ret, 0x1010 ret.
+        let words = [
+            0xd503_201f,
+            0x9400_003f,
+            0xb400_0040,
+            0xd65f_03c0,
+            0xd65f_03c0,
+        ];
+        let segments = [segment(0x1000, &words)];
+        let resume = body_containing(&segments, 0x1008).expect("a body at the resume point");
+        assert_eq!(resume.address, 0x1008);
+        assert_eq!(
+            resume.bytes.len(),
+            8,
+            "the run carries on through a conditional branch and ends at the ret"
+        );
+        let closure: Vec<u64> = entry_following_bodies(&segments, 0x1008)
+            .iter()
+            .map(|body| body.address)
+            .collect();
+        assert_eq!(
+            closure,
+            vec![0x1008, 0x1010],
+            "the same seed through the closure walk is two bodies: the resume point and \
+             the branch target, which is the answer a discovery site does not want"
+        );
+        let layout: Vec<u64> = entry_following_bodies(&segments, 0x1000)
+            .iter()
+            .map(|body| body.address)
+            .collect();
+        assert_eq!(
+            layout,
+            vec![0x1000, 0x1010],
+            "the image's own seed still gets the closure"
+        );
     }
 }

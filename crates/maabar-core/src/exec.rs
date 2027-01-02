@@ -56,9 +56,13 @@ pub const MAX_SYSCALLS: usize = 100_000;
 
 /// How many bodies one run may discover at a refusal site.
 ///
-/// A discovery costs a map rebuild - 39 ms mean per body on the pinned busybox at forty
-/// thousand bodies, after the extent fix in `unit_body_at` - so the bound is what keeps a
-/// guest that branches into garbage from paying it without end.
+/// A discovery costs a map rebuild: about 330 ms on the pinned busybox at forty thousand
+/// bodies, measured with a timer around `code_map` and `TranslationRuntime::new` on
+/// `busybox stat /` (26 rebuilds, 330-570 ms each; `TranslationRuntime::new` is 3.3 ms of
+/// it). The cost is flat in how many bodies the discovery adds and only mildly tied to the
+/// size of the map. The "39 ms mean per body" this comment used to carry was not
+/// reproducible by any division of those numbers, and it steered a reader toward a fix
+/// that would not have helped.
 ///
 /// It was 32, and 32 was too small to be a property of the program: `busybox ls -l` on a
 /// directory with two entries discovers more than that and stopped with the bound's own
