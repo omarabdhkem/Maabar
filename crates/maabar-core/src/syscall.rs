@@ -1456,6 +1456,7 @@ pub fn answer(
         SYS_GETDENTS64 => Ok(Answer::Return(getdents64(arguments, memory, process))),
         SYS_MKDIRAT => Ok(Answer::Return(mkdirat(arguments, memory, process))),
         SYS_UNLINKAT => Ok(Answer::Return(unlinkat(arguments, memory, process))),
+        SYS_LINKAT => Ok(Answer::Return(linkat(arguments, memory, process))),
         SYS_FACCESSAT => Ok(Answer::Return(faccessat(arguments, memory, process))),
         SYS_RENAMEAT => Ok(Answer::Return(renameat(arguments, memory, process))),
         SYS_CHDIR => Ok(Answer::Return(chdir(arguments, memory, process))),
@@ -3288,6 +3289,40 @@ fn faccessat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) 
         0
     } else {
         negated(EACCES)
+    }
+}
+
+/// `linkat(olddirfd, oldpath, newdirfd, newpath, flags)`: a second name for a file.
+///
+/// A hard link is the file itself under another name, so both paths resolve under the root
+/// and a link cannot name something outside it. `flags` carries `AT_SYMLINK_FOLLOW`, which
+/// decides whether a symbolic link at `oldpath` is followed; this emulator has no symbolic
+/// links of its own to follow, so the flag changes nothing here and is accepted rather than
+/// refused - a guest that passes it is asking for the behaviour it already gets.
+fn linkat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    let (old_dirfd, old_path, new_dirfd, new_path) =
+        (arguments[0], arguments[1], arguments[2], arguments[3]);
+    if old_dirfd as u32 != AT_FDCWD as u32 || new_dirfd as u32 != AT_FDCWD as u32 {
+        return negated(EINVAL);
+    }
+    let Some(old_shown) = guest_path(memory, old_path) else {
+        return negated(EFAULT);
+    };
+    let Some(new_shown) = guest_path(memory, new_path) else {
+        return negated(EFAULT);
+    };
+    let Some(root) = process.root.clone() else {
+        return negated(EACCES);
+    };
+    let Some(old) = resolve(&root, process.working_directory(), &old_shown) else {
+        return negated(EACCES);
+    };
+    let Some(new) = resolve(&root, process.working_directory(), &new_shown) else {
+        return negated(EACCES);
+    };
+    match std::fs::hard_link(&old, &new) {
+        Ok(()) => 0,
+        Err(error) => errno_of(&error),
     }
 }
 
@@ -5488,6 +5523,49 @@ mod tests {
             b"not the guest's"
         );
         std::fs::remove_file(&outside).expect("clean up");
+    }
+
+    #[test]
+    fn linkat_gives_a_file_a_second_name_and_the_same_bytes() {
+        let (mut memory, mut process, directory) = rooted();
+        let path = |memory: &mut GuestMemory, name: &str| {
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.push(0);
+            assert!(write_guest(memory, 0x1000, &bytes));
+            0x1000
+        };
+        // Two names in two buffers: one buffer for both would make the second write
+        // overwrite the first and the test would pass a link of a file onto itself.
+        let old = path(&mut memory, "data.txt");
+        let mut second = b"second.txt".to_vec();
+        second.push(0);
+        assert!(write_guest(&mut memory, 0x1100, &second));
+        let new = 0x1100;
+        assert_eq!(
+            answer(
+                SYS_LINKAT,
+                &[(-100i64) as u64, old, (-100i64) as u64, new, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "the link was made"
+        );
+        assert_eq!(
+            std::fs::read(directory.join("second.txt")).expect("the second name reads"),
+            b"abcdef",
+            "a hard link is the same bytes, not a copy"
+        );
+        // A link to a name that is already taken is EEXIST, not a silent replacement.
+        assert_eq!(
+            answer(
+                SYS_LINKAT,
+                &[(-100i64) as u64, old, (-100i64) as u64, new, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EEXIST)))
+        );
     }
 
     #[test]
