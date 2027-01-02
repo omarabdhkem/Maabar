@@ -621,8 +621,14 @@ pub fn run_image_with_step_ceiling(
     root: Option<&std::path::Path>,
     permissions: syscall::Permissions,
     argv: &[Vec<u8>],
+    diverge: bool,
     ceiling: usize,
 ) -> Result<Run, MaabarError> {
+    // `diverge` used to be hardcoded `false` here, and that was the whole of why a run
+    // stopped by `--max-steps` never produced a divergence report: the flag reached one of
+    // the two ways of starting a run and not the other. Stopping just before a known point
+    // is how a body of interest is made the last body entered, so the ceiling path is
+    // exactly the one that needs the instrument.
     run_image_watching_with_argv_and_ceiling(
         image,
         entry_symbol,
@@ -631,7 +637,7 @@ pub fn run_image_with_step_ceiling(
         trace,
         peeks,
         None,
-        false,
+        diverge,
         root,
         permissions,
         argv,
