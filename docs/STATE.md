@@ -1446,3 +1446,24 @@ before it is adopted.
 Neither oracle is free, and the interpreter is the one that has to exist either way: an
 interpreter that reproduces the same 293 bytes as the translated run is a reference before it
 is allowed to disagree.
+
+## 2 January 2027, 08:25: the piped-status rule, and where it has landed
+
+`AGENTS.md` gained one fleet rule: a command whose output is piped reports the pipe's status,
+not its own, so `cargo build 2>&1 | tail -2 && git commit` lands a commit on a red build -
+which it did here today, with a help string that did not compile.
+
+The rule is one bullet, so the bullet is what has to match across the repositories that carry
+the list, not the file (the files are not one hash and were not before this change: Maabar
+carries extra sections and puts the hash paragraph in the middle, Barzek has it at the end).
+
+```
+Maabar        AGENTS.md  b0986b0925dfc35fab13450c96d92cf17e623c2471907ad2d38c5d1cd50475a8
+Barzek        AGENTS.md  15b85164d7979aec248de61f50927ba1572e05e46d1837dbd0463553f7ce3cb9
+OneOS         AGENTS.md  0c7b121ffffbf9ba241baa0755b55b44a496f17d235eb26b17af4354fdb17a6e
+barzek-blood  AGENTS.md  unknown - the clone asks for credentials and this sandbox has none
+```
+
+Three of four carry it. `barzek-blood` is the outstanding one and is named here rather than
+left in a commit message: either it has no `AGENTS.md` or it has an unpatched copy, and
+nobody has read it from here.
