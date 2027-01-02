@@ -47,6 +47,7 @@ pub fn call(number: u64) -> Option<Call> {
         SYS_GETCWD => "getcwd",
         SYS_MKDIRAT => "mkdirat",
         SYS_UNLINKAT => "unlinkat",
+        SYS_LINKAT => "linkat",
         SYS_FACCESSAT => "faccessat",
         SYS_RENAMEAT => "renameat",
         SYS_CHDIR => "chdir",
@@ -1489,7 +1490,7 @@ pub fn answer(
         // restarted - and the failure would surface somewhere else, in a program
         // that had done nothing wrong.
         SYS_RSEQ => Ok(Answer::Return(negated(ENOSYS))),
-        SYS_READLINKAT => Ok(Answer::Return(negated(ENOENT))),
+        SYS_READLINKAT => Ok(Answer::Return(readlinkat(arguments, memory, process))),
         SYS_PPOLL => match ppoll(arguments, memory, process) {
             Some(value) => Ok(Answer::Return(value)),
             None => unanswered,
@@ -1554,7 +1555,6 @@ pub fn answer(
 fn refusal_name(number: u64) -> Option<&'static str> {
     let name = match number {
         SYS_SYMLINKAT => "symlinkat",
-        SYS_LINKAT => "linkat",
         SYS_FCHMODAT => "fchmodat",
         SYS_UTIMENSAT => "utimensat",
         SYS_TRUNCATE => "truncate",
@@ -3324,6 +3324,66 @@ fn linkat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> 
         Ok(()) => 0,
         Err(error) => errno_of(&error),
     }
+}
+
+/// `readlinkat(dirfd, path, buffer, size)`: the target of a symbolic link under the root.
+///
+/// It answered `ENOENT` for every path, which was honest about `/proc/self/exe` - there is
+/// no `/proc` here - and wrong about a link the guest's own tree holds. A link inside the
+/// root is a real link on the host, and a program that reads it should see its target.
+///
+/// The answer is the number of bytes written, with no terminator, truncated to `size` the
+/// way a kernel truncates: a caller that asks for fewer bytes than the target holds gets
+/// that many and no error, and finds out by the count.
+fn readlinkat(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let (dirfd, path, buffer, size) = (arguments[0], arguments[1], arguments[2], arguments[3]);
+    let Some(shown) = guest_path(memory, path) else {
+        return negated(EFAULT);
+    };
+    if dirfd as u32 != AT_FDCWD as u32 {
+        return negated(EINVAL);
+    }
+    let Some(root) = process.root.clone() else {
+        return negated(EACCES);
+    };
+    // The last component must not be followed: that is the whole question the call asks.
+    // `resolve` refuses a path whose final component is a link, which is right for a call
+    // that opens the target and wrong here, so only the directory above it is resolved.
+    let (above, name) = match shown.rfind('/') {
+        Some(0) => ("/".to_owned(), &shown[1..]),
+        Some(index) => (shown[..index].to_owned(), &shown[index + 1..]),
+        None => (".".to_owned(), shown.as_str()),
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return negated(EINVAL);
+    }
+    let Some(above) = resolve(&root, process.working_directory(), &above) else {
+        return negated(EACCES);
+    };
+    let path = above.join(name);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return negated(ENOENT);
+    };
+    if !metadata.file_type().is_symlink() {
+        // A path that is not a link is `EINVAL`, not an empty answer: the call asked the
+        // wrong question of a path that exists.
+        return negated(EINVAL);
+    }
+    let Ok(target) = std::fs::read_link(&path) else {
+        return negated(EINVAL);
+    };
+    let bytes = target.as_os_str().as_bytes();
+    let count = bytes.len().min(size as usize);
+    for (index, byte) in bytes[..count].iter().enumerate() {
+        if memory
+            .write_width(buffer + index as u64, 1, u64::from(*byte))
+            .is_err()
+        {
+            return negated(EFAULT);
+        }
+    }
+    count as u64
 }
 
 /// `unlinkat(dirfd, path, flags)`: 0, or a negative errno.
@@ -5526,6 +5586,71 @@ mod tests {
     }
 
     #[test]
+    fn readlinkat_answers_a_link_under_the_root_and_refuses_a_path_that_is_not_one() {
+        let (mut memory, mut process, directory) = rooted();
+        std::os::unix::fs::symlink("data.txt", directory.join("link.txt")).expect("the link");
+        let mut bytes = b"link.txt".to_vec();
+        bytes.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &bytes));
+        assert_eq!(
+            answer(
+                SYS_READLINKAT,
+                &[(-100i64) as u64, 0x1000, 0x1200, 0x40, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(8)),
+            "eight bytes of target, with no terminator"
+        );
+        let written: Vec<u8> = (0..8)
+            .map(|index| memory.read_width(0x1200 + index, 1).expect("a byte") as u8)
+            .collect();
+        assert_eq!(
+            written, b"data.txt",
+            "the target, not the path that named it"
+        );
+
+        // A smaller buffer is a truncation with a short count, not an error.
+        assert_eq!(
+            answer(
+                SYS_READLINKAT,
+                &[(-100i64) as u64, 0x1000, 0x1200, 3, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(3)),
+            "three bytes asked for, three answered"
+        );
+
+        // A path that is not a link is EINVAL; a path that is not there is ENOENT.
+        let mut regular = b"data.txt".to_vec();
+        regular.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &regular));
+        assert_eq!(
+            answer(
+                SYS_READLINKAT,
+                &[(-100i64) as u64, 0x1000, 0x1200, 0x40, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EINVAL))),
+            "a regular file is not a link"
+        );
+        let mut absent = b"absent.txt".to_vec();
+        absent.push(0);
+        assert!(write_guest(&mut memory, 0x1000, &absent));
+        assert_eq!(
+            answer(
+                SYS_READLINKAT,
+                &[(-100i64) as u64, 0x1000, 0x1200, 0x40, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ENOENT)))
+        );
+    }
+
+    #[test]
     fn linkat_gives_a_file_a_second_name_and_the_same_bytes() {
         let (mut memory, mut process, directory) = rooted();
         let path = |memory: &mut GuestMemory, name: &str| {
@@ -7479,7 +7604,6 @@ mod tests {
         for (number, name) in [
             (276u64, "renameat2"),
             (36, "symlinkat"),
-            (37, "linkat"),
             (53, "fchmodat"),
             (88, "utimensat"),
             (98, "futex"),
@@ -8103,8 +8227,10 @@ mod tests {
                 &mut memory,
                 &mut process
             ),
-            Ok(Answer::Return(negated(ENOENT))),
-            "readlinkat of any path"
+            Ok(Answer::Return(negated(EACCES))),
+            "readlinkat with no root: this process has no tree to read a link out of, so the \
+             answer is the same permission `linkat` gives, not the empty `ENOENT` this call used \
+             to answer for every path whatever the tree held"
         );
     }
 
