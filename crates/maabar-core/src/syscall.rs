@@ -47,6 +47,7 @@ pub fn call(number: u64) -> Option<Call> {
         SYS_GETCWD => "getcwd",
         SYS_MKDIRAT => "mkdirat",
         SYS_UNLINKAT => "unlinkat",
+        SYS_FACCESSAT => "faccessat",
         SYS_RENAMEAT => "renameat",
         SYS_CHDIR => "chdir",
         SYS_PIPE2 => "pipe2",
@@ -1455,6 +1456,7 @@ pub fn answer(
         SYS_GETDENTS64 => Ok(Answer::Return(getdents64(arguments, memory, process))),
         SYS_MKDIRAT => Ok(Answer::Return(mkdirat(arguments, memory, process))),
         SYS_UNLINKAT => Ok(Answer::Return(unlinkat(arguments, memory, process))),
+        SYS_FACCESSAT => Ok(Answer::Return(faccessat(arguments, memory, process))),
         SYS_RENAMEAT => Ok(Answer::Return(renameat(arguments, memory, process))),
         SYS_CHDIR => Ok(Answer::Return(chdir(arguments, memory, process))),
         SYS_PIPE2 => Ok(Answer::Return(pipe2(arguments, memory, process))),
@@ -3242,6 +3244,50 @@ fn mkdirat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) ->
     match std::fs::create_dir(&path) {
         Ok(()) => 0,
         Err(error) => errno_of(&error),
+    }
+}
+
+/// `faccessat(dirfd, path, mode, flags)`: 0 when the guest may use the path as asked.
+///
+/// `rm` asks this before it removes anything, which is why a program that deletes a file
+/// stops here.
+///
+/// The mode bits are `F_OK`, `R_OK`, `W_OK` and `X_OK`, and the answer is the owner's bits
+/// because this process owns every file under its root: it created them. A path that is
+/// not there is `ENOENT`, which is the same answer a kernel gives for `F_OK` on a path
+/// that does not exist - the check is about the path first and the permissions second.
+fn faccessat(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
+    use std::os::unix::fs::PermissionsExt;
+    const X_OK: u64 = 1;
+    const W_OK: u64 = 2;
+    const R_OK: u64 = 4;
+    let (dirfd, path, mode) = (arguments[0], arguments[1], arguments[2]);
+    let Some(shown) = guest_path(memory, path) else {
+        return negated(EFAULT);
+    };
+    if dirfd as u32 != AT_FDCWD as u32 {
+        return negated(EINVAL);
+    }
+    let Some(root) = process.root.clone() else {
+        return negated(EACCES);
+    };
+    let Some(path) = resolve(&root, process.working_directory(), &shown) else {
+        return negated(EACCES);
+    };
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return negated(ENOENT);
+    };
+    if mode == 0 {
+        return 0;
+    }
+    let bits = metadata.permissions().mode();
+    let readable = mode & R_OK == 0 || bits & 0o400 != 0;
+    let writable = mode & W_OK == 0 || bits & 0o200 != 0;
+    let executable = mode & X_OK == 0 || bits & 0o100 != 0;
+    if readable && writable && executable {
+        0
+    } else {
+        negated(EACCES)
     }
 }
 
@@ -5442,6 +5488,70 @@ mod tests {
             b"not the guest's"
         );
         std::fs::remove_file(&outside).expect("clean up");
+    }
+
+    #[test]
+    fn faccessat_answers_about_the_path_and_then_about_the_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut memory, mut process, directory) = rooted();
+        let path = |memory: &mut GuestMemory, name: &str| {
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.push(0);
+            assert!(write_guest(memory, 0x1000, &bytes));
+            0x1000
+        };
+        // F_OK on a file that is there, and on one that is not.
+        let at = path(&mut memory, "data.txt");
+        assert_eq!(
+            answer(
+                SYS_FACCESSAT,
+                &[(-100i64) as u64, at, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "the file is there"
+        );
+        let missing = path(&mut memory, "absent.txt");
+        assert_eq!(
+            answer(
+                SYS_FACCESSAT,
+                &[(-100i64) as u64, missing, 0, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ENOENT))),
+            "and a path that is not there is ENOENT, not EACCES"
+        );
+
+        // The bits come from the file's own mode: a file with no write bit is not
+        // writable, and the same file is still readable.
+        std::fs::set_permissions(
+            directory.join("data.txt"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .expect("take the write bit away");
+        let at = path(&mut memory, "data.txt");
+        assert_eq!(
+            answer(
+                SYS_FACCESSAT,
+                &[(-100i64) as u64, at, 2, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EACCES))),
+            "W_OK on a read-only file is EACCES"
+        );
+        assert_eq!(
+            answer(
+                SYS_FACCESSAT,
+                &[(-100i64) as u64, at, 4, 0, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(0)),
+            "and R_OK on the same file is allowed"
+        );
     }
 
     #[test]

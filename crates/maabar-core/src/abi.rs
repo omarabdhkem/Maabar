@@ -210,6 +210,8 @@ pub mod syscall {
     pub const SYS_TRUNCATE: u64 = 45;
     pub const SYS_UNAME: u64 = 160;
     pub const SYS_UNLINKAT: u64 = 35;
+    /// `faccessat(dirfd, path, mode, flags)`: whether the guest may use the path.
+    pub const SYS_FACCESSAT: u64 = 48;
     pub const SYS_UTIMENSAT: u64 = 88;
     pub const SYS_VMSPLICE: u64 = 75;
     pub const SYS_WAIT4: u64 = 260;
