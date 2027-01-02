@@ -1341,7 +1341,7 @@ noted. `exit=0` means the applet ran to its own end.
 | `rm` | complete after `faccessat` |
 | `du`, `find`, `wc`, `stat` | complete (`stat` needs the SMULH engine) |
 | `ln` | stops: syscall 37 `linkat`, refused by name |
-| `df` | exit 1 - completes with a non-zero status, not a refusal |
+| `df` | exit 1 - completes with a non-zero status, not a refusal; it needs a mount table the model does not have (see below) |
 | `readlink` | exit 1 - completes with a non-zero status |
 
 This table is the map of what is left: every row that completes is a program that ran to its
@@ -1578,3 +1578,34 @@ digits are already written and the argument is still in a register.
 Retracted on the way here: an earlier note claimed record_snapshot fires per engine entry, so the
 oracle could not see chained bodies. runtime.rs:1480 records per chained body; the claim came from
 a comment in exec.rs about engine entries and was never checked against the runtime.
+
+## 2 January 2027, 18:45: statfs answered, and why `df` still is not
+
+`statfs` and `fstatfs` are answered as of `d91cb45` on `statfs-and-fstatfs`. The
+numbers are the host's: the file model is a host directory, so its filesystem is
+the guest's, and `statfs` of the resolved host path fills every field.
+
+`df` is still not complete, and the missing thing is not the call. `busybox df`
+prints its header and then `df: /proc/mounts: No such file or directory`;
+`busybox df /`, which takes a path directly, prints `df: /: can't find mount
+point` with the call answered. `df` asks the mount table where the filesystems
+are, and the file model has no `/proc`. That is a file-model decision, not a
+syscall gap: a synthetic `/proc/mounts` would be truthful enough on its own
+terms, since the guest root really is a host directory, but building `/proc` so
+one applet prints a table is a milestone of its own rather than a line in this
+one.
+
+`busybox stat -f /afile` is the statfs consumer that does reach the call:
+`syscall statfs(0x7fff00000110, 0x7ffefffffc80, ...) -> 0x0`. It then ends on a
+guest fault at `0x5daffe` with nothing printed, which is open. What is
+established: with the call refused (no `--root`, so `ENOENT`) the applet prints
+`stat: can't read file system information for '/afile': No such file or
+directory` and exits 1, so the fault is downstream of a *successful* answer;
+writing 88 bytes instead of 120 into the guest's structure changes nothing, so
+the structure's length is not the cause; and `--peek` at `0x5daffe` reads mapped
+memory holding a copy of the format text, so the address the fault names is
+readable at end of run. The faulting body is `memcpy` entered with
+`x0=0x5db040, x1=0x5daffe, x2=4`, and `x19` holds the same `0x5daffe`, which is
+either a legal read the engine refused or a branch to a data address from a
+pointer that should not hold one. `--interpret` cannot run the path yet: it
+stops at an unsupported vector instruction, `0x6f079604`, at offset 188.
