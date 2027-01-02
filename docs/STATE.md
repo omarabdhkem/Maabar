@@ -1446,3 +1446,38 @@ before it is adopted.
 Neither oracle is free, and the interpreter is the one that has to exist either way: an
 interpreter that reproduces the same 293 bytes as the translated run is a reference before it
 is allowed to disagree.
+
+## 2 January 2027, 08:41: the piped-status rule, and where it has landed
+
+`AGENTS.md` gained one fleet rule: a command whose output is piped reports the pipe's status,
+not its own, so `cargo build 2>&1 | tail -2 && git commit` lands a commit on a red build -
+which it did here today, with a help string that did not compile.
+
+The rule is one bullet, so the bullet is what has to match across the repositories that carry
+the list, not the file. The four files were not one hash before the change and are not now
+(`main` before: Maabar `b0986b09` minus the bullet, Barzek `88910a6c`, OneOS `e736adfd`,
+barzek-blood `862fa9cb`): Maabar carries extra sections and puts the hash paragraph in the
+middle, Barzek has it at the end.
+
+**One of the four carries it on `main`.** The other three are in pull requests, and the hash
+below is what each file will be once its change lands - read it from the branch, not from
+`main`:
+
+```
+                    on main now   after the change   where it is
+Maabar               b0986b09      b0986b09           main, merged as #50 (6d0adae)
+Barzek               88910a6c      15b85164           branch docs/pipe-rule, commit e64aa6b
+OneOS                e736adfd      0c7b121f           pull request #27, commit 5e3bd88
+barzek-blood         862fa9cb      68d30e4c           pull request #75, commit 8490e44
+```
+
+Each of those four is a `sha256sum` of the file, taken on 2 January 2027 between 08:30 and
+08:41. A reader can check both halves of this table: the `main` column against each repository
+now, the other against the branch named beside it.
+
+OneOS has a single `main` (`6a9ed89`, and `git ls-remote` shows nothing else that could be it).
+A bundle offered for it declared that same `6a9ed89` as its parent and then carried a tree with
+429 files missing and 92 exec bits flipped - 522 files changed, 85117 deletions, one insertion -
+because it was built in a filtered working copy rather than in a second `main`. Applying it
+would have deleted the guest runtime to add one line. The rule was made by hand against the real
+tree instead, and the hash above is a hash of that file.
