@@ -912,9 +912,11 @@ fn discover_body(
     if found.is_empty() {
         return Err(MaabarError::CannotResume { address });
     }
+    let mut added: Vec<FunctionBody> = Vec::new();
     for body in found {
         if !bodies.iter().any(|known| known.address == body.address) {
-            bodies.push(body);
+            bodies.push(body.clone());
+            added.push(body);
         }
     }
     bodies.sort_by_key(|body| body.address);
@@ -925,9 +927,136 @@ fn discover_body(
             discovered.len()
         );
     }
-    let (map, fresh) = code_map(bodies, slots)?;
-    *segments = fresh;
-    *runtime = TranslationRuntime::new(map);
+    // The bodies go into the map the run is already using. Rebuilding all of them cost
+    // about 330 ms and threw the translation cache away with it, so every discovery
+    // re-translated what the run had already executed.
+    let _ = slots;
+    for body in &added {
+        let mut bytes = body.bytes.clone();
+        // A body that runs into the region after it is not a region of its own: the engine
+        // refuses an overlap, and this is the same trim `insert_body` would make.
+        if let Some(next) = segments
+            .iter()
+            .map(|(start, _)| *start)
+            .filter(|start| *start > body.address)
+            .min()
+        {
+            let limit = (next - body.address) as usize;
+            if bytes.len() > limit {
+                bytes.truncate(limit);
+            }
+        }
+        if bytes.is_empty() || segments.iter().any(|(start, _)| *start == body.address) {
+            continue;
+        }
+        // Mirror what `insert_body` is about to do to the map: if the body lands inside a
+        // region, that region becomes the head before it, the body, and the tail after it.
+        // The segments list has to say the same thing the map says, or the next discovery
+        // is clipped against a start that no longer exists.
+        let covering = segments.iter().position(|(start, known)| {
+            *start <= body.address && body.address < start + known.len() as u64
+        });
+        let mirror: Option<(usize, u64, Vec<u8>, Vec<u8>)> = covering.map(|index| {
+            let (start, known) = segments[index].clone();
+            let cut = (body.address - start) as usize;
+            let head = known[..cut].to_vec();
+            let tail_start = body.address + bytes.len() as u64;
+            let tail = if tail_start < start + known.len() as u64 {
+                known[(tail_start - start) as usize..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (index, start, head, tail)
+        });
+        runtime
+            .insert_body(body.address, bytes.clone())
+            .map_err(|error| MaabarError::CodeMap {
+                address: body.address,
+                error,
+            })?;
+        match mirror {
+            Some((index, start, head, tail)) => {
+                let mut pieces: Vec<Segment> = Vec::new();
+                if !head.is_empty() {
+                    pieces.push((start, head));
+                }
+                pieces.push((body.address, bytes.clone()));
+                if !tail.is_empty() {
+                    pieces.push((body.address + bytes.len() as u64, tail));
+                }
+                segments.splice(index..=index, pieces);
+            }
+            None => {
+                segments.push((body.address, bytes));
+                segments.sort_by_key(|(start, _)| *start);
+            }
+        }
+    }
+    // A branch in a discovered body can name an address inside another body the map already
+    // holds - a cold path, or a shared epilogue. The rebuild cut that body at the address;
+    // the dispatcher enters only at body starts, so the incremental path has to cut it too
+    // or the target becomes a `NoBodyAtAddress` that the rebuild never produced.
+    for body in &added {
+        for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
+            let pc = body.address + index as u64 * 4;
+            let word = u32::from_le_bytes(*chunk);
+            let end = body.address + body.bytes.len() as u64;
+            // Two kinds of address the rebuild made into starts, and both are made here:
+            // a direct branch target, and the address a call returns to when the call
+            // leaves the body - the dispatcher can only enter a body start, and the word
+            // after a call is where the run is handed back.
+            let mut candidates: Vec<u64> = Vec::new();
+            if let Some(target) = branch_target(word, pc) {
+                candidates.push(target);
+            }
+            if resumes_after(word)
+                && branch_target(word, pc)
+                    .is_none_or(|target| target < body.address || target >= end)
+            {
+                candidates.push(pc + 4);
+            }
+            for target in candidates {
+                let Some((start, bytes)) = segments
+                    .iter()
+                    .find(|(start, bytes)| *start < target && target < start + bytes.len() as u64)
+                    .cloned()
+                else {
+                    continue;
+                };
+                if segments.iter().any(|(known, _)| *known == target) {
+                    continue;
+                }
+                let cut = (target - start) as usize;
+                let mut tail = bytes[cut..].to_vec();
+                if let Some(next) = segments
+                    .iter()
+                    .map(|(known, _)| *known)
+                    .filter(|known| *known > target)
+                    .min()
+                {
+                    let limit = (next - target) as usize;
+                    if tail.len() > limit {
+                        tail.truncate(limit);
+                    }
+                }
+                if tail.is_empty() {
+                    continue;
+                }
+                runtime.insert_body(target, tail.clone()).map_err(|error| {
+                    MaabarError::CodeMap {
+                        address: target,
+                        error,
+                    }
+                })?;
+                if let Some(position) = segments.iter().position(|(known, _)| *known == start) {
+                    segments.splice(
+                        position..=position,
+                        [(start, bytes[..cut].to_vec()), (target, tail)],
+                    );
+                }
+            }
+        }
+    }
     if let Some(capacity) = trace {
         runtime.enable_trace(capacity);
     }
@@ -1679,6 +1808,53 @@ type Segment = (u64, Vec<u8>);
 /// instruction, or past the end of the function, is not mapped: the dispatcher
 /// then refuses it, which is a wall the run reports, where a map entry at an
 /// invented address would be a plausible wrong program.
+/// Replace the one segment a discovered body falls inside with the pieces it leaves behind.
+///
+/// A discovery adds one body and it lands inside a region the map already covers, so that
+/// region becomes the words before the body, the body's own entries, and the words after
+/// it. Everything else stays where it is: the map is 80,000 segments on the pinned busybox
+/// and a rebuild of all of them is about 330 ms, while this is one splice and a memmove.
+///
+/// Returns false when no segment covers the body's start. That is a discovery in a region
+/// the map does not hold at all - a fresh append - and the caller has to insert it rather
+/// than split something.
+///
+/// The entries inside the body are the same rule `entry_segments` applies, because they
+/// come from it: a body is cut at every address a branch inside it names, and at the
+/// address a call returns to, since the dispatcher can only enter an address the map holds
+/// a body at.
+pub fn resegment(segments: &mut Vec<Segment>, body: &FunctionBody) -> bool {
+    let Some(index) = segments.iter().position(|(start, bytes)| {
+        *start <= body.address && body.address < start + bytes.len() as u64
+    }) else {
+        return false;
+    };
+    let (start, bytes) = segments[index].clone();
+    let end = start + bytes.len() as u64;
+    let body_end = body.address + body.bytes.len() as u64;
+    let mut pieces: Vec<Segment> = Vec::new();
+    if start < body.address {
+        let cut = (body.address - start) as usize;
+        pieces.push((start, bytes[..cut].to_vec()));
+    }
+    // The body's own entries, clipped to the region being replaced: a body that runs past
+    // the segment it was found in is the caller's problem, not something to invent bytes
+    // for here.
+    for (entry, entry_bytes) in entry_segments(std::slice::from_ref(body)) {
+        let entry_end = entry + entry_bytes.len() as u64;
+        if entry >= start && entry_end <= end {
+            pieces.push((entry, entry_bytes));
+        }
+    }
+    if body_end < end {
+        let cut = (body_end - start) as usize;
+        pieces.push((body_end, bytes[cut..].to_vec()));
+    }
+    pieces.sort_by_key(|(start, _)| *start);
+    segments.splice(index..=index, pieces);
+    true
+}
+
 fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
     // One index, built once. Every question below - "does this address fall inside some
     // body", "which body holds it" - used to be a linear scan of the whole body list, and
@@ -2210,6 +2386,116 @@ mod map_tests {
             "and the same syscall count"
         );
         assert_eq!(first.steps, second.steps, "and the same step count");
+    }
+
+    /// The engine translates from the middle of a region, not only from its start: the
+    /// entry is resolved with `region_of` and the body is the region from that offset.
+    ///
+    /// This is the case that decides the shape of the discovery path. If it holds, a
+    /// discovered body can go into the map whole and an address inside it is still
+    /// enterable, so the split-at-every-branch-target rule has nothing left to do. If it
+    /// fails, that rule is load-bearing and the incremental path has to reproduce it.
+    #[test]
+    fn the_engine_enters_the_middle_of_a_region() {
+        let mut map = translation_core::CodeMap::new();
+        // `mov x0, #7`, `ret`: the second word is a body the map does not start at.
+        let words = [0xd280_00e0u32, 0xd65f_03c0];
+        map.insert(
+            0x1000,
+            words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        )
+        .expect("one region");
+        let runtime = translation_core::TranslationRuntime::new(map);
+        assert!(
+            runtime.entry(0x1004).is_ok(),
+            "the middle of the region is an entry of its own"
+        );
+        // And the boundary half, which is what makes a coverage check safe: a branch into
+        // the middle of a four-byte instruction is refused by the engine, not by the map
+        // being cut at instruction starts.
+        assert!(
+            runtime.entry(0x1002).is_err(),
+            "an entry that is not on an instruction boundary is refused"
+        );
+    }
+
+    /// A discovered body that lands inside a segment replaces it with the words around it.
+    /// This is the shape a discovery actually has - a body in the middle of a region the
+    /// map already covers - and an off-by-one here puts a byte of the old body in front of
+    /// the new one, which the dispatcher would then enter at the wrong address.
+    #[test]
+    fn a_body_that_splits_a_segment_leaves_the_pieces_around_it() {
+        let mut segments: Vec<Segment> = vec![(0x1000, [0x1f, 0x20, 0x03, 0xd5].repeat(4))];
+        let body = FunctionBody {
+            name: "0x1008".to_owned(),
+            address: 0x1008,
+            bytes: vec![0x1f, 0x20, 0x03, 0xd5],
+        };
+        assert!(
+            resegment(&mut segments, &body),
+            "the body lands inside the segment"
+        );
+        let starts: Vec<u64> = segments.iter().map(|(start, _)| *start).collect();
+        let lengths: Vec<usize> = segments.iter().map(|(_, bytes)| bytes.len()).collect();
+        assert_eq!(
+            starts,
+            vec![0x1000, 0x1008, 0x100c],
+            "the pieces around the body"
+        );
+        assert_eq!(
+            lengths,
+            vec![8, 4, 4],
+            "eight bytes before it, the body, four after"
+        );
+    }
+
+    /// A body whose own branch names a target inside itself is cut at that target, so the
+    /// map gains an entry it did not have - the dispatcher can only enter an address the
+    /// map holds a body at.
+    #[test]
+    fn a_body_that_names_a_target_inside_itself_is_cut_at_the_target() {
+        // 0x1000 `cbz x0, .+8`, then five nops: the target at 0x1008 is inside the body.
+        let mut segments: Vec<Segment> = vec![(
+            0x1000,
+            [
+                0xb400_0040u32,
+                0xd503_201f,
+                0xd503_201f,
+                0xd503_201f,
+                0xd503_201f,
+                0xd503_201f,
+            ]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect(),
+        )];
+        let body = FunctionBody {
+            name: "0x1000".to_owned(),
+            address: 0x1000,
+            bytes: segments[0].1.clone(),
+        };
+        assert!(
+            resegment(&mut segments, &body),
+            "the body covers the segment"
+        );
+        let starts: Vec<u64> = segments.iter().map(|(start, _)| *start).collect();
+        assert_eq!(starts, vec![0x1000, 0x1008], "cut at the target it names");
+        let total: usize = segments.iter().map(|(_, bytes)| bytes.len()).sum();
+        assert_eq!(total, 24, "and no byte is lost or doubled");
+    }
+
+    /// A discovery the map does not cover is not a split: the caller has to insert it.
+    #[test]
+    fn a_body_outside_every_segment_is_not_a_split() {
+        let mut segments: Vec<Segment> = vec![(0x1000, vec![0; 4])];
+        let before = segments.clone();
+        let body = FunctionBody {
+            name: "0x2000".to_owned(),
+            address: 0x2000,
+            bytes: vec![0; 4],
+        };
+        assert!(!resegment(&mut segments, &body), "nothing covers it");
+        assert_eq!(segments, before, "and nothing is replaced");
     }
 
     /// A guest that never ends stops on the bound, and the stop says where: the block it
