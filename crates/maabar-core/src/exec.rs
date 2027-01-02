@@ -2212,6 +2212,39 @@ mod map_tests {
         assert_eq!(first.steps, second.steps, "and the same step count");
     }
 
+    /// A guest that never ends stops on the bound, and the stop says where: the block it
+    /// was entering and the step it had reached. The fixture loops in guest code, so the
+    /// engine comes back to the check between entries - a bound proven only by a deadline
+    /// that has already passed has never stopped a run.
+    #[test]
+    fn a_guest_loop_stops_on_the_wall_clock_bound_and_names_the_block() {
+        let image =
+            Image::parse(&bin_without_sections("loop_forever")).expect("the fixture parses");
+        DEADLINE.with(|bound| {
+            bound.set(Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(20),
+            ))
+        });
+        let run = run_image(&image, None, [0; 6]);
+        DEADLINE.with(|bound| bound.set(None));
+        let error = run.expect_err("a loop that never ends stops on the bound");
+        match error {
+            MaabarError::WallClock { entry, steps } => {
+                // The loop's own body, not the image's entry word by word: a turn through
+                // `svc` resumes at the instruction after it, so the block the run was
+                // entering when the clock ran out is the resume point inside the same
+                // function.
+                assert!(
+                    (image.entry..image.entry + 16).contains(&entry),
+                    "the block is inside the loop: {entry:#x} against the entry {:#x}",
+                    image.entry
+                );
+                assert!(steps > 0, "and the step it had reached: {steps}");
+            }
+            other => panic!("the stop names the bound rather than finishing: {other:?}"),
+        }
+    }
+
     /// A run that never returns is the one failure a pass/fail test cannot see: it hangs
     /// the suite. The bound turns it into a stop that names the block and the step.
     #[test]

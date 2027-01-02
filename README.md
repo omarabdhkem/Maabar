@@ -114,9 +114,9 @@ The census check exists because a change deleted five tests and the suite stayed
 replacement whose range covered more than it was meant to. The census is a list of test names, and
 the check fails when the tree and the list disagree, so removing a test is a visible two-line change
 rather than a suite that is quietly smaller. `scripts/test-census.sh --update` rewrites it. It holds
-249 test names, and the count below is checked rather than trusted.
+250 test names, and the count below is checked rather than trusted.
 
-The last one is the same idea for this page. It holds 60 guest fixtures, and the number of fixtures
+The last one is the same idea for this page. It holds 61 guest fixtures, and the number of fixtures
 and the number of tests above are compared with `scripts/build-guest.sh` and the census by
 `scripts/check-doc-counts.py`, which fails when a count here disagrees with the tree, and also when
 the sentence stating it is gone. So adding a test or a fixture is a change to this page in the same
@@ -183,7 +183,7 @@ You need an x86_64 Linux host and Rust 1.90 or newer.
 git clone https://github.com/omarabdhkem/Maabar
 cd Maabar
 cargo build --workspace
-./scripts/build-guest.sh          # the 60 AArch64 test images
+./scripts/build-guest.sh          # the 61 AArch64 test images
 ./target/debug/maabar guest/bin/sum_bl.elf
 ./target/debug/maabar guest/bin/store_data.elf --layout   # the address space
 ./target/debug/maabar guest/bin/exit_status.elf           # a supervisor call
