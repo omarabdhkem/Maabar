@@ -11,6 +11,18 @@
 //! the tests assert the size and every offset, and that the fields tile the
 //! structure without a gap or an overlap.
 //!
+//! That makes a guest structure here impossible to get wrong in the way a
+//! `#[repr(C)]` one can: there is no compiler to disagree with, and the tiling
+//! test fails on a gap rather than leaving a byte nobody wrote. It does not make
+//! every structure in this engine impossible to get wrong. The one exception is
+//! the host structure a call fills before its fields are copied here - `PollFd`,
+//! `HostStatFs` - which has to be `#[repr(C)]` because the host writes it. Those
+//! are not safe by construction, they are checked: a test ties each one's size and
+//! every offset to the guest structure it feeds, so a host that laid it out
+//! differently fails a test instead of handing the guest half of one field and
+//! half of the next. "This cannot be wrong" and "this is checked where it could be
+//! wrong" are different claims, and only the second one is true of the host side.
+//!
 //! The AArch64 `struct stat` is the kernel's `asm-generic` one, which is what the
 //! `fstat` family fills in on this architecture
 //! (<https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/stat.h>).
