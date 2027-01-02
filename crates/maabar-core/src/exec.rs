@@ -1,6 +1,6 @@
 //! The execution loop.
 //!
-//! One run is: hand the image's function bodies to the engine as a code map,
+//! One run is: hand the image's function loaded_bodies to the engine as a code map,
 //! let the engine's runtime enter the unit at the requested symbol, and read
 //! back what the chain left. The runtime translates a call target when it first
 //! executes and caches it, so a body the chain never reaches is never translated
@@ -9,7 +9,7 @@
 //! A block that leaves early leaves a fault code and no address, so a guest
 //! fault is located by running the same unit again through the interpreter on a
 //! fresh address space, and an exception instruction is located by matching its
-//! encoding against the emulator's own bodies, or, when more than one body
+//! encoding against the emulator's own loaded_bodies, or, when more than one body
 //! carries the word, by replaying the chain with every candidate replaced by a
 //! `brk` that carries its own index. The emulator reports what it located and
 //! says so plainly when it could not locate it; it never guesses.
@@ -54,12 +54,12 @@ pub const HALT_FAULT: u64 = 6;
 /// by a count, and the run fails when it is reached rather than hanging.
 pub const MAX_SYSCALLS: usize = 100_000;
 
-/// How many bodies one run may discover at a refusal site.
+/// How many loaded_bodies one run may discover at a refusal site.
 ///
 /// A discovery costs a map rebuild: about 330 ms on the pinned busybox at forty thousand
-/// bodies, measured with a timer around `code_map` and `TranslationRuntime::new` on
+/// loaded_bodies, measured with a timer around `code_map` and `TranslationRuntime::new` on
 /// `busybox stat /` (26 rebuilds, 330-570 ms each; `TranslationRuntime::new` is 3.3 ms of
-/// it). The cost is flat in how many bodies the discovery adds and only mildly tied to the
+/// it). The cost is flat in how many loaded_bodies the discovery adds and only mildly tied to the
 /// size of the map. The "39 ms mean per body" this comment used to carry was not
 /// reproducible by any division of those numbers, and it steered a reader toward a fix
 /// that would not have helped.
@@ -195,7 +195,7 @@ impl fmt::Display for GuestFault {
 }
 
 /// The result of one run.
-/// How many single-branch bodies a divergence replay follows before it stops.
+/// How many single-branch loaded_bodies a divergence replay follows before it stops.
 const DIVERGENCE_HOPS: usize = 8;
 
 /// How far a divergence replay runs before it gives up.
@@ -251,8 +251,8 @@ pub struct Run {
     /// Where a guest fault happened, when the interpreter reproduced it.
     pub guest_fault: Option<GuestFault>,
     /// The stack pointer before and after each entry into the engine. The emulator
-    /// sees one entry per dispatcher turn, not per body: a unit chains its own bodies,
-    /// so a run of sixteen bodies can be two entries.
+    /// sees one entry per dispatcher turn, not per body: a unit chains its own loaded_bodies,
+    /// so a run of sixteen loaded_bodies can be two entries.
     pub sp_by_entry: Vec<(u64, u64)>,
     /// Eight bytes read from the guest's memory at each address asked for after the
     /// run ended, in the order asked. `None` where the address is not mapped.
@@ -271,7 +271,7 @@ pub struct Run {
     /// the guest `pc` that made it. The newest entry is the instruction that left
     /// the pointer where the end of the run found it.
     pub sp_history: Vec<(u64, u64)>,
-    /// The bodies the run entered, oldest first, when a trace was asked for. The
+    /// The loaded_bodies the run entered, oldest first, when a trace was asked for. The
     /// engine records one entry per translated unit entered, which is not the same as
     /// one per guest call: a unit carries the callee and the return inside it, so a
     /// chain of three calls can be one entry.
@@ -732,8 +732,13 @@ fn run_one_image(
     exec: Option<&ExecRequest>,
     ceiling: Option<usize>,
 ) -> Result<Step, MaabarError> {
-    let mut bodies = image.function_bodies()?;
-    if bodies.is_empty() {
+    // What the loader found in the image: symbol bodies, or the walk's bodies when there are
+    // no symbols. It is *not* the record of what the run can enter - that is `segments`,
+    // which follows the map through every insert and split. Discovery asks `segments`; this
+    // list is read for attribution, the trace and the exception search, and it grows with
+    // each discovery only so those keep working.
+    let mut loaded_bodies = image.function_bodies()?;
+    if loaded_bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
     }
     let entry_address = match entry_symbol {
@@ -744,7 +749,7 @@ fn run_one_image(
             })?,
         None => image.entry,
     };
-    let entry = bodies
+    let entry = loaded_bodies
         .iter()
         .find(|body| body.address == entry_address)
         .map(|body| body.name.clone())
@@ -770,7 +775,7 @@ fn run_one_image(
         )?,
     };
     let arguments = if exec.is_some() { [0u64; 6] } else { arguments };
-    let (map, mut segments) = code_map(&bodies, slots)?;
+    let (map, mut segments) = code_map(&loaded_bodies, slots)?;
     let mut runtime = TranslationRuntime::new(map);
     if let Some(capacity) = trace {
         runtime.enable_trace(capacity);
@@ -805,7 +810,7 @@ fn run_one_image(
     process.reset_for_image(image_end, mapping_top);
     run_loop(
         image,
-        &mut bodies,
+        &mut loaded_bodies,
         entry,
         entry_address,
         arguments,
@@ -877,7 +882,7 @@ fn discoverable_target(error: &TranslationError) -> Option<u64> {
 ///   the ordinary case, not a reentrant one.
 /// - **An address is discovered at most once.** The second stop at the same address is a
 ///   refusal that names it, not another discovery.
-/// - **A run may discover [`MAX_DISCOVERIES`] bodies.** Past that the map is
+/// - **A run may discover [`MAX_DISCOVERIES`] loaded_bodies.** Past that the map is
 ///   order-dependent by construction, and the refusal says so.
 ///
 /// A discovery rebuilds the map and constructs a fresh runtime, because the runtime owns
@@ -889,7 +894,7 @@ fn discoverable_target(error: &TranslationError) -> Option<u64> {
 fn discover_body(
     address: u64,
     image: &Image,
-    bodies: &mut Vec<FunctionBody>,
+    loaded_bodies: &mut Vec<FunctionBody>,
     segments: &mut Vec<Segment>,
     slots: &[(u64, u64)],
     runtime: &mut TranslationRuntime,
@@ -898,6 +903,13 @@ fn discover_body(
     watched_register: Option<u8>,
     diverge: bool,
 ) -> Result<(), MaabarError> {
+    // The map is the record of what the run can enter, so it answers both questions. A
+    // second ask for an address the map already covers is not a repeat: it is a site the
+    // run handed back that the map can already enter, which is what a body inserted by an
+    // earlier discovery and then split by a later one looks like from here.
+    if covered(segments, address) {
+        return Ok(());
+    }
     if !discovered.insert(address) {
         return Err(MaabarError::DiscoveryRepeated { address });
     }
@@ -912,85 +924,32 @@ fn discover_body(
     if found.is_empty() {
         return Err(MaabarError::CannotResume { address });
     }
+    // Which of the loaded_bodies the walk found the map does not already hold. `loaded_bodies` is not
+    // asked: it is what the loader found, and after an insert or a split it can disagree
+    // with the map - a body in it whose bytes were never inserted is in one list and not the
+    // other, and the discovery that should have inserted it was refused as a repeat.
     let mut added: Vec<FunctionBody> = Vec::new();
     for body in found {
-        if !bodies.iter().any(|known| known.address == body.address) {
-            bodies.push(body.clone());
-            added.push(body);
+        if covered(segments, body.address) {
+            continue;
         }
+        loaded_bodies.push(body.clone());
+        added.push(body);
     }
-    bodies.sort_by_key(|body| body.address);
+    loaded_bodies.sort_by_key(|body| body.address);
     if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
         eprintln!(
             "discovery: body at {address:#x}, {} bodies now, {} discovered",
-            bodies.len(),
+            loaded_bodies.len(),
             discovered.len()
         );
     }
-    // The bodies go into the map the run is already using. Rebuilding all of them cost
+    // The loaded_bodies go into the map the run is already using. Rebuilding all of them cost
     // about 330 ms and threw the translation cache away with it, so every discovery
     // re-translated what the run had already executed.
     let _ = slots;
     for body in &added {
-        let mut bytes = body.bytes.clone();
-        // A body that runs into the region after it is not a region of its own: the engine
-        // refuses an overlap, and this is the same trim `insert_body` would make.
-        if let Some(next) = segments
-            .iter()
-            .map(|(start, _)| *start)
-            .filter(|start| *start > body.address)
-            .min()
-        {
-            let limit = (next - body.address) as usize;
-            if bytes.len() > limit {
-                bytes.truncate(limit);
-            }
-        }
-        if bytes.is_empty() || segments.iter().any(|(start, _)| *start == body.address) {
-            continue;
-        }
-        // Mirror what `insert_body` is about to do to the map: if the body lands inside a
-        // region, that region becomes the head before it, the body, and the tail after it.
-        // The segments list has to say the same thing the map says, or the next discovery
-        // is clipped against a start that no longer exists.
-        let covering = segments.iter().position(|(start, known)| {
-            *start <= body.address && body.address < start + known.len() as u64
-        });
-        let mirror: Option<(usize, u64, Vec<u8>, Vec<u8>)> = covering.map(|index| {
-            let (start, known) = segments[index].clone();
-            let cut = (body.address - start) as usize;
-            let head = known[..cut].to_vec();
-            let tail_start = body.address + bytes.len() as u64;
-            let tail = if tail_start < start + known.len() as u64 {
-                known[(tail_start - start) as usize..].to_vec()
-            } else {
-                Vec::new()
-            };
-            (index, start, head, tail)
-        });
-        runtime
-            .insert_body(body.address, bytes.clone())
-            .map_err(|error| MaabarError::CodeMap {
-                address: body.address,
-                error,
-            })?;
-        match mirror {
-            Some((index, start, head, tail)) => {
-                let mut pieces: Vec<Segment> = Vec::new();
-                if !head.is_empty() {
-                    pieces.push((start, head));
-                }
-                pieces.push((body.address, bytes.clone()));
-                if !tail.is_empty() {
-                    pieces.push((body.address + bytes.len() as u64, tail));
-                }
-                segments.splice(index..=index, pieces);
-            }
-            None => {
-                segments.push((body.address, bytes));
-                segments.sort_by_key(|(start, _)| *start);
-            }
-        }
+        insert_into_map(segments, runtime, body)?;
     }
     // A branch in a discovered body can name an address inside another body the map already
     // holds - a cold path, or a shared epilogue. The rebuild cut that body at the address;
@@ -1070,7 +1029,7 @@ fn discover_body(
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     image: &Image,
-    bodies: &mut Vec<FunctionBody>,
+    loaded_bodies: &mut Vec<FunctionBody>,
     entry: String,
     entry_address: u64,
     arguments: [u64; 6],
@@ -1193,8 +1152,12 @@ fn run_loop(
                 } else {
                     None
                 };
-                let site =
-                    attribute_exception(bodies, ExceptionKind::SupervisorCall, immediate, located);
+                let site = attribute_exception(
+                    loaded_bodies,
+                    ExceptionKind::SupervisorCall,
+                    immediate,
+                    located,
+                );
                 let arguments = arguments_of(&context);
                 let registers_before = context.registers;
                 // The watched register's writes since the last supervisor call, kept
@@ -1256,7 +1219,7 @@ fn run_loop(
                             discover_body(
                                 resume,
                                 image,
-                                bodies,
+                                loaded_bodies,
                                 segments,
                                 slots,
                                 runtime,
@@ -1308,7 +1271,7 @@ fn run_loop(
                             discover_body(
                                 resume,
                                 image,
-                                bodies,
+                                loaded_bodies,
                                 segments,
                                 slots,
                                 runtime,
@@ -1321,7 +1284,7 @@ fn run_loop(
                         let pid = 2 + process.children().len() as u64;
                         let mut child_process = process.forked(pid);
                         let mut child_space = space.duplicate()?;
-                        let (child_map, _) = code_map(bodies, slots)?;
+                        let (child_map, _) = code_map(loaded_bodies, slots)?;
                         let mut child_runtime = TranslationRuntime::new(child_map);
                         if let Some(capacity) = trace {
                             child_runtime.enable_trace(capacity);
@@ -1334,7 +1297,7 @@ fn run_loop(
                         child_registers[0] = 0;
                         let mut child_step = run_loop(
                             image,
-                            bodies,
+                            loaded_bodies,
                             entry.clone(),
                             resume,
                             arguments,
@@ -1471,7 +1434,7 @@ fn run_loop(
             Fault::Breakpoint | Fault::Halt => {
                 let kind = exception_kind(fault).expect("the two exception faults");
                 exception = Some(attribute_exception(
-                    bodies,
+                    loaded_bodies,
                     kind,
                     context.exception as u16,
                     None,
@@ -1498,7 +1461,7 @@ fn run_loop(
                     match discover_body(
                         target,
                         image,
-                        bodies,
+                        loaded_bodies,
                         segments,
                         slots,
                         runtime,
@@ -1525,10 +1488,10 @@ fn run_loop(
                         if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
                             eprintln!("refusal during the chain entered at 0x{entry_point:x}");
                         }
-                        let refusal = attribute(segments, bodies, entry_point, &error);
+                        let refusal = attribute(segments, loaded_bodies, entry_point, &error);
                         MaabarError::Refused {
                             refusal: Box::new(refusal),
-                            bodies: bodies.len(),
+                            bodies: loaded_bodies.len(),
                             translations: runtime.translations(),
                             engine_entries,
                             syscalls,
@@ -1563,14 +1526,14 @@ fn run_loop(
                     // for a return, which is a different bug from a return that
                     // should have been refused.
                     let x30 = context.registers[30];
-                    let starts = bodies.iter().any(|body| body.address == x30);
-                    let inside = bodies
+                    let starts = loaded_bodies.iter().any(|body| body.address == x30);
+                    let inside = loaded_bodies
                         .iter()
                         .find(|body| {
                             x30 > body.address && x30 < body.address + body.bytes.len() as u64
                         })
                         .map(|body| body.address);
-                    let segments = entry_segments(bodies);
+                    let segments = entry_segments(loaded_bodies);
                     let map_start = segments.iter().any(|(start, _)| *start == x30);
                     let map_covers = segments
                         .iter()
@@ -1629,7 +1592,7 @@ fn run_loop(
             let mut entry = snapshot.clone();
             let mut found = None;
             for _ in 0..DIVERGENCE_HOPS {
-                let Some(code) = code_at(bodies, entry.pc) else {
+                let Some(code) = code_at(loaded_bodies, entry.pc) else {
                     break;
                 };
                 found = runtime
@@ -1718,7 +1681,7 @@ fn run_loop(
             context.registers[30]
         );
     }
-    let body_names: Vec<String> = bodies.iter().map(|body| body.name.clone()).collect();
+    let body_names: Vec<String> = loaded_bodies.iter().map(|body| body.name.clone()).collect();
     let translations = runtime.translations();
     let peeks: Vec<(u64, Option<u64>)> = peeks
         .iter()
@@ -1775,11 +1738,11 @@ fn run_loop(
 /// The code map a run is entered through: one body per address, and the slots
 /// the caller bound.
 fn code_map(
-    bodies: &[FunctionBody],
+    loaded_bodies: &[FunctionBody],
     slots: &[(u64, u64)],
 ) -> Result<(CodeMap, Vec<Segment>), MaabarError> {
     let mut map = CodeMap::new();
-    let segments = entry_segments(bodies);
+    let segments = entry_segments(loaded_bodies);
     for (address, bytes) in segments.iter().cloned() {
         map.insert(address, bytes)
             .map_err(|error| MaabarError::CodeMap { address, error })?;
@@ -1855,13 +1818,98 @@ pub fn resegment(segments: &mut Vec<Segment>, body: &FunctionBody) -> bool {
     true
 }
 
-fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
+/// Put one discovered body into the map the run is using, and keep `segments` saying what
+/// the map says.
+///
+/// Returns false when there is nothing to insert: the trim emptied the body, or the map
+/// already starts a region at that address. The caller reports those rather than treating
+/// them as failures - a body with no bytes past the next start is a body the map already
+/// covers, and one that is already a start needs nothing.
+fn insert_into_map(
+    segments: &mut Vec<Segment>,
+    runtime: &mut TranslationRuntime,
+    body: &FunctionBody,
+) -> Result<bool, MaabarError> {
+    let mut bytes = body.bytes.clone();
+    // A body that runs into the region after it is not a region of its own: the engine
+    // refuses an overlap, and this is the same trim `insert_body` would make.
+    if let Some(next) = segments
+        .iter()
+        .map(|(start, _)| *start)
+        .filter(|start| *start > body.address)
+        .min()
+    {
+        let limit = (next - body.address) as usize;
+        if bytes.len() > limit {
+            bytes.truncate(limit);
+        }
+    }
+    if bytes.is_empty() || segments.iter().any(|(start, _)| *start == body.address) {
+        return Ok(false);
+    }
+    // Mirror what `insert_body` is about to do to the map: if the body lands inside a
+    // region, that region becomes the head before it, the body, and the tail after it.
+    // The segments list has to say the same thing the map says, or the next discovery
+    // is clipped against a start that no longer exists.
+    let covering = segments.iter().position(|(start, known)| {
+        *start <= body.address && body.address < start + known.len() as u64
+    });
+    let mirror: Option<(usize, u64, Vec<u8>, Vec<u8>)> = covering.map(|index| {
+        let (start, known) = segments[index].clone();
+        let cut = (body.address - start) as usize;
+        let head = known[..cut].to_vec();
+        let tail_start = body.address + bytes.len() as u64;
+        let tail = if tail_start < start + known.len() as u64 {
+            known[(tail_start - start) as usize..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (index, start, head, tail)
+    });
+    runtime
+        .insert_body(body.address, bytes.clone())
+        .map_err(|error| MaabarError::CodeMap {
+            address: body.address,
+            error,
+        })?;
+    match mirror {
+        Some((index, start, head, tail)) => {
+            let mut pieces: Vec<Segment> = Vec::new();
+            if !head.is_empty() {
+                pieces.push((start, head));
+            }
+            pieces.push((body.address, bytes.clone()));
+            if !tail.is_empty() {
+                pieces.push((body.address + bytes.len() as u64, tail));
+            }
+            segments.splice(index..=index, pieces);
+        }
+        None => {
+            segments.push((body.address, bytes));
+            segments.sort_by_key(|(start, _)| *start);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `address` falls inside a region the map holds.
+///
+/// This is the record discovery asks, because it is the record the engine consults: a
+/// region is what the run can enter. `loaded_bodies` is not asked - it is what the loader found,
+/// and after an insert or a split the two can disagree.
+fn covered(segments: &[Segment], address: u64) -> bool {
+    segments
+        .iter()
+        .any(|(start, bytes)| *start <= address && address < start + bytes.len() as u64)
+}
+
+fn entry_segments(loaded_bodies: &[FunctionBody]) -> Vec<Segment> {
     // One index, built once. Every question below - "does this address fall inside some
     // body", "which body holds it" - used to be a linear scan of the whole body list, and
-    // on the pinned busybox that made one map rebuild cost 8.8 seconds: 23,518 bodies
+    // on the pinned busybox that made one map rebuild cost 8.8 seconds: 23,518 loaded_bodies
     // times 23,518 starts. The map rebuild is on the path of every discovery, so the scan
-    // is a binary search over bodies sorted by address instead.
-    let mut ordered: Vec<&FunctionBody> = bodies.iter().collect();
+    // is a binary search over loaded_bodies sorted by address instead.
+    let mut ordered: Vec<&FunctionBody> = loaded_bodies.iter().collect();
     ordered.sort_by_key(|body| body.address);
     let holder = |address: u64| -> Option<&FunctionBody> {
         let index = ordered.partition_point(|body| body.address <= address);
@@ -1869,7 +1917,7 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
         (address < body.address + body.bytes.len() as u64).then_some(body)
     };
 
-    let mut starts: Vec<u64> = bodies.iter().map(|body| body.address).collect();
+    let mut starts: Vec<u64> = loaded_bodies.iter().map(|body| body.address).collect();
     for body in &ordered {
         let end = body.address + body.bytes.len() as u64;
         for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
@@ -1892,7 +1940,7 @@ fn entry_segments(bodies: &[FunctionBody]) -> Vec<Segment> {
             // branch sits in: a function's tail branching into the middle of another
             // function is how a cold path or a shared epilogue is written. Where it lands
             // decides which body is split, and no address is ever claimed twice, because
-            // the bodies the map was given do not overlap - `CodeMap::insert` refuses a
+            // the loaded_bodies the map was given do not overlap - `CodeMap::insert` refuses a
             // region that does. A target on no body's bytes is in a gap or past the end of
             // a function and is not mapped; the dispatcher refuses it.
             if target % 4 == 0 && holder(target).is_some() {
@@ -1974,8 +2022,8 @@ fn signed_words(immediate: u32, bits: u32) -> i64 {
 }
 
 /// The code from `address` to the end of the body that holds it.
-fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
-    let body = bodies
+fn code_at(loaded_bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
+    let body = loaded_bodies
         .iter()
         .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)?;
     let offset = (address - body.address) as usize;
@@ -1984,8 +2032,8 @@ fn code_at(bodies: &[FunctionBody], address: u64) -> Option<Vec<u8>> {
 
 /// The name of the function that holds `address`. The offset, where a caller
 /// needs one, is carried beside this rather than in it.
-fn name_of(bodies: &[FunctionBody], address: u64) -> String {
-    match bodies
+fn name_of(loaded_bodies: &[FunctionBody], address: u64) -> String {
+    match loaded_bodies
         .iter()
         .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
     {
@@ -1996,12 +2044,12 @@ fn name_of(bodies: &[FunctionBody], address: u64) -> String {
 
 /// The body an address falls in, with the offset the address sits at inside it.
 ///
-/// `name+0x4` is the difference between "it is in one of these bodies" and "it
+/// `name+0x4` is the difference between "it is in one of these loaded_bodies" and "it
 /// is at +0x4 in this one", and the second is what makes a refusal diagnosable
 /// without opening the library. `name_of` stays name-only for the fields that
 /// already carry the offset beside them.
-fn name_and_offset(bodies: &[FunctionBody], address: u64) -> String {
-    match bodies
+fn name_and_offset(loaded_bodies: &[FunctionBody], address: u64) -> String {
+    match loaded_bodies
         .iter()
         .find(|body| address >= body.address && address < body.address + body.bytes.len() as u64)
     {
@@ -2020,8 +2068,8 @@ fn arguments_of(context: &GuestContext) -> [u64; 6] {
 /// Find the address of the exception instruction a chain just stopped on.
 ///
 /// The engine reports the kind and the immediate and no address, so the emulator
-/// finds it in its own bodies. One body carrying the word is the answer. Several
-/// bodies carrying it is the common case, because an image's supervisor calls are
+/// finds it in its own loaded_bodies. One body carrying the word is the answer. Several
+/// loaded_bodies carrying it is the common case, because an image's supervisor calls are
 /// all `svc #0`, and then the address is measured rather than guessed: the chain
 /// is replayed from the same entry and the same state over a map in which every
 /// candidate carries a `brk` whose immediate is its index. The guest cannot tell
@@ -2044,17 +2092,17 @@ fn exception_kind(fault: Fault) -> Option<ExceptionKind> {
 ///
 /// The engine reports the kind and the immediate but not the address, so the
 /// emulator builds the word the instruction must be and looks for it in its own
-/// bodies. One match is the answer; several are reported as candidates, because
+/// loaded_bodies. One match is the answer; several are reported as candidates, because
 /// picking the first would be a guess. A caller that has already measured the
 /// address passes it in, and then the report names the body it falls in.
 fn attribute_exception(
-    bodies: &[FunctionBody],
+    loaded_bodies: &[FunctionBody],
     kind: ExceptionKind,
     immediate: u16,
     located: Option<u64>,
 ) -> Exception {
     if let Some(address) = located {
-        let body = bodies.iter().find(|body| {
+        let body = loaded_bodies.iter().find(|body| {
             address >= body.address && address < body.address + body.bytes.len() as u64
         });
         return Exception {
@@ -2073,7 +2121,7 @@ fn attribute_exception(
         candidates: Vec::new(),
     }
     .word();
-    let matches: Vec<(&FunctionBody, usize)> = bodies
+    let matches: Vec<(&FunctionBody, usize)> = loaded_bodies
         .iter()
         .flat_map(|body| {
             body.bytes
@@ -2104,13 +2152,13 @@ fn attribute_exception(
 /// Name the body a refused word, register or indirect call belongs to.
 ///
 /// The engine's refusal carries a body-relative offset and no body identity, so
-/// the emulator matches it back against its own bodies: by word and offset for
+/// the emulator matches it back against its own loaded_bodies: by word and offset for
 /// an unsupported instruction, by offset alone for a register or a call through
 /// one. One match is the answer; several are reported as candidates rather than
 /// resolved by picking the first.
 fn attribute(
     segments: &[Segment],
-    bodies: &[FunctionBody],
+    loaded_bodies: &[FunctionBody],
     entered: u64,
     error: &TranslationError,
 ) -> Refusal {
@@ -2124,9 +2172,9 @@ fn attribute(
         } => (None, *offset, Some(*register)),
         _ => (None, 0, None),
     };
-    // A word identifies its bodies; an offset on its own does not. Without a word
+    // A word identifies its loaded_bodies; an offset on its own does not. Without a word
     // every body long enough to hold four bytes at that offset would match, and the
-    // first of them is not an attribution but the order the bodies happen to be in.
+    // first of them is not an attribution but the order the loaded_bodies happen to be in.
     let Some(word) = word else {
         return Refusal {
             symbol: None,
@@ -2160,20 +2208,20 @@ fn attribute(
     let entered_match = matches.iter().copied().find(|address| *address == entered);
     if let Some(address) = entered_match.or_else(|| matches.first().copied()) {
         return Refusal {
-            symbol: Some(name_of(bodies, address)),
+            symbol: Some(name_of(loaded_bodies, address)),
             address: Some(address),
             word: Some(word),
             register,
             offset,
             candidates: matches
                 .iter()
-                .map(|entry| name_and_offset(bodies, *entry))
+                .map(|entry| name_and_offset(loaded_bodies, *entry))
                 .collect(),
         };
     }
     // The engine's offset is relative to a body it does not name, so a word that
     // sits further into its body than that offset never matches above. Search the
-    // bodies for the word at any aligned offset instead of reporting an
+    // loaded_bodies for the word at any aligned offset instead of reporting an
     // unattributable refusal: one occurrence names the body and the address, and
     // several are reported as candidates rather than resolved by picking one.
     let mut found: Vec<u64> = Vec::new();
@@ -2198,14 +2246,14 @@ fn attribute(
                 .next()
                 .unwrap_or(*address);
             Refusal {
-                symbol: Some(name_of(bodies, *address)),
+                symbol: Some(name_of(loaded_bodies, *address)),
                 address: Some(entry),
                 word: Some(word),
                 register,
                 offset: (address - entry) as usize,
                 candidates: found
                     .iter()
-                    .map(|entry| name_and_offset(bodies, *entry))
+                    .map(|entry| name_and_offset(loaded_bodies, *entry))
                     .collect(),
             }
         }
@@ -2233,8 +2281,8 @@ fn localise(
     arguments: [u64; 6],
     step_budget: usize,
 ) -> Option<GuestFault> {
-    let bodies = image.function_bodies().ok()?;
-    let unit_bodies: Vec<UnitBody<'_>> = bodies
+    let loaded_bodies = image.function_bodies().ok()?;
+    let unit_bodies: Vec<UnitBody<'_>> = loaded_bodies
         .iter()
         .map(|body| UnitBody {
             address: body.address,
@@ -2271,11 +2319,11 @@ mod map_tests {
     /// read `memset` send them to whichever one the name finder reached first.
     #[test]
     fn a_candidate_names_its_body_and_its_offset() {
-        let bodies = vec![body(0x1000, &[NOP, NOP, NOP, NOP])];
-        assert_eq!(name_and_offset(&bodies, 0x1000), "body-1000+0x0");
-        assert_eq!(name_and_offset(&bodies, 0x1008), "body-1000+0x8");
+        let loaded_bodies = vec![body(0x1000, &[NOP, NOP, NOP, NOP])];
+        assert_eq!(name_and_offset(&loaded_bodies, 0x1000), "body-1000+0x0");
+        assert_eq!(name_and_offset(&loaded_bodies, 0x1008), "body-1000+0x8");
         assert_eq!(
-            name_and_offset(&bodies, 0x2000),
+            name_and_offset(&loaded_bodies, 0x2000),
             "0x2000",
             "an address in no body is named by its address, not by a body"
         );
@@ -2298,8 +2346,8 @@ mod map_tests {
 
     #[test]
     fn a_branch_target_after_a_return_becomes_an_entry_of_its_own() {
-        let bodies = [body(0x1000, &[b(0x1000, 0x1010), NOP, NOP, RET, NOP, RET])];
-        let segments = entry_segments(&bodies);
+        let loaded_bodies = [body(0x1000, &[b(0x1000, 0x1010), NOP, NOP, RET, NOP, RET])];
+        let segments = entry_segments(&loaded_bodies);
         assert_eq!(
             segments
                 .iter()
@@ -2314,9 +2362,9 @@ mod map_tests {
 
     /// The fixture in `guest/bin` with its section headers removed.
     ///
-    /// `fork_child.elf` carries a symbol table, and an image with symbols takes its bodies
+    /// `fork_child.elf` carries a symbol table, and an image with symbols takes its loaded_bodies
     /// from that table and never refuses a call. The same program with the section headers
-    /// zeroed has no symbols, so its bodies come from the code map and the walk, and its
+    /// zeroed has no symbols, so its loaded_bodies come from the code map and the walk, and its
     /// child stops where the map has nothing - which is the only way to reach a discovery
     /// inside a child's run. `e_shoff`, `e_shnum` and `e_shstrndx` are the three fields that
     /// name the section headers; nothing else in the file changes.
@@ -2359,7 +2407,7 @@ mod map_tests {
     ///
     /// The tight bound here is four, and four is the number to keep: once the walk starts
     /// from the entry point and the pointers the image carries, this fixture enters four
-    /// bodies the map does not already hold. It needed six before the pointer seeds were in
+    /// loaded_bodies the map does not already hold. It needed six before the pointer seeds were in
     /// the walk, and six was not enough to reach the program's own end - the run exited 1
     /// instead of 42. The bound below the fixture's number must still stop the run; that
     /// assertion is what keeps this test able to fail, and it is checked first.
@@ -2386,6 +2434,64 @@ mod map_tests {
             "and the same syscall count"
         );
         assert_eq!(first.steps, second.steps, "and the same step count");
+    }
+
+    /// The map is the record discovery asks, and it still covers a body a later insert
+    /// split.
+    ///
+    /// This is the divergence that made `DiscoveryRepeated` reachable: a body can be in
+    /// `loaded_bodies` and not in the map - skipped because the trim emptied it, or split away by a
+    /// later insert - and a discovery that answered from the body list refused the next ask
+    /// for that address as a repeat. The question is whether the map covers the address, and
+    /// after a split the pieces around it do.
+    #[test]
+    fn a_body_inserted_and_then_split_is_still_covered_by_the_map() {
+        let nop = [0x1f, 0x20, 0x03, 0xd5];
+        let mut map = CodeMap::new();
+        let mut segments: Vec<Segment> = vec![(0x1000, nop.repeat(8))];
+        map.insert(0x1000, nop.repeat(8)).expect("one region");
+        let mut runtime = TranslationRuntime::new(map);
+
+        let first = FunctionBody {
+            name: "0x1010".to_owned(),
+            address: 0x1010,
+            bytes: nop.repeat(4),
+        };
+        assert!(
+            insert_into_map(&mut segments, &mut runtime, &first).expect("the first body"),
+            "the first body goes in"
+        );
+        assert!(
+            covered(&segments, 0x1010),
+            "the map holds it after the insert"
+        );
+
+        let second = FunctionBody {
+            name: "0x1014".to_owned(),
+            address: 0x1014,
+            bytes: nop.repeat(2),
+        };
+        assert!(
+            insert_into_map(&mut segments, &mut runtime, &second).expect("the second body"),
+            "the second body goes in"
+        );
+        assert!(
+            covered(&segments, 0x1010),
+            "still covered after the later insert split it"
+        );
+        assert!(
+            covered(&segments, 0x1014),
+            "and the split address is covered"
+        );
+        let total: usize = segments.iter().map(|(_, bytes)| bytes.len()).sum();
+        assert_eq!(total, 32, "no byte is lost or doubled by the split");
+        let mut starts: Vec<u64> = segments.iter().map(|(start, _)| *start).collect();
+        starts.sort_unstable();
+        assert_eq!(
+            starts,
+            vec![0x1000, 0x1010, 0x1014, 0x101c],
+            "four regions, in order"
+        );
     }
 
     /// The engine translates from the middle of a region, not only from its start: the
@@ -2595,11 +2701,11 @@ mod map_tests {
     /// suspended in its own run, and the parent still finishes as it would alone.
     ///
     /// The fork path runs the child with `run_loop` inside the parent's `run_loop`, handing
-    /// it the same `bodies` and `segments`. So a refusal in the child discovers a body into
+    /// it the same `loaded_bodies` and `segments`. So a refusal in the child discovers a body into
     /// the parent's vector, under a parent whose runtime keeps the map it was built with.
     /// That is the reentrancy the map's invariant has to survive, and this test forces it
     /// rather than hoping it does not happen: the fixture is `fork_child` without its
-    /// section headers, so its bodies come from the map and the walk, and the child's first
+    /// section headers, so its loaded_bodies come from the map and the walk, and the child's first
     /// call is one the map does not hold.
     ///
     /// What must hold: the parent's own result does not move. It exits 9 - the status it
@@ -2637,7 +2743,7 @@ mod map_tests {
         );
     }
 
-    /// Two runs of the same image discover the same bodies in the same order, so a refusal
+    /// Two runs of the same image discover the same loaded_bodies in the same order, so a refusal
     /// that names an address reproduces tomorrow. Nothing in the walk or the discovery
     /// queue iterates a hash map or a hash set.
     #[test]
@@ -2690,19 +2796,19 @@ mod map_tests {
             return;
         };
         let image = Image::parse(&bytes).expect("parse");
-        let bodies = image.function_bodies().expect("bodies");
+        let loaded_bodies = image.function_bodies().expect("loaded_bodies");
         let mut best = std::time::Duration::MAX;
         for _ in 0..5 {
             let started = std::time::Instant::now();
-            let (map, segments) = code_map(&bodies, &[]).expect("map");
+            let (map, segments) = code_map(&loaded_bodies, &[]).expect("map");
             let elapsed = started.elapsed();
             assert_eq!(segments.len(), segments.len(), "keeps the map alive");
             assert!(std::hint::black_box(&map).region_of(0x400580).is_some() || true);
             best = best.min(elapsed);
         }
         eprintln!(
-            "busybox: {} bodies, one map rebuild {:.3} ms (best of 5)",
-            bodies.len(),
+            "busybox: {} loaded_bodies, one map rebuild {:.3} ms (best of 5)",
+            loaded_bodies.len(),
             best.as_secs_f64() * 1000.0
         );
     }
@@ -2714,8 +2820,8 @@ mod map_tests {
     #[test]
     fn a_register_call_makes_its_return_address_an_entry() {
         // `blr x21` at 0x1000, `ret` at 0x1004, `ret` at 0x1008.
-        let bodies = [body(0x1000, &[0xd63f_02a0, NOP, RET])];
-        let segments = entry_segments(&bodies);
+        let loaded_bodies = [body(0x1000, &[0xd63f_02a0, NOP, RET])];
+        let segments = entry_segments(&loaded_bodies);
         let starts: Vec<u64> = segments.iter().map(|(address, _)| *address).collect();
         assert_eq!(
             starts,
@@ -2728,8 +2834,8 @@ mod map_tests {
     fn a_conditional_branch_that_leaves_the_body_makes_its_fall_through_an_entry() {
         // The musl fixture's shape: a `cbz` whose target is the body's last word, so the
         // branch leaves the region and the engine hands the run back at the fall-through.
-        let bodies = [body(0x10104b0, &[0xb400_0082, NOP, NOP, RET])];
-        let segments = entry_segments(&bodies);
+        let loaded_bodies = [body(0x10104b0, &[0xb400_0082, NOP, NOP, RET])];
+        let segments = entry_segments(&loaded_bodies);
         let starts: Vec<u64> = segments.iter().map(|(address, _)| *address).collect();
         assert_eq!(
             starts,
@@ -2745,8 +2851,8 @@ mod map_tests {
         // the branch and resumes the run at the fall-through, so the map has to hold a
         // body there - `NoBodyAtAddress` on an address the run was about to execute is
         // how the musl fixture stopped at 0x10104b4 before this rule.
-        let bodies = [body(0x1000, &[b_eq(0x1000, 0x1008), NOP, NOP, RET])];
-        let segments = entry_segments(&bodies);
+        let loaded_bodies = [body(0x1000, &[b_eq(0x1000, 0x1008), NOP, NOP, RET])];
+        let segments = entry_segments(&loaded_bodies);
         assert_eq!(
             segments
                 .iter()
@@ -2761,8 +2867,8 @@ mod map_tests {
 
     #[test]
     fn a_target_outside_every_body_is_not_mapped() {
-        let bodies = [body(0x1000, &[b(0x1000, 0x2000), RET])];
-        let segments = entry_segments(&bodies);
+        let loaded_bodies = [body(0x1000, &[b(0x1000, 0x2000), RET])];
+        let segments = entry_segments(&loaded_bodies);
         assert_eq!(
             segments
                 .iter()
@@ -2775,11 +2881,11 @@ mod map_tests {
 
     #[test]
     fn a_target_in_another_body_splits_that_body() {
-        let bodies = [
+        let loaded_bodies = [
             body(0x1000, &[b(0x1000, 0x2008), RET]),
             body(0x2000, &[NOP, RET, NOP, RET]),
         ];
-        let segments = entry_segments(&bodies);
+        let segments = entry_segments(&loaded_bodies);
         assert_eq!(
             segments
                 .iter()
@@ -2808,14 +2914,14 @@ mod attribution_tests {
         // The engine's offset is relative to a body it does not name, so a word at
         // offset 0 of that body arrives here as an offset that matches no body's
         // first word. The body is named by finding the word, not by giving up.
-        let bodies = [
+        let loaded_bodies = [
             body(0x1000, "first", &[0xd503_201f, 0xd503_201f]),
             body(0x2000, "second", &[0xd503_201f, 0xd503_201f, 0xf27e_001f]),
         ];
-        let segments = entry_segments(&bodies);
+        let segments = entry_segments(&loaded_bodies);
         let refusal = attribute(
             &segments,
-            &bodies,
+            &loaded_bodies,
             0x2000,
             &TranslationError::UnsupportedInstruction {
                 word: 0xf27e_001f,
@@ -2835,14 +2941,14 @@ mod attribution_tests {
 
     #[test]
     fn a_word_in_two_bodies_reports_both_rather_than_picking_one() {
-        let bodies = [
+        let loaded_bodies = [
             body(0x1000, "first", &[0xd503_201f, 0xf27e_001f]),
             body(0x2000, "second", &[0xd503_201f, 0xf27e_001f]),
         ];
-        let segments = entry_segments(&bodies);
+        let segments = entry_segments(&loaded_bodies);
         let refusal = attribute(
             &segments,
-            &bodies,
+            &loaded_bodies,
             0,
             &TranslationError::UnsupportedInstruction {
                 word: 0xf27e_001f,
@@ -2861,11 +2967,11 @@ mod attribution_tests {
         // A register error carries an offset and no word, so no body can be
         // named: every body long enough to hold four bytes at that offset would
         // match, and the first of them is not an attribution.
-        let bodies = [body(0x1000, "first", &[0xd503_201f, 0xd503_201f])];
-        let segments = entry_segments(&bodies);
+        let loaded_bodies = [body(0x1000, "first", &[0xd503_201f, 0xd503_201f])];
+        let segments = entry_segments(&loaded_bodies);
         let refusal = attribute(
             &segments,
-            &bodies,
+            &loaded_bodies,
             0x1000,
             &TranslationError::UnsupportedRegister {
                 register: 31,
@@ -2909,8 +3015,8 @@ pub fn interpret_image(
     entry_symbol: Option<&str>,
     arguments: [u64; 6],
 ) -> Result<InterpretRun, MaabarError> {
-    let bodies = image.function_bodies()?;
-    if bodies.is_empty() {
+    let loaded_bodies = image.function_bodies()?;
+    if loaded_bodies.is_empty() {
         return Err(MaabarError::NoFunctionBodies);
     }
     let entry_address = match entry_symbol {
@@ -2921,7 +3027,7 @@ pub fn interpret_image(
             })?,
         None => image.entry,
     };
-    let unit_bodies: Vec<UnitBody<'_>> = bodies
+    let unit_bodies: Vec<UnitBody<'_>> = loaded_bodies
         .iter()
         .map(|body| UnitBody {
             address: body.address,
