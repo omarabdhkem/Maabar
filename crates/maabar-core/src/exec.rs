@@ -886,6 +886,9 @@ fn discoverable_target(error: &TranslationError) -> Option<u64> {
 ///   the ordinary case, not a reentrant one.
 /// - **An address is discovered at most once.** The second stop at the same address is a
 ///   refusal that names it, not another discovery.
+/// - **A discovery is one body.** The address the engine refused is the body's start and
+///   the body is the straight run from there to its end, not every body a branch from
+///   there can reach.
 /// - **A run may discover [`MAX_DISCOVERIES`] loaded_bodies.** Past that the map is
 ///   order-dependent by construction, and the refusal says so.
 ///
@@ -921,22 +924,23 @@ fn discover_body(
             address,
         });
     }
-    // The walk from this address: the body starts here, and a direct branch names another.
-    let found = crate::discover::entry_following_bodies(&image.segments, address);
-    if found.is_empty() {
+    // The body that starts at this address, and only that one. `entry_following_bodies`
+    // answers a different question - every body reachable from a seed by following direct
+    // branches - and at the resume point `0x496f78` in the pinned busybox it returned 4,736
+    // bodies where one was asked for, each one inserted and cut. A refusal site already
+    // knows the exact address the engine could not enter, so the walk here is one straight
+    // run from that address to its end.
+    let Some(found) = crate::discover::body_containing(&image.segments, address) else {
         return Err(MaabarError::CannotResume { address });
-    }
-    // Which of the loaded_bodies the walk found the map does not already hold. `loaded_bodies` is not
-    // asked: it is what the loader found, and after an insert or a split it can disagree
-    // with the map - a body in it whose bytes were never inserted is in one list and not the
-    // other, and the discovery that should have inserted it was refused as a repeat.
+    };
+    // The map, not `loaded_bodies`, decides whether this body is new: `loaded_bodies` is
+    // what the loader found, and after an insert or a split it can disagree with the map - a
+    // body in it whose bytes were never inserted is in one list and not the other, and the
+    // discovery that should have inserted it was refused as a repeat.
     let mut added: Vec<FunctionBody> = Vec::new();
-    for body in found {
-        if record.covered(body.address) {
-            continue;
-        }
-        loaded_bodies.push(body.clone());
-        added.push(body);
+    if !record.covered(found.address) {
+        loaded_bodies.push(found.clone());
+        added.push(found);
     }
     loaded_bodies.sort_by_key(|body| body.address);
     if std::env::var_os("MAABAR_DISCOVERY_DEBUG").is_some() {
@@ -1175,7 +1179,11 @@ fn run_loop(
                         // address of a call the static walk never took. That is what
                         // discovery is for: the run names the address it is missing, so the
                         // loader finds that one body now instead of predicting it.
-                        if !record.starts_at(resume) {
+                        // Coverage is the right question at a resume address: it is the
+                        // word after an `svc` or a call, a boundary by construction, and the
+                        // engine enters the middle of a region. Asking for a body *start*
+                        // here discovered a body over an address the map already held.
+                        if !record.covered(resume) {
                             discover_body(
                                 resume,
                                 image,
@@ -1226,7 +1234,11 @@ fn run_loop(
                         // address of a call the static walk never took. That is what
                         // discovery is for: the run names the address it is missing, so the
                         // loader finds that one body now instead of predicting it.
-                        if !record.starts_at(resume) {
+                        // Coverage is the right question at a resume address: it is the
+                        // word after an `svc` or a call, a boundary by construction, and the
+                        // engine enters the middle of a region. Asking for a body *start*
+                        // here discovered a body over an address the map already held.
+                        if !record.covered(resume) {
                             discover_body(
                                 resume,
                                 image,
@@ -1433,6 +1445,13 @@ fn run_loop(
                         diverge,
                     ) {
                         Ok(()) => {
+                            // A step inside a chain may enter only an address a body
+                            // starts at, and coverage is not that: a call target inside a
+                            // region the map already holds - a cold path, a shared
+                            // epilogue - is a start the map has to be given. Without the
+                            // cut the run re-enters, the engine refuses the same address,
+                            // and discovery answers "covered, nothing to do" for ever.
+                            record.cut_at(runtime, target)?;
                             entry_point = target;
                             continue;
                         }
@@ -2716,7 +2735,14 @@ mod map_tests {
 
         // The bound has to be live, or the comparison below proves nothing: one below
         // what this fixture needs must stop the run and name the bound.
-        DISCOVERY_LIMIT.with(|limit| limit.set(3));
+        //
+        // This fixture needs seventeen discoveries now, and it needed four when a discovery
+        // was the closure `entry_following_bodies` found: the closure covered a dozen
+        // bodies at once from the first address, and one body per discovery pays for each
+        // of them separately. The count is the fixture's, not a property of the bound, so
+        // it is written out here with the command that measures it (`MAABAR_DISCOVERY_DEBUG=1`
+        // over `guest/corpus/hello-nosym`) rather than derived from the run it is guarding.
+        DISCOVERY_LIMIT.with(|limit| limit.set(16));
         let below = run_image(&image, None, [0; 6]);
         DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
         assert!(
@@ -2724,7 +2750,7 @@ mod map_tests {
             "a bound below what the fixture needs stops the run: {below:?}"
         );
 
-        DISCOVERY_LIMIT.with(|limit| limit.set(4));
+        DISCOVERY_LIMIT.with(|limit| limit.set(17));
         let tight = run_image(&image, None, [0; 6]);
         DISCOVERY_LIMIT.with(|limit| limit.set(MAX_DISCOVERIES));
         let loose = run_image(&image, None, [0; 6]);
