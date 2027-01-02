@@ -1526,3 +1526,55 @@ they delegate, and the printf parsing that produces `%65024d` may well be in a c
 The next instrument is a filter on the entry list the run already keeps: for each of these
 entries, the bodies entered between it and its first call are its callees, and comparing those
 is the same range filter applied to addresses the run recorded rather than a new engine feature.
+
+## 2027-01-02 12:07 - the callees of the formatting chain agree, one by one
+
+The range filter is live and was proven live before any agreement was believed: each run prints
+`diverge: N entry snapshot(s) taken in the range`, and every run below printed N=1, so a range that
+matched nothing cannot be read as an agreement.
+
+Entries entered immediately before the loop body `0x44a7c0`, compared one at a time
+(`MAABAR_DIVERGE_RANGE=<addr>:<addr+4>`, ceiling 60 s, same 39381 steps, exit 0, 293 output bytes):
+
+| entry | snapshots | result |
+| --- | --- | --- |
+| 0x41b0cc | 1 | agree |
+| 0x41b0d0 | 1 | agree |
+| 0x41b0e0 | 1 | agree |
+| 0x41b0e8 | 1 | agree |
+| 0x41a264 | 1 | agree |
+| 0x41a278 | 1 | agree |
+
+Wider windows confirm the same neighbourhood is not hiding a divergence behind the last one taken:
+`0x41b0a0:0x41b100` armed 7 snapshots and `0x41a240:0x41a290` armed 3; the last entry taken in each
+window (0x41b0e8, 0x41a278) agreed.
+
+So the translated side of the formatting chain is not where the wrong count comes from. The next
+question is the interpreter's side of the same comparison, not another callee.
+
+## 2027-01-02 12:26 - the formatter is never entered at a body boundary
+
+Three scans over the recorded entry states, each one removing an assumption the previous one relied on:
+
+- exact pointer 0x5970e3 in X0..X30: 0 of the recorded states.
+- every register of every state, eight bytes read at that address, looking for a string starting
+  "Devi": 0 hits. This one does not depend on my address being right.
+- sp..sp+0x100 of the last 400 states, read from live memory at dump time: 0 hits. End-of-run
+  memory, so a hit would have been evidence and a miss is weak evidence.
+
+Then the capacity question, which is the one that decides whether the zeros mean anything:
+`MAABAR_ENTRY_CAPACITY=400000` reports `entry-states: 4316 held, capacity 400000 evicting=false`.
+The run records 4316 entry states in total, so the old 4096 was 220 short, and with all of them in
+hand every scan still returns zero.
+
+The format string address is not in doubt: an ELF scan of the image finds three "Device: " strings,
+at 0x59269f ("Device: %s\n"), 0x5970e3 (stat's) and 0x5971b2 (statfs's).
+
+So the formatter is never entered at a body boundary that the dispatcher records: the formatting
+happens inside a block translated whole. No per-entry instrument can see the call. The next one is
+per store - record the register file at the store that fills the output buffer, where the wrong
+digits are already written and the argument is still in a register.
+
+Retracted on the way here: an earlier note claimed record_snapshot fires per engine entry, so the
+oracle could not see chained bodies. runtime.rs:1480 records per chained body; the claim came from
+a comment in exec.rs about engine entries and was never checked against the runtime.

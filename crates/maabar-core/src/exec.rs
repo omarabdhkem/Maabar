@@ -786,7 +786,28 @@ fn run_one_image(
     }
     runtime.watch_register(watched_register);
     if diverge {
-        runtime.arm_snapshots();
+        let range = std::env::var("MAABAR_DIVERGE_RANGE")
+            .ok()
+            .and_then(|value| {
+                let (start, end) = value.split_once(':')?;
+                Some((
+                    u64::from_str_radix(start.trim_start_matches("0x"), 16).ok()?,
+                    u64::from_str_radix(end.trim_start_matches("0x"), 16).ok()?,
+                ))
+            });
+        match range {
+            Some((start, end)) => runtime.arm_snapshots_in(start, end),
+            None => runtime.arm_snapshots(),
+        }
+    }
+    // The every-body comparison: an entry state per body, which carries no memory, so it is
+    // affordable for every entry where a `BodySnapshot` is not. Off unless asked for.
+    if std::env::var_os("MAABAR_COMPARE_ENTRIES").is_some() {
+        let capacity = std::env::var("MAABAR_ENTRY_CAPACITY")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(4096);
+        runtime.arm_entry_states(capacity);
     }
     let thread_pointer = space.layout().tls.map_or(0, |tls| tls.thread_pointer);
     let sp = space.stack_pointer();
@@ -1563,6 +1584,146 @@ fn run_loop(
         flags: context.flags,
         thread_pointer: context.thread_pointer,
     };
+    if std::env::var_os("MAABAR_COMPARE_ENTRIES").is_some() {
+        compare_entries(runtime, record, space.memory_mut());
+    }
+    // Which entry received a given pointer, and with what registers. The question it answers:
+    // at the call that formats the garbled line, was the argument already wrong on the way in?
+    if let Some(value) = std::env::var("MAABAR_FIND_FORMAT")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+    {
+        let states = runtime.entry_states();
+        let low = value & !0xfff;
+        let high = low + 0x2000;
+        let hits: Vec<_> = states
+            .iter()
+            .filter(|state| {
+                state
+                    .registers
+                    .iter()
+                    .any(|register| *register >= low && *register < high)
+            })
+            .collect();
+        let exact = states
+            .iter()
+            .filter(|state| state.registers.contains(&value))
+            .count();
+        eprintln!(
+            "entry-states: {} held, capacity {} evicting={}",
+            states.len(),
+            std::env::var("MAABAR_ENTRY_CAPACITY").unwrap_or_else(|_| "4096".to_string()),
+            std::env::var("MAABAR_ENTRY_CAPACITY")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .map(|capacity| states.len() >= capacity)
+                .unwrap_or(false)
+        );
+        eprintln!("find-format: {exact} entry state(s) hold the exact pointer");
+        if let Some(tail) = std::env::var("MAABAR_TAIL_ENTRIES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            for state in states.iter().rev().take(tail).rev() {
+                eprintln!(
+                    "tail pc=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x6=0x{:x}",
+                    state.pc,
+                    state.registers[0],
+                    state.registers[1],
+                    state.registers[2],
+                    state.registers[3],
+                    state.registers[4],
+                    state.registers[5],
+                    state.registers[6]
+                );
+            }
+        }
+        {
+            // Which entry, if any, carries a pointer whose bytes start "Devi" - the stat format's
+            // first four bytes. This finds the real address the guest uses, rather than the one
+            // the file's layout suggests.
+            let mut found = 0;
+            for state in states.iter() {
+                for (index, register) in state.registers.iter().enumerate() {
+                    if (0x40_0000..0x60_0000).contains(register)
+                        && let Ok(word) = space.memory().read_u64(*register)
+                        && word.to_le_bytes().starts_with(b"Devi")
+                    {
+                        found += 1;
+                        if found <= 8 {
+                            eprintln!(
+                                "format-carry entry 0x{:x} x{index}=0x{register:x}",
+                                state.pc
+                            );
+                        }
+                    }
+                }
+            }
+            eprintln!("format-carry: {found} register value(s) point at a \"Devi\" string");
+        }
+        {
+            // The format may travel on the stack rather than in a register, so look there too.
+            // This is end-of-run memory: the words are real, but they are the words as they are
+            // now, not as they were at the entry, so a hit is evidence of a push, not proof of one.
+            let mut stack_hits = 0;
+            let mut shown = 0;
+            for state in states.iter().rev().take(400) {
+                let mut offsets = Vec::new();
+                for offset in (0..0x100u64).step_by(8) {
+                    if space.memory().read_u64(state.sp.wrapping_add(offset)).ok() == Some(value) {
+                        offsets.push(offset);
+                    }
+                }
+                if !offsets.is_empty() {
+                    stack_hits += 1;
+                    if shown < 6 {
+                        shown += 1;
+                        eprintln!(
+                            "stack-hit entry 0x{:x} sp=0x{:x} at offsets {:?}",
+                            state.pc, state.sp, offsets
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "stack-hit: {stack_hits} of 400 entry states carry the pointer on their stack"
+            );
+        }
+        eprintln!(
+            "find-format 0x{value:x}: {} of {} recorded entry state(s) hold it",
+            hits.len(),
+            states.len()
+        );
+        for state in hits.iter().rev().take(3) {
+            let registers: Vec<String> = state
+                .registers
+                .iter()
+                .enumerate()
+                .map(|(index, register)| format!("x{index}=0x{register:x}"))
+                .collect();
+            let near: Vec<String> = state
+                .registers
+                .iter()
+                .enumerate()
+                .filter(|(_, register)| **register >= low && **register < high)
+                .map(|(index, register)| format!("x{index}=0x{register:x}"))
+                .collect();
+            eprintln!(
+                "entry 0x{:x} sp=0x{:x} flags=0x{:x} rodata-regs[{}] {}",
+                state.pc,
+                state.sp,
+                state.flags,
+                near.join(","),
+                registers.join(" ")
+            );
+        }
+    }
+    if std::env::var_os("MAABAR_DIVERGE_RANGE").is_some() {
+        eprintln!(
+            "diverge: {} entry snapshot(s) taken in the range",
+            runtime.snapshots_taken()
+        );
+    }
     let divergence = if diverge {
         runtime.snapshot().map(|snapshot| {
             // A body that is a single unconditional branch transfers control
@@ -1977,6 +2138,97 @@ impl MapRecord {
             );
         }
         Ok(true)
+    }
+}
+
+/// Compare every body the run entered against the reference interpreter.
+///
+/// The report a defect needs: which body disagreed, at which instruction, and what each path
+/// produced there. The count of entries actually compared is printed too, because a
+/// comparison that compared nothing must not read as agreement - the harness that calls this
+/// fails when the number is zero, and the number is also what goes in the record beside the
+/// corpus figure.
+///
+/// It cannot see past a store: `divergence_before_store` stops at the first instruction that
+/// writes memory, and this counts those bodies separately so the report says how much of the
+/// run was compared and how much was skipped for that reason.
+fn compare_entries(
+    runtime: &TranslationRuntime,
+    record: &MapRecord,
+    memory: &mut translation_core::memory::GuestMemory,
+) {
+    let entries = runtime.entry_states();
+    let mut compared = 0usize;
+    let mut skipped_at_a_store = 0usize;
+    let mut first: Option<(u64, usize, u64, u32, usize, u64, u64)> = None;
+    for entry in &entries {
+        let Some((start, bytes)) = record
+            .segments
+            .iter()
+            .find(|(start, bytes)| *start <= entry.pc && entry.pc < start + bytes.len() as u64)
+        else {
+            continue;
+        };
+        let offset = (entry.pc - start) as usize;
+        let code = &bytes[offset..];
+        let replay = runtime.divergence_before_store(entry, code, memory, 512);
+        if replay.store_at.is_some() {
+            skipped_at_a_store += 1;
+        }
+        compared += replay.compared;
+        if let Some(found) = replay.divergence
+            && first.is_none()
+        {
+            // The register that differs, not x0: a divergence is in whichever register
+            // the instruction wrote, and printing a register that agrees says nothing.
+            let register =
+                (0..31).find(|index| found.translated[*index] != found.interpreted[*index]);
+            let (index, translated, interpreted) = match register {
+                Some(index) => (index, found.translated[index], found.interpreted[index]),
+                None if found.translated_sp != found.interpreted_sp => {
+                    (30, found.translated_sp, found.interpreted_sp)
+                }
+                None => (
+                    31,
+                    found.translated_flags,
+                    u64::from(found.interpreted_flags.n) << 3
+                        | u64::from(found.interpreted_flags.z) << 2
+                        | u64::from(found.interpreted_flags.c) << 1
+                        | u64::from(found.interpreted_flags.v),
+                ),
+            };
+            first = Some((
+                entry.pc,
+                found.instruction,
+                found.pc,
+                found.word,
+                index,
+                translated,
+                interpreted,
+            ));
+        }
+    }
+    let tail: Vec<String> = entries
+        .iter()
+        .rev()
+        .take(300)
+        .map(|entry| format!("{:#x}", entry.pc))
+        .collect();
+    eprintln!("last entries, newest first: {}", tail.join(" "));
+    eprintln!(
+        "entries compared: {} bodies, {} instructions, {} skipped at a store",
+        entries.len(),
+        compared,
+        skipped_at_a_store
+    );
+    match first {
+        Some((body, instruction, pc, word, index, translated, interpreted)) => eprintln!(
+            "first divergence: body {body:#x} instruction {instruction} pc {pc:#x} word {word:#08x} x{index} translated {translated:#x} interpreted {interpreted:#x}"
+        ),
+        None if entries.is_empty() => {
+            eprintln!("COMPARED NOTHING: no entry was recorded, so nothing was compared")
+        }
+        None => eprintln!("no divergence in any entry compared"),
     }
 }
 
