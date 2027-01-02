@@ -912,9 +912,11 @@ fn discover_body(
     if found.is_empty() {
         return Err(MaabarError::CannotResume { address });
     }
+    let mut added: Vec<FunctionBody> = Vec::new();
     for body in found {
         if !bodies.iter().any(|known| known.address == body.address) {
-            bodies.push(body);
+            bodies.push(body.clone());
+            added.push(body);
         }
     }
     bodies.sort_by_key(|body| body.address);
@@ -925,9 +927,136 @@ fn discover_body(
             discovered.len()
         );
     }
-    let (map, fresh) = code_map(bodies, slots)?;
-    *segments = fresh;
-    *runtime = TranslationRuntime::new(map);
+    // The bodies go into the map the run is already using. Rebuilding all of them cost
+    // about 330 ms and threw the translation cache away with it, so every discovery
+    // re-translated what the run had already executed.
+    let _ = slots;
+    for body in &added {
+        let mut bytes = body.bytes.clone();
+        // A body that runs into the region after it is not a region of its own: the engine
+        // refuses an overlap, and this is the same trim `insert_body` would make.
+        if let Some(next) = segments
+            .iter()
+            .map(|(start, _)| *start)
+            .filter(|start| *start > body.address)
+            .min()
+        {
+            let limit = (next - body.address) as usize;
+            if bytes.len() > limit {
+                bytes.truncate(limit);
+            }
+        }
+        if bytes.is_empty() || segments.iter().any(|(start, _)| *start == body.address) {
+            continue;
+        }
+        // Mirror what `insert_body` is about to do to the map: if the body lands inside a
+        // region, that region becomes the head before it, the body, and the tail after it.
+        // The segments list has to say the same thing the map says, or the next discovery
+        // is clipped against a start that no longer exists.
+        let covering = segments.iter().position(|(start, known)| {
+            *start <= body.address && body.address < start + known.len() as u64
+        });
+        let mirror: Option<(usize, u64, Vec<u8>, Vec<u8>)> = covering.map(|index| {
+            let (start, known) = segments[index].clone();
+            let cut = (body.address - start) as usize;
+            let head = known[..cut].to_vec();
+            let tail_start = body.address + bytes.len() as u64;
+            let tail = if tail_start < start + known.len() as u64 {
+                known[(tail_start - start) as usize..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (index, start, head, tail)
+        });
+        runtime
+            .insert_body(body.address, bytes.clone())
+            .map_err(|error| MaabarError::CodeMap {
+                address: body.address,
+                error,
+            })?;
+        match mirror {
+            Some((index, start, head, tail)) => {
+                let mut pieces: Vec<Segment> = Vec::new();
+                if !head.is_empty() {
+                    pieces.push((start, head));
+                }
+                pieces.push((body.address, bytes.clone()));
+                if !tail.is_empty() {
+                    pieces.push((body.address + bytes.len() as u64, tail));
+                }
+                segments.splice(index..=index, pieces);
+            }
+            None => {
+                segments.push((body.address, bytes));
+                segments.sort_by_key(|(start, _)| *start);
+            }
+        }
+    }
+    // A branch in a discovered body can name an address inside another body the map already
+    // holds - a cold path, or a shared epilogue. The rebuild cut that body at the address;
+    // the dispatcher enters only at body starts, so the incremental path has to cut it too
+    // or the target becomes a `NoBodyAtAddress` that the rebuild never produced.
+    for body in &added {
+        for (index, chunk) in body.bytes.as_chunks::<4>().0.iter().enumerate() {
+            let pc = body.address + index as u64 * 4;
+            let word = u32::from_le_bytes(*chunk);
+            let end = body.address + body.bytes.len() as u64;
+            // Two kinds of address the rebuild made into starts, and both are made here:
+            // a direct branch target, and the address a call returns to when the call
+            // leaves the body - the dispatcher can only enter a body start, and the word
+            // after a call is where the run is handed back.
+            let mut candidates: Vec<u64> = Vec::new();
+            if let Some(target) = branch_target(word, pc) {
+                candidates.push(target);
+            }
+            if resumes_after(word)
+                && branch_target(word, pc)
+                    .is_none_or(|target| target < body.address || target >= end)
+            {
+                candidates.push(pc + 4);
+            }
+            for target in candidates {
+                let Some((start, bytes)) = segments
+                    .iter()
+                    .find(|(start, bytes)| *start < target && target < start + bytes.len() as u64)
+                    .cloned()
+                else {
+                    continue;
+                };
+                if segments.iter().any(|(known, _)| *known == target) {
+                    continue;
+                }
+                let cut = (target - start) as usize;
+                let mut tail = bytes[cut..].to_vec();
+                if let Some(next) = segments
+                    .iter()
+                    .map(|(known, _)| *known)
+                    .filter(|known| *known > target)
+                    .min()
+                {
+                    let limit = (next - target) as usize;
+                    if tail.len() > limit {
+                        tail.truncate(limit);
+                    }
+                }
+                if tail.is_empty() {
+                    continue;
+                }
+                runtime.insert_body(target, tail.clone()).map_err(|error| {
+                    MaabarError::CodeMap {
+                        address: target,
+                        error,
+                    }
+                })?;
+                if let Some(position) = segments.iter().position(|(known, _)| *known == start) {
+                    segments.splice(
+                        position..=position,
+                        [(start, bytes[..cut].to_vec()), (target, tail)],
+                    );
+                }
+            }
+        }
+    }
     if let Some(capacity) = trace {
         runtime.enable_trace(capacity);
     }
