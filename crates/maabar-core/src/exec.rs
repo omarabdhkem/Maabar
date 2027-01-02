@@ -1745,11 +1745,12 @@ fn run_loop(
         for hit in hits.iter() {
             let bytes = hit.value.to_le_bytes();
             eprintln!(
-                "store 0x{:x} w={} value=0x{:x} {:?} block=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x19=0x{:x} x20=0x{:x} x21=0x{:x}",
+                "store 0x{:x} w={} value=0x{:x} {:?} insn=0x{:x} block=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x19=0x{:x} x20=0x{:x} x21=0x{:x}",
                 hit.address,
                 hit.width,
                 hit.value,
                 &bytes[..hit.width as usize],
+                hit.instruction,
                 hit.pc,
                 hit.registers[0],
                 hit.registers[1],
@@ -1772,6 +1773,23 @@ fn run_loop(
     {
         let states = runtime.entry_states();
         let matching: Vec<_> = states.iter().filter(|state| state.pc == address).collect();
+        // The caller is the entry immediately before each match: the dispatcher chains a block's
+        // call target, so the block that asked for this one ran just before it.
+        for (index, state) in states.iter().enumerate() {
+            if state.pc != address || index == 0 {
+                continue;
+            }
+            let caller = &states[index - 1];
+            eprintln!(
+                "caller 0x{:x} -> 0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x}",
+                caller.pc,
+                state.pc,
+                state.registers[0],
+                state.registers[1],
+                state.registers[2],
+                state.registers[3]
+            );
+        }
         eprintln!(
             "dump-entry 0x{address:x}: {} entry state(s) of {} recorded",
             matching.len(),
@@ -1779,7 +1797,7 @@ fn run_loop(
         );
         for state in matching.iter() {
             eprintln!(
-                "entry sp=0x{:x} flags=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x6=0x{:x} x7=0x{:x}",
+                "entry sp=0x{:x} flags=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x6=0x{:x} x7=0x{:x} x19=0x{:x} x20=0x{:x} x21=0x{:x} x22=0x{:x} x23=0x{:x} x24=0x{:x}",
                 state.sp,
                 state.flags,
                 state.registers[0],
@@ -1789,7 +1807,13 @@ fn run_loop(
                 state.registers[4],
                 state.registers[5],
                 state.registers[6],
-                state.registers[7]
+                state.registers[7],
+                state.registers[19],
+                state.registers[20],
+                state.registers[21],
+                state.registers[22],
+                state.registers[23],
+                state.registers[24]
             );
             if !state
                 .registers
