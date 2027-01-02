@@ -775,7 +775,11 @@ fn run_one_image(
         )?,
     };
     let arguments = if exec.is_some() { [0u64; 6] } else { arguments };
-    let (map, mut segments) = code_map(&loaded_bodies, slots)?;
+    let (map, segments) = code_map(&loaded_bodies, slots)?;
+    // What the map holds, and what this run has discovered, are one record and it belongs
+    // to the runtime built from that map: a fork's child builds a map of its own, so it
+    // builds a record of its own from it.
+    let mut record = MapRecord::new(segments);
     let mut runtime = TranslationRuntime::new(map);
     if let Some(capacity) = trace {
         runtime.enable_trace(capacity);
@@ -823,7 +827,7 @@ fn run_one_image(
         thread_pointer,
         diverge,
         peeks,
-        &mut segments,
+        &mut record,
         slots,
         trace,
         watched_register,
@@ -885,20 +889,18 @@ fn discoverable_target(error: &TranslationError) -> Option<u64> {
 /// - **A run may discover [`MAX_DISCOVERIES`] loaded_bodies.** Past that the map is
 ///   order-dependent by construction, and the refusal says so.
 ///
-/// A discovery rebuilds the map and constructs a fresh runtime, because the runtime owns
-/// its map by value and `CodeMap::insert` needs `&mut self`: growing the map under a live
-/// runtime would be an engine change. The fresh runtime derives nothing from the map, but
-/// it starts with an empty translation cache, so a discovery re-translates what the run had
-/// already executed. That is the price, not a behaviour change.
+/// A discovery inserts into the map the run is already using, through the runtime's own
+/// `insert_body`, and the record is updated to say what the map now says. It used to
+/// rebuild the whole map and construct a fresh runtime, which cost about 330 ms on the
+/// pinned busybox and threw the translation cache away with it.
 #[allow(clippy::too_many_arguments)]
 fn discover_body(
     address: u64,
     image: &Image,
     loaded_bodies: &mut Vec<FunctionBody>,
-    segments: &mut Vec<Segment>,
+    record: &mut MapRecord,
     slots: &[(u64, u64)],
     runtime: &mut TranslationRuntime,
-    discovered: &mut std::collections::BTreeSet<u64>,
     trace: Option<usize>,
     watched_register: Option<u8>,
     diverge: bool,
@@ -907,15 +909,15 @@ fn discover_body(
     // second ask for an address the map already covers is not a repeat: it is a site the
     // run handed back that the map can already enter, which is what a body inserted by an
     // earlier discovery and then split by a later one looks like from here.
-    if covered(segments, address) {
+    if record.covered(address) {
         return Ok(());
     }
-    if !discovered.insert(address) {
+    if !record.discovered.insert(address) {
         return Err(MaabarError::DiscoveryRepeated { address });
     }
-    if discovered.len() > discovery_limit() {
+    if record.discovered.len() > discovery_limit() {
         return Err(MaabarError::DiscoveryBound {
-            count: discovered.len(),
+            count: record.discovered.len(),
             address,
         });
     }
@@ -930,7 +932,7 @@ fn discover_body(
     // other, and the discovery that should have inserted it was refused as a repeat.
     let mut added: Vec<FunctionBody> = Vec::new();
     for body in found {
-        if covered(segments, body.address) {
+        if record.covered(body.address) {
             continue;
         }
         loaded_bodies.push(body.clone());
@@ -941,7 +943,7 @@ fn discover_body(
         eprintln!(
             "discovery: body at {address:#x}, {} bodies now, {} discovered",
             loaded_bodies.len(),
-            discovered.len()
+            record.discovered.len()
         );
     }
     // The loaded_bodies go into the map the run is already using. Rebuilding all of them cost
@@ -949,7 +951,7 @@ fn discover_body(
     // re-translated what the run had already executed.
     let _ = slots;
     for body in &added {
-        insert_into_map(segments, runtime, body)?;
+        record.insert_into_map(runtime, body)?;
     }
     // A branch in a discovered body can name an address inside another body the map already
     // holds - a cold path, or a shared epilogue. The rebuild cut that body at the address;
@@ -975,44 +977,7 @@ fn discover_body(
                 candidates.push(pc + 4);
             }
             for target in candidates {
-                let Some((start, bytes)) = segments
-                    .iter()
-                    .find(|(start, bytes)| *start < target && target < start + bytes.len() as u64)
-                    .cloned()
-                else {
-                    continue;
-                };
-                if segments.iter().any(|(known, _)| *known == target) {
-                    continue;
-                }
-                let cut = (target - start) as usize;
-                let mut tail = bytes[cut..].to_vec();
-                if let Some(next) = segments
-                    .iter()
-                    .map(|(known, _)| *known)
-                    .filter(|known| *known > target)
-                    .min()
-                {
-                    let limit = (next - target) as usize;
-                    if tail.len() > limit {
-                        tail.truncate(limit);
-                    }
-                }
-                if tail.is_empty() {
-                    continue;
-                }
-                runtime.insert_body(target, tail.clone()).map_err(|error| {
-                    MaabarError::CodeMap {
-                        address: target,
-                        error,
-                    }
-                })?;
-                if let Some(position) = segments.iter().position(|(known, _)| *known == start) {
-                    segments.splice(
-                        position..=position,
-                        [(start, bytes[..cut].to_vec()), (target, tail)],
-                    );
-                }
+                record.cut_at(runtime, target)?;
             }
         }
     }
@@ -1042,7 +1007,7 @@ fn run_loop(
     thread_pointer: u64,
     diverge: bool,
     peeks: &[u64],
-    segments: &mut Vec<Segment>,
+    record: &mut MapRecord,
     slots: &[(u64, u64)],
     trace: Option<usize>,
     watched_register: Option<u8>,
@@ -1080,11 +1045,6 @@ fn run_loop(
     let mut guest_fault = None;
     let mut stopped_by_ceiling = false;
     let mut chain_exit = None;
-    // The addresses this run has discovered a body at. It lives with the loop's other
-    // state because the invariant is about the run: an address is discovered once, and a
-    // run that has discovered `MAX_DISCOVERIES` of them stops rather than paying another
-    // map rebuild.
-    let mut discovered: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let fault = loop {
         // The state the call is entered with, kept because the replay that
         // identifies which of several identical exception words ran has to start
@@ -1215,15 +1175,14 @@ fn run_loop(
                         // address of a call the static walk never took. That is what
                         // discovery is for: the run names the address it is missing, so the
                         // loader finds that one body now instead of predicting it.
-                        if !segments.iter().any(|(start, _)| *start == resume) {
+                        if !record.starts_at(resume) {
                             discover_body(
                                 resume,
                                 image,
                                 loaded_bodies,
-                                segments,
+                                record,
                                 slots,
                                 runtime,
-                                &mut discovered,
                                 trace,
                                 watched_register,
                                 diverge,
@@ -1267,15 +1226,14 @@ fn run_loop(
                         // address of a call the static walk never took. That is what
                         // discovery is for: the run names the address it is missing, so the
                         // loader finds that one body now instead of predicting it.
-                        if !segments.iter().any(|(start, _)| *start == resume) {
+                        if !record.starts_at(resume) {
                             discover_body(
                                 resume,
                                 image,
                                 loaded_bodies,
-                                segments,
+                                record,
                                 slots,
                                 runtime,
-                                &mut discovered,
                                 trace,
                                 watched_register,
                                 diverge,
@@ -1284,7 +1242,12 @@ fn run_loop(
                         let pid = 2 + process.children().len() as u64;
                         let mut child_process = process.forked(pid);
                         let mut child_space = space.duplicate()?;
-                        let (child_map, _) = code_map(loaded_bodies, slots)?;
+                        // The child's map is built from the bodies this run has loaded so
+                        // far, and it is the child's: its record is the map it was built
+                        // from, not the parent's record. A body the child discovers is then
+                        // the child's to enter and the parent's to discover for itself.
+                        let (child_map, child_segments) = code_map(loaded_bodies, slots)?;
+                        let mut child_record = MapRecord::new(child_segments);
                         let mut child_runtime = TranslationRuntime::new(child_map);
                         if let Some(capacity) = trace {
                             child_runtime.enable_trace(capacity);
@@ -1310,7 +1273,7 @@ fn run_loop(
                             context.thread_pointer,
                             diverge,
                             peeks,
-                            segments,
+                            &mut child_record,
                             slots,
                             trace,
                             watched_register,
@@ -1462,10 +1425,9 @@ fn run_loop(
                         target,
                         image,
                         loaded_bodies,
-                        segments,
+                        record,
                         slots,
                         runtime,
-                        &mut discovered,
                         trace,
                         watched_register,
                         diverge,
@@ -1488,7 +1450,8 @@ fn run_loop(
                         if std::env::var("MAABAR_REFUSAL_DEBUG").is_ok() {
                             eprintln!("refusal during the chain entered at 0x{entry_point:x}");
                         }
-                        let refusal = attribute(segments, loaded_bodies, entry_point, &error);
+                        let refusal =
+                            attribute(&record.segments, loaded_bodies, entry_point, &error);
                         MaabarError::Refused {
                             refusal: Box::new(refusal),
                             bodies: loaded_bodies.len(),
@@ -1562,7 +1525,7 @@ fn run_loop(
                     eprintln!(
                         "chain returned: x30 {:#x}, body start {starts}, inside body {inside:?}, map entry at x30 {map_start}, map covers x30 {map_covers}, discovered this run {}, engine refusal {:?}",
                         x30,
-                        discovered.contains(&x30),
+                        record.discovered.contains(&x30),
                         runtime.refusal()
                     );
                 }
@@ -1818,89 +1781,184 @@ pub fn resegment(segments: &mut Vec<Segment>, body: &FunctionBody) -> bool {
     true
 }
 
-/// Put one discovered body into the map the run is using, and keep `segments` saying what
-/// the map says.
+/// The map's own record, one per runtime.
 ///
-/// Returns false when there is nothing to insert: the trim emptied the body, or the map
-/// already starts a region at that address. The caller reports those rather than treating
-/// them as failures - a body with no bytes past the next start is a body the map already
-/// covers, and one that is already a start needs nothing.
-fn insert_into_map(
-    segments: &mut Vec<Segment>,
-    runtime: &mut TranslationRuntime,
-    body: &FunctionBody,
-) -> Result<bool, MaabarError> {
-    let mut bytes = body.bytes.clone();
-    // A body that runs into the region after it is not a region of its own: the engine
-    // refuses an overlap, and this is the same trim `insert_body` would make.
-    if let Some(next) = segments
-        .iter()
-        .map(|(start, _)| *start)
-        .filter(|start| *start > body.address)
-        .min()
-    {
-        let limit = (next - body.address) as usize;
-        if bytes.len() > limit {
-            bytes.truncate(limit);
-        }
-    }
-    if bytes.is_empty() || segments.iter().any(|(start, _)| *start == body.address) {
-        return Ok(false);
-    }
-    // Mirror what `insert_body` is about to do to the map: if the body lands inside a
-    // region, that region becomes the head before it, the body, and the tail after it.
-    // The segments list has to say the same thing the map says, or the next discovery
-    // is clipped against a start that no longer exists.
-    let covering = segments.iter().position(|(start, known)| {
-        *start <= body.address && body.address < start + known.len() as u64
-    });
-    let mirror: Option<(usize, u64, Vec<u8>, Vec<u8>)> = covering.map(|index| {
-        let (start, known) = segments[index].clone();
-        let cut = (body.address - start) as usize;
-        let head = known[..cut].to_vec();
-        let tail_start = body.address + bytes.len() as u64;
-        let tail = if tail_start < start + known.len() as u64 {
-            known[(tail_start - start) as usize..].to_vec()
-        } else {
-            Vec::new()
-        };
-        (index, start, head, tail)
-    });
-    runtime
-        .insert_body(body.address, bytes.clone())
-        .map_err(|error| MaabarError::CodeMap {
-            address: body.address,
-            error,
-        })?;
-    match mirror {
-        Some((index, start, head, tail)) => {
-            let mut pieces: Vec<Segment> = Vec::new();
-            if !head.is_empty() {
-                pieces.push((start, head));
-            }
-            pieces.push((body.address, bytes.clone()));
-            if !tail.is_empty() {
-                pieces.push((body.address + bytes.len() as u64, tail));
-            }
-            segments.splice(index..=index, pieces);
-        }
-        None => {
-            segments.push((body.address, bytes));
-            segments.sort_by_key(|(start, _)| *start);
-        }
-    }
-    Ok(true)
+/// Two things are recorded here and they are one fact: the regions the map holds
+/// (`segments`) and the addresses this run has discovered a body at (`discovered`). They
+/// used to be a local vector and a local set handed around separately, and a fork handed
+/// the child the parent's vector while building the child a map of its own. A body
+/// inserted for the child was then recorded as done for the parent, whose runtime never
+/// received it, and the parent asked for that address for ever while every guard said yes.
+///
+/// The type is what makes that unrepresentable: a run's record travels with the runtime it
+/// dispatches from, and a child's record is built from the map the child's runtime was
+/// built from. One run's segments cannot reach another run without its discovery set
+/// arriving with them, which is the mistake made visible.
+struct MapRecord {
+    /// The map's regions: the address each one starts at and the bytes it covers.
+    segments: Vec<Segment>,
+    /// The addresses this run has discovered a body at.
+    ///
+    /// It lives with the map because the invariant is about the run: an address is
+    /// discovered once, and a run that has discovered [`MAX_DISCOVERIES`] of them stops
+    /// rather than paying another.
+    discovered: std::collections::BTreeSet<u64>,
 }
 
-/// Whether `address` falls inside a region the map holds.
-///
-/// This is the record discovery asks, because it is the record the engine consults: a
-/// region is what the run can enter. `loaded_bodies` is not asked - it is what the loader found,
-/// and after an insert or a split the two can disagree.
-fn covered(segments: &[Segment], address: u64) -> bool {
-    segments
-        .iter()
-        .any(|(start, bytes)| *start <= address && address < start + bytes.len() as u64)
+impl MapRecord {
+    fn new(segments: Vec<Segment>) -> Self {
+        Self {
+            segments,
+            discovered: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Whether the map can enter `address`: it falls inside a region.
+    ///
+    /// This is the record discovery asks, because it is the record the engine consults: a
+    /// region is what the run can enter. `loaded_bodies` is not asked - it is what the
+    /// loader found, and after an insert or a split the two can disagree.
+    fn covered(&self, address: u64) -> bool {
+        self.segments
+            .iter()
+            .any(|(start, bytes)| *start <= address && address < start + bytes.len() as u64)
+    }
+
+    /// Whether a region starts at `address`. The dispatcher may enter only such an
+    /// address, which is a narrower question than [`MapRecord::covered`].
+    fn starts_at(&self, address: u64) -> bool {
+        self.segments.iter().any(|(start, _)| *start == address)
+    }
+
+    /// Put one discovered body into the map this record belongs to, and keep the record
+    /// saying what the map says.
+    ///
+    /// Returns false when there is nothing to insert: the trim emptied the body, or the map
+    /// already starts a region at that address. The caller reports those rather than
+    /// treating them as failures - a body with no bytes past the next start is a body the
+    /// map already covers, and one that is already a start needs nothing.
+    fn insert_into_map(
+        &mut self,
+        runtime: &mut TranslationRuntime,
+        body: &FunctionBody,
+    ) -> Result<bool, MaabarError> {
+        let mut bytes = body.bytes.clone();
+        // A body that runs into the region after it is not a region of its own: the engine
+        // refuses an overlap, and this is the same trim `insert_body` would make.
+        if let Some(next) = self
+            .segments
+            .iter()
+            .map(|(start, _)| *start)
+            .filter(|start| *start > body.address)
+            .min()
+        {
+            let limit = (next - body.address) as usize;
+            if bytes.len() > limit {
+                bytes.truncate(limit);
+            }
+        }
+        if bytes.is_empty() || self.starts_at(body.address) {
+            return Ok(false);
+        }
+        // Mirror what `insert_body` is about to do to the map: if the body lands inside a
+        // region, that region becomes the head before it, the body, and the tail after it.
+        // The segments list has to say the same thing the map says, or the next discovery
+        // is clipped against a start that no longer exists.
+        let covering = self.segments.iter().position(|(start, known)| {
+            *start <= body.address && body.address < start + known.len() as u64
+        });
+        let mirror: Option<(usize, u64, Vec<u8>, Vec<u8>)> = covering.map(|index| {
+            let (start, known) = self.segments[index].clone();
+            let cut = (body.address - start) as usize;
+            let head = known[..cut].to_vec();
+            let tail_start = body.address + bytes.len() as u64;
+            let tail = if tail_start < start + known.len() as u64 {
+                known[(tail_start - start) as usize..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (index, start, head, tail)
+        });
+        runtime
+            .insert_body(body.address, bytes.clone())
+            .map_err(|error| MaabarError::CodeMap {
+                address: body.address,
+                error,
+            })?;
+        match mirror {
+            Some((index, start, head, tail)) => {
+                let mut pieces: Vec<Segment> = Vec::new();
+                if !head.is_empty() {
+                    pieces.push((start, head));
+                }
+                pieces.push((body.address, bytes.clone()));
+                if !tail.is_empty() {
+                    pieces.push((body.address + bytes.len() as u64, tail));
+                }
+                self.segments.splice(index..=index, pieces);
+            }
+            None => {
+                self.segments.push((body.address, bytes));
+                self.segments.sort_by_key(|(start, _)| *start);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Cut the region that holds `address` so that a body starts there.
+    ///
+    /// A branch inside a discovered body can name an address inside another body the map
+    /// already holds - a cold path, or a shared epilogue - and the engine's chain may enter
+    /// only an address a body starts at. The rebuild this path replaced cut that body at
+    /// the address; the incremental path has to cut it too, or the target becomes a
+    /// `NoBodyAtAddress` the rebuild never produced.
+    ///
+    /// Returns false when there is nothing to cut: the address starts a region already, no
+    /// region holds it, or the tail past it is empty.
+    fn cut_at(
+        &mut self,
+        runtime: &mut TranslationRuntime,
+        address: u64,
+    ) -> Result<bool, MaabarError> {
+        if self.starts_at(address) {
+            return Ok(false);
+        }
+        let Some((start, bytes)) = self
+            .segments
+            .iter()
+            .find(|(start, bytes)| *start < address && address < start + bytes.len() as u64)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let cut = (address - start) as usize;
+        let mut tail = bytes[cut..].to_vec();
+        if let Some(next) = self
+            .segments
+            .iter()
+            .map(|(known, _)| *known)
+            .filter(|known| *known > address)
+            .min()
+        {
+            let limit = (next - address) as usize;
+            if tail.len() > limit {
+                tail.truncate(limit);
+            }
+        }
+        if tail.is_empty() {
+            return Ok(false);
+        }
+        runtime
+            .insert_body(address, tail.clone())
+            .map_err(|error| MaabarError::CodeMap { address, error })?;
+        if let Some(position) = self.segments.iter().position(|(known, _)| *known == start) {
+            self.segments.splice(
+                position..=position,
+                [(start, bytes[..cut].to_vec()), (address, tail)],
+            );
+        }
+        Ok(true)
+    }
 }
 
 fn entry_segments(loaded_bodies: &[FunctionBody]) -> Vec<Segment> {
@@ -2448,7 +2506,7 @@ mod map_tests {
     fn a_body_inserted_and_then_split_is_still_covered_by_the_map() {
         let nop = [0x1f, 0x20, 0x03, 0xd5];
         let mut map = CodeMap::new();
-        let mut segments: Vec<Segment> = vec![(0x1000, nop.repeat(8))];
+        let mut record = MapRecord::new(vec![(0x1000, nop.repeat(8))]);
         map.insert(0x1000, nop.repeat(8)).expect("one region");
         let mut runtime = TranslationRuntime::new(map);
 
@@ -2458,13 +2516,12 @@ mod map_tests {
             bytes: nop.repeat(4),
         };
         assert!(
-            insert_into_map(&mut segments, &mut runtime, &first).expect("the first body"),
+            record
+                .insert_into_map(&mut runtime, &first)
+                .expect("the first body"),
             "the first body goes in"
         );
-        assert!(
-            covered(&segments, 0x1010),
-            "the map holds it after the insert"
-        );
+        assert!(record.covered(0x1010), "the map holds it after the insert");
 
         let second = FunctionBody {
             name: "0x1014".to_owned(),
@@ -2472,20 +2529,19 @@ mod map_tests {
             bytes: nop.repeat(2),
         };
         assert!(
-            insert_into_map(&mut segments, &mut runtime, &second).expect("the second body"),
+            record
+                .insert_into_map(&mut runtime, &second)
+                .expect("the second body"),
             "the second body goes in"
         );
         assert!(
-            covered(&segments, 0x1010),
+            record.covered(0x1010),
             "still covered after the later insert split it"
         );
-        assert!(
-            covered(&segments, 0x1014),
-            "and the split address is covered"
-        );
-        let total: usize = segments.iter().map(|(_, bytes)| bytes.len()).sum();
+        assert!(record.covered(0x1014), "and the split address is covered");
+        let total: usize = record.segments.iter().map(|(_, bytes)| bytes.len()).sum();
         assert_eq!(total, 32, "no byte is lost or doubled by the split");
-        let mut starts: Vec<u64> = segments.iter().map(|(start, _)| *start).collect();
+        let mut starts: Vec<u64> = record.segments.iter().map(|(start, _)| *start).collect();
         starts.sort_unstable();
         assert_eq!(
             starts,
