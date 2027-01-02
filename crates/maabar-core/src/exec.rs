@@ -96,9 +96,8 @@ fn discovery_limit() -> usize {
     limit
 }
 
-#[cfg(test)]
 thread_local! {
-    /// Test-only wall-clock bound for a run.
+    /// Wall-clock bound for a run.
     ///
     /// A run that never returns is invisible to a test that only checks pass and fail: the
     /// suite hangs, someone kills it by hand, and the result is called slow. With a bound
@@ -110,11 +109,18 @@ thread_local! {
 
 /// The wall-clock bound this run applies, if any.
 fn deadline() -> Option<std::time::Instant> {
-    #[cfg(test)]
-    let bound = DEADLINE.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let bound = None;
-    bound
+    DEADLINE.with(std::cell::Cell::get)
+}
+
+/// Bound the run this thread makes next: a run that is still going when the clock passes
+/// `bound` stops with the block it was entering and the step it had reached.
+///
+/// A run that never returns leaves no stop reason, so a host has nothing to report and
+/// nothing to bisect. The bound is the host's own - it is checked between entries, so it
+/// cannot interrupt a run that is stuck inside one engine call, but it turns the ordinary
+/// "still going after a minute" into a stop with an address.
+pub fn set_deadline(bound: Option<std::time::Instant>) {
+    DEADLINE.with(|deadline| deadline.set(bound));
 }
 
 /// How a run left the translated code.
@@ -2206,7 +2212,6 @@ mod map_tests {
         assert_eq!(first.steps, second.steps, "and the same step count");
     }
 
-    #[test]
     /// A run that never returns is the one failure a pass/fail test cannot see: it hangs
     /// the suite. The bound turns it into a stop that names the block and the step.
     #[test]

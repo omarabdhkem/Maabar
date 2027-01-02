@@ -79,6 +79,10 @@ fn main() -> ExitCode {
     // file is more. A ceiling that guessed would truncate a real run and report it as
     // a stop, which is the failure this option exists to avoid.
     let mut max_steps: Option<usize> = None;
+    // A wall-clock bound for a hand run. A run that never returns has no stop reason at
+    // all, so the only thing that can be said about it is where it was when the clock ran
+    // out; this is the flag that makes that a report instead of a kill.
+    let mut max_seconds: Option<u64> = None;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--entry" => match arguments.next() {
@@ -145,6 +149,13 @@ fn main() -> ExitCode {
             "--layout" => layout = true,
             "--stats" => stats = true,
             "--guest-output" => guest_output = true,
+            "--max-seconds" => match arguments.next() {
+                Some(value) => match value.parse::<u64>() {
+                    Ok(seconds) => max_seconds = Some(seconds),
+                    Err(_) => return fail("--max-seconds needs a whole number of seconds"),
+                },
+                None => return fail("--max-seconds needs a number of seconds"),
+            },
             "--max-steps" => match arguments.next() {
                 Some(value) => match value.parse::<usize>() {
                     Ok(steps) if steps > 0 => max_steps = Some(steps),
@@ -247,6 +258,11 @@ fn main() -> ExitCode {
     } else {
         Permissions::none()
     };
+    if let Some(seconds) = max_seconds {
+        maabar_core::exec::set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(seconds),
+        ));
+    }
     let outcome = match max_steps {
         Some(ceiling) => run_image_with_step_ceiling(
             &image,
