@@ -264,6 +264,7 @@ fn a_run_stopped_by_the_step_ceiling_says_so() {
         None,
         maabar_core::syscall::Permissions::none(),
         &[],
+        false,
         1,
     )
     .expect("a ceiling is not an error");

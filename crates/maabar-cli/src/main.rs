@@ -278,6 +278,7 @@ fn main() -> ExitCode {
             root.as_deref(),
             permissions,
             &guest_argv,
+            diverge,
             ceiling,
         ),
         None => run_image_watching_with_argv(
