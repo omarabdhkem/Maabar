@@ -1376,3 +1376,8 @@ Two numbers are **not explained** and are written down as open, not as done:
   calls did not change; the step count did.
 
 The next measurement is whether those 49 steps are the accounting or the program.
+
+![busybox stat / before and after, with the gate](evidence/2027-01-02-stat-discovery-fe9af83.png)
+
+The image is the run at `fe9af83`, which is the code in this tree; `4d29aa4` on top of it is
+this section and the image itself.
