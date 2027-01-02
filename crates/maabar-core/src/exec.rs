@@ -1498,6 +1498,28 @@ fn run_loop(
                     eprintln!(
                         "fault address 0x{address:x} read back through the engine's memory: {byte:?}"
                     );
+                    eprintln!(
+                        "the last memory helper was asked for 0x{:x}, {} byte(s)",
+                        unsafe { &*context.memory }.fault_access_address,
+                        unsafe { &*context.memory }.fault_access_width
+                    );
+                    let memory = unsafe { &*context.memory };
+                    for (at, width) in [
+                        (0x5daff0u64, 1u64),
+                        (0x5daffe, 1),
+                        (0x5daffe, 2),
+                        (0x5daffe, 4),
+                        (0x5daffc, 4),
+                        (0x5db000, 1),
+                        (0x5db000, 4),
+                        (0x5daff8, 8),
+                        (0x5daff0, 16),
+                    ] {
+                        eprintln!(
+                            "  read 0x{at:x} width {width}: {:?}",
+                            memory.read_width(at, width)
+                        );
+                    }
                 }
                 guest_fault = match engine_error {
                     Some(translation_core::EngineError::GuestMemory {
