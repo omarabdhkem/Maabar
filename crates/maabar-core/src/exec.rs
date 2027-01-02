@@ -2259,6 +2259,37 @@ mod map_tests {
         assert_eq!(first.steps, second.steps, "and the same step count");
     }
 
+    /// The engine translates from the middle of a region, not only from its start: the
+    /// entry is resolved with `region_of` and the body is the region from that offset.
+    ///
+    /// This is the case that decides the shape of the discovery path. If it holds, a
+    /// discovered body can go into the map whole and an address inside it is still
+    /// enterable, so the split-at-every-branch-target rule has nothing left to do. If it
+    /// fails, that rule is load-bearing and the incremental path has to reproduce it.
+    #[test]
+    fn the_engine_enters_the_middle_of_a_region() {
+        let mut map = translation_core::CodeMap::new();
+        // `mov x0, #7`, `ret`: the second word is a body the map does not start at.
+        let words = [0xd280_00e0u32, 0xd65f_03c0];
+        map.insert(
+            0x1000,
+            words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        )
+        .expect("one region");
+        let runtime = translation_core::TranslationRuntime::new(map);
+        assert!(
+            runtime.entry(0x1004).is_ok(),
+            "the middle of the region is an entry of its own"
+        );
+        // And the boundary half, which is what makes a coverage check safe: a branch into
+        // the middle of a four-byte instruction is refused by the engine, not by the map
+        // being cut at instruction starts.
+        assert!(
+            runtime.entry(0x1002).is_err(),
+            "an entry that is not on an instruction boundary is refused"
+        );
+    }
+
     /// A discovered body that lands inside a segment replaces it with the words around it.
     /// This is the shape a discovery actually has - a body in the middle of a region the
     /// map already covers - and an off-by-one here puts a byte of the old body in front of
