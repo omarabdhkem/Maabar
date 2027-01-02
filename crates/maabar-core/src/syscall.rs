@@ -89,6 +89,8 @@ pub fn call(number: u64) -> Option<Call> {
         SYS_READ => "read",
         SYS_NEWFSTATAT => "newfstatat",
         SYS_FSTAT => "fstat",
+        SYS_STATFS => "statfs",
+        SYS_FSTATFS => "fstatfs",
         SYS_CLOCK_GETTIME => "clock_gettime",
         SYS_RT_SIGPROCMASK => "rt_sigprocmask",
         SYS_WRITE => "write",
@@ -1449,6 +1451,8 @@ pub fn answer(
         SYS_CLOSE => Ok(Answer::Return(close(arguments, process))),
         SYS_READ => Ok(Answer::Return(read(arguments, memory, process))),
         SYS_NEWFSTATAT => Ok(Answer::Return(newfstatat(arguments, memory, process))),
+        SYS_STATFS => Ok(Answer::Return(statfs(arguments, memory, process))),
+        SYS_FSTATFS => fstatfs(arguments, memory, process).map(Answer::Return),
         SYS_FSTAT => Ok(Answer::Return(fstat(arguments, memory, process))),
         SYS_CLOCK_GETTIME => Ok(Answer::Return(clock_gettime(arguments, memory))),
         SYS_RT_SIGPROCMASK => Ok(Answer::Return(rt_sigprocmask(arguments, memory, process))),
@@ -1562,8 +1566,6 @@ fn refusal_name(number: u64) -> Option<&'static str> {
         SYS_FCHOWNAT => "fchownat",
         SYS_FCHOWN => "fchown",
         SYS_RENAMEAT2 => "renameat2",
-        SYS_STATFS => "statfs",
-        SYS_FSTATFS => "fstatfs",
         SYS_PREAD64 => "pread64",
         SYS_PWRITE64 => "pwrite64",
         SYS_PREADV => "preadv",
@@ -4090,6 +4092,125 @@ fn guest_path(memory: &GuestMemory, address: u64) -> Option<String> {
 
 /// Write a `struct stat` into guest memory from the offsets in [`crate::layout`].
 #[allow(clippy::too_many_arguments)]
+/// `statfs(path, buf)`: what the guest's filesystem reports about itself.
+///
+/// The file model is a host directory, so the numbers are the host filesystem's,
+/// read with `statfs` on the resolved host path. Every field is copied by the
+/// offset `layout::STATFS` names rather than by a host structure's shape, and the
+/// counts are the host's real ones: a fabricated capacity is the class of lie
+/// this table exists to avoid, and `df` would print it as though it were true.
+fn statfs(arguments: &[u64; 6], memory: &mut GuestMemory, process: &Process) -> u64 {
+    /// The longest path this emulator will read, so a guest pointer that runs off
+    /// the end of a mapping stops here rather than walking memory.
+    const PATH_LIMIT: usize = 4096;
+    let (path, buffer) = (arguments[0], arguments[1]);
+    let mut bytes = Vec::new();
+    for offset in 0..PATH_LIMIT {
+        let Some(byte) = guest_bytes(memory, path + offset as u64, 1) else {
+            return negated(EFAULT);
+        };
+        if byte[0] == 0 {
+            break;
+        }
+        bytes.push(byte[0]);
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return negated(ENOENT);
+    };
+    let Some(root) = process.root() else {
+        return negated(ENOENT);
+    };
+    let Some(host) = resolve(root, process.working_directory(), &text) else {
+        return negated(ENOENT);
+    };
+    fill_statfs(memory, buffer, &host)
+}
+
+/// `fstatfs(fd, buf)`: the same numbers, for the filesystem the descriptor is on.
+///
+/// A file or a directory descriptor answers with the filesystem its own host path
+/// sits on. The three streams and `/dev/null` do not: they are the emulator's own
+/// streams rather than a filesystem it models, and answering with the root's
+/// numbers would tell the guest its stdout was the root directory. That is a
+/// refusal by name instead.
+fn fstatfs(
+    arguments: &[u64; 6],
+    memory: &mut GuestMemory,
+    process: &Process,
+) -> Result<u64, Unanswered> {
+    let (descriptor, buffer) = (arguments[0], arguments[1]);
+    let Some(stream) = process.descriptors.stream(descriptor) else {
+        return Ok(negated(EBADF));
+    };
+    let host = match stream {
+        Stream::File(index) => {
+            let Some(open) = process.file(index) else {
+                return Ok(negated(EBADF));
+            };
+            let guest = open.path.clone();
+            drop(open);
+            let Some(root) = process.root() else {
+                return Ok(negated(ENOENT));
+            };
+            match resolve(root, process.working_directory(), &guest) {
+                Some(path) => path,
+                None => return Ok(negated(ENOENT)),
+            }
+        }
+        Stream::Dir(index) => {
+            let Some(dir) = process.dir(index) else {
+                return Ok(negated(EBADF));
+            };
+            dir.host.clone()
+        }
+        Stream::Input
+        | Stream::Output
+        | Stream::Error
+        | Stream::Null
+        | Stream::Pipe { .. }
+        | Stream::Socket(_) => {
+            return Err(Unanswered {
+                number: SYS_FSTATFS,
+                detail: Some(
+                    "fstatfs refused for a stream: the guest's three streams, /dev/null, its pipes and its sockets are the emulator's own, and it models no filesystem for them"
+                        .to_owned(),
+                ),
+            });
+        }
+    };
+    Ok(fill_statfs(memory, buffer, &host))
+}
+
+/// Write `host`'s filesystem numbers into the guest's `statfs` at `buffer`.
+fn fill_statfs(memory: &mut GuestMemory, buffer: u64, host: &std::path::Path) -> u64 {
+    use crate::layout::{STATFS, STATFS_SIZE, field};
+    let Some(numbers) = crate::host::statfs_of(host) else {
+        return negated(ENOENT);
+    };
+    let mut image = [0u8; STATFS_SIZE];
+    for (name, value) in [
+        ("f_type", numbers.f_type),
+        ("f_bsize", numbers.f_bsize),
+        ("f_blocks", numbers.f_blocks),
+        ("f_bfree", numbers.f_bfree),
+        ("f_bavail", numbers.f_bavail),
+        ("f_files", numbers.f_files),
+        ("f_ffree", numbers.f_ffree),
+        ("f_fsid", numbers.f_fsid),
+        ("f_namelen", numbers.f_namelen),
+        ("f_frsize", numbers.f_frsize),
+        ("f_flags", numbers.f_flags),
+    ] {
+        let at = field(STATFS, name).expect("the field is named").offset;
+        image[at..at + 8].copy_from_slice(&value.to_ne_bytes());
+    }
+    // `f_spare` stays zero: the kernel leaves it zero and no consumer reads it.
+    if !write_guest(memory, buffer, &image) {
+        return negated(EFAULT);
+    }
+    0
+}
+
 fn fill_stat(
     memory: &mut GuestMemory,
     address: u64,

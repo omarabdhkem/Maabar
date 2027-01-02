@@ -421,6 +421,80 @@ pub const IOVEC: &[Field] = &[
     },
 ];
 
+/// `struct statfs`, 120 bytes on AArch64.
+///
+/// The kernel's `asm-generic/statfs.h` gives every word the type
+/// `__statfs_word`, which is `__kernel_long_t` when `__BITS_PER_LONG` is 64.
+/// On AArch64 it is, so every field here is eight bytes:
+/// <https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/statfs.h>.
+/// The same header's `statfs64` exists for 32-bit architectures and is not what
+/// this one is: on a 64-bit guest `statfs` and `statfs64` are the same structure
+/// and the same call.
+pub const STATFS_SIZE: usize = 120;
+/// `struct statfs` fields.
+pub const STATFS: &[Field] = &[
+    Field {
+        name: "f_type",
+        offset: 0,
+        size: 8,
+    },
+    Field {
+        name: "f_bsize",
+        offset: 8,
+        size: 8,
+    },
+    Field {
+        name: "f_blocks",
+        offset: 16,
+        size: 8,
+    },
+    Field {
+        name: "f_bfree",
+        offset: 24,
+        size: 8,
+    },
+    Field {
+        name: "f_bavail",
+        offset: 32,
+        size: 8,
+    },
+    Field {
+        name: "f_files",
+        offset: 40,
+        size: 8,
+    },
+    Field {
+        name: "f_ffree",
+        offset: 48,
+        size: 8,
+    },
+    Field {
+        name: "f_fsid",
+        offset: 56,
+        size: 8,
+    },
+    Field {
+        name: "f_namelen",
+        offset: 64,
+        size: 8,
+    },
+    Field {
+        name: "f_frsize",
+        offset: 72,
+        size: 8,
+    },
+    Field {
+        name: "f_flags",
+        offset: 80,
+        size: 8,
+    },
+    Field {
+        name: "f_spare",
+        offset: 88,
+        size: 32,
+    },
+];
+
 /// The field a name refers to.
 #[must_use]
 pub fn field<'a>(fields: &'a [Field], name: &str) -> Option<&'a Field> {
@@ -485,6 +559,60 @@ mod tests {
             cursor += field.size;
         }
         assert_eq!(cursor, size, "the fields cover the structure exactly");
+    }
+
+    #[test]
+    fn statfs_is_one_hundred_and_twenty_bytes_with_the_kernels_offsets() {
+        assert_eq!(STATFS_SIZE, 120);
+        tiles(STATFS, STATFS_SIZE);
+        // Every word eight bytes, which is what `__statfs_word` means on a
+        // 64-bit architecture: a structure built for a 32-bit guest would be
+        // sixty bytes shorter and every number after `f_bsize` would read as
+        // half of one field and half of the next.
+        for (name, offset, size) in [
+            ("f_type", 0, 8),
+            ("f_bsize", 8, 8),
+            ("f_blocks", 16, 8),
+            ("f_bfree", 24, 8),
+            ("f_bavail", 32, 8),
+            ("f_files", 40, 8),
+            ("f_ffree", 48, 8),
+            ("f_fsid", 56, 8),
+            ("f_namelen", 64, 8),
+            ("f_frsize", 72, 8),
+            ("f_flags", 80, 8),
+            ("f_spare", 88, 32),
+        ] {
+            let field = field(STATFS, name).unwrap_or_else(|| panic!("{name} is a field"));
+            assert_eq!((field.offset, field.size), (offset, size), "{name}");
+        }
+    }
+
+    /// The host's `struct statfs` and the guest's are one structure: on a 64-bit
+    /// Linux both are `asm-generic`'s with `long` words. The engine copies the
+    /// host's answer field by field, so this test is what keeps that copy honest
+    /// if either side is ever compiled for something else.
+    #[test]
+    fn the_hosts_statfs_is_the_guests_byte_for_byte() {
+        use std::mem::offset_of;
+        assert_eq!(std::mem::size_of::<crate::host::HostStatFs>(), STATFS_SIZE);
+        for (name, at) in [
+            ("f_type", offset_of!(crate::host::HostStatFs, f_type)),
+            ("f_bsize", offset_of!(crate::host::HostStatFs, f_bsize)),
+            ("f_blocks", offset_of!(crate::host::HostStatFs, f_blocks)),
+            ("f_bfree", offset_of!(crate::host::HostStatFs, f_bfree)),
+            ("f_bavail", offset_of!(crate::host::HostStatFs, f_bavail)),
+            ("f_files", offset_of!(crate::host::HostStatFs, f_files)),
+            ("f_ffree", offset_of!(crate::host::HostStatFs, f_ffree)),
+            ("f_fsid", offset_of!(crate::host::HostStatFs, f_fsid)),
+            ("f_namelen", offset_of!(crate::host::HostStatFs, f_namelen)),
+            ("f_frsize", offset_of!(crate::host::HostStatFs, f_frsize)),
+            ("f_flags", offset_of!(crate::host::HostStatFs, f_flags)),
+            ("f_spare", offset_of!(crate::host::HostStatFs, f_spare)),
+        ] {
+            let field = field(STATFS, name).expect("the field is named");
+            assert_eq!(field.offset, at, "{name}");
+        }
     }
 
     #[test]

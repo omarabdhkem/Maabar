@@ -143,3 +143,86 @@ pub fn take_error(stream: &std::net::TcpStream) -> io::Result<i32> {
     }
     Ok(value)
 }
+
+/// `struct statfs`, as the host's `statfs` fills it.
+///
+/// The field list is the guest's, in the guest's order, because on a 64-bit
+/// Linux the two structures are the same ABI: `asm-generic/statfs.h` types every
+/// word `long` when `__BITS_PER_LONG` is 64. `layout::STATFS` carries the same
+/// offsets and a test asserts the two agree, so a host that disagreed would fail
+/// a test rather than hand the guest a plausible wrong number.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostStatFs {
+    /// Filesystem type magic, the number `df` turns into a name.
+    pub f_type: u64,
+    /// Preferred block size.
+    pub f_bsize: u64,
+    /// Blocks in the filesystem.
+    pub f_blocks: u64,
+    /// Blocks free.
+    pub f_bfree: u64,
+    /// Blocks free to an unprivileged user.
+    pub f_bavail: u64,
+    /// Inodes.
+    pub f_files: u64,
+    /// Inodes free.
+    pub f_ffree: u64,
+    /// The filesystem identifier.
+    pub f_fsid: u64,
+    /// Longest name the filesystem accepts.
+    pub f_namelen: u64,
+    /// Fragment size, the unit the block counts are in for `df`.
+    pub f_frsize: u64,
+    /// Mount flags.
+    pub f_flags: u64,
+    /// Padding, and never written by this engine.
+    pub f_spare: [u64; 4],
+}
+
+unsafe extern "C" {
+    fn statfs(path: *const std::os::raw::c_char, out: *mut HostStatFs) -> c_int;
+}
+
+/// `statfs` of a host path: the numbers the guest's `statfs` answers with.
+///
+/// This is the second call to argue with this module's paragraph. `std` reports
+/// nothing about a filesystem's capacity or free space - `MetadataExt` has the
+/// file's own block count and not the filesystem it sits on - so the choice here
+/// is between the host's real numbers and inventing a capacity that `df` would
+/// print as though it were true. The file model is a host directory, so the host
+/// filesystem is what the guest's filesystem is.
+pub fn statfs_of(path: &std::path::Path) -> Option<HostStatFs> {
+    use std::os::unix::ffi::OsStrExt;
+    let text = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut out = HostStatFs::default();
+    // SAFETY: `text` is NUL-terminated and outlives the call, and the call writes
+    // one `HostStatFs` into `out` and nothing else.
+    let answered = unsafe { statfs(text.as_ptr(), std::ptr::addr_of_mut!(out)) };
+    (answered == 0).then_some(out)
+}
+
+#[cfg(test)]
+mod statfs_tests {
+    use super::*;
+
+    /// The host call answers with numbers that are a filesystem's, not a
+    /// defaulted structure: a block size, a block count and a type magic all
+    /// nonzero. A failed call returns `None` rather than a zeroed structure,
+    /// which is the failure this checks for first.
+    #[test]
+    fn statfs_of_the_host_root_reports_a_real_filesystem() {
+        let numbers = statfs_of(std::path::Path::new("/")).expect("the host root has a filesystem");
+        assert!(numbers.f_bsize > 0, "a block size of {}", numbers.f_bsize);
+        assert!(numbers.f_blocks > 0, "{} blocks", numbers.f_blocks);
+        assert!(numbers.f_bfree <= numbers.f_blocks);
+        assert_ne!(numbers.f_type, 0, "no filesystem type magic");
+        assert!(numbers.f_namelen > 0, "{} name length", numbers.f_namelen);
+    }
+
+    /// A path that is not there is not answered with a zeroed structure.
+    #[test]
+    fn statfs_of_a_missing_path_is_none() {
+        assert!(statfs_of(std::path::Path::new("/no-such-directory-here")).is_none());
+    }
+}
