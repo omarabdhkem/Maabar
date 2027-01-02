@@ -1367,15 +1367,18 @@ f353778   40.728 s, 41.670 s, 42.06 s   20 discoveries
 fe9af83   28.833 s, 28.546 s, 28.55 s   36 discoveries
 ```
 
-Two numbers are **not explained** and are written down as open, not as done:
+Two numbers were written here as open. One is now closed as noise and the other stands:
 
-- the engine is entered 117 times before and 81 after, which is what fewer and larger bodies
-  should look like;
-- steps are 39463 before and 39414 after, and nothing in the change accounts for 49 guest
-  steps. The 26 syscall calls and the 293 bytes of output are identical, so the program's
-  calls did not change; the step count did.
+- the engine is entered 117 times before and 81 after, the same number in every run of each
+  binary, which is what fewer and larger bodies should look like;
+- steps were written down as 39463 before and 39414 after and called unexplained. They are
+  not evidence of anything: the *same* binary on the same command gives 39463 and 39420, so
+  the step count is not deterministic run to run on this image and moves by about 43. The
+  before/after difference of 49 sits inside that band.
 
-The next measurement is whether those 49 steps are the accounting or the program.
+What is deterministic and does hold: the 26 syscall calls, in the same order with the same
+arguments, and the 293 bytes of guest output. That is the statement about behaviour, and it
+is stronger than a step count that moves on its own.
 
 ![busybox stat / before and after, with the gate](evidence/2027-01-02-stat-discovery-fe9af83.png)
 
