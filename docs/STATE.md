@@ -1609,3 +1609,34 @@ readable at end of run. The faulting body is `memcpy` entered with
 either a legal read the engine refused or a branch to a data address from a
 pointer that should not hold one. `--interpret` cannot run the path yet: it
 stops at an unsupported vector instruction, `0x6f079604`, at offset 188.
+
+## 2 January 2027, 19:30: the guest address space, and the class it belongs to
+
+Three defects tonight, across both engines, have been one thing: the bookkeeping
+of the guest's address space, not the instructions that used it.
+
+- Barzek's `resolve` required a whole access inside one region. A four-byte load
+  at 0x5daffe had its bytes contiguous but split across the boundary between the
+  image's last page and the heap's first, so it faulted with both halves mapped.
+  The guest's `stat -f` died there. Reads and writes now fall back to one byte at
+  a time when the span is not inside a single region.
+- Maabar's `brk` grew the heap from the page after the old break, so the page the
+  break stood in was never mapped - and the image's heap starts at 0x5dab28,
+  which is not page-aligned, so the first growth promised the guest a page it had
+  not mapped.
+- The same evening, barzek-blood found a page handed to two owners by its brk and
+  its mmap keeping separate accounts, and an mmap window that could walk onto its
+  own stack.
+
+The pattern is worth stating because it decides where to look next time: an
+address-space defect does not present as an address-space defect. It presents as
+an instruction bug - a wrong length, a garbled line, a fault inside memcpy - and
+the instruction is usually correct. The questions that find it are the ones about
+the mapping: is this access inside one region, did the growth map the page it
+promised, and does the reader consult the same account the writer updated.
+
+Two instruments came out of tonight and both are general: `MAABAR_FAULT_MAP=1`
+reads at the fault address through the engine's own memory at the width the last
+memory helper was asked for, and Barzek records that address and width next to
+`fault_pc`. The second is what told a refused read from a stale pc, and the first
+is what turned "address not located" into a width-dependent answer.
