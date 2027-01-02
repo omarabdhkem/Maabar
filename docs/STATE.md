@@ -1505,3 +1505,24 @@ Two requirements on its report, both learned the hard way today:
 - it states **how many bodies were compared this way and how many still cannot be**, because
   the coverage number has to stay honest as the method changes. The 766 falling to a smaller
   number is the next question, not a success.
+
+## 2 January 2027, 11:56: the range filter, and what it did and did not clear
+
+`--diverge` compares **the last body entered**, and the tail of a real run is a loop, so the
+step ceiling always lands in the same body (`0x44a7c0` at every ceiling tried). That is why the
+comparison now takes a range: `arm_snapshots_in(start, end)` in the engine keeps the entry
+snapshot for entries inside it and `snapshots_taken()` reports how many matched - a filter that
+matches nothing and one whose body agreed are the same silence otherwise.
+
+With it, all eleven entries in the formatting window agree: `0x44a7c0`, `0x41b0cc`, `0x41a250`,
+`0x41c1ac`, `0x41b090`, `0x41b0a8`, `0x41b0b8`, `0x41db04`, `0x41c180`, `0x41c198`, `0x41c1a8`
+(`0x41b0c8` is not an entry; the body there starts at `0x41b0cc`).
+
+**What that clears and what it does not.** `first_divergence_against` compares one straight run
+from the entry, up to 512 instructions, and stops where control leaves the body. It does not
+follow a call. So the eleven bodies are cleared for their own instructions and not for the work
+they delegate, and the printf parsing that produces `%65024d` may well be in a callee.
+
+The next instrument is a filter on the entry list the run already keeps: for each of these
+entries, the bodies entered between it and its first call are its callees, and comparing those
+is the same range filter applied to addresses the run recorded rather than a new engine feature.
