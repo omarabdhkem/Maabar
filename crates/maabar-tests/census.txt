@@ -86,6 +86,7 @@ discover::tests::a_branch_names_its_target_as_a_body
 discover::tests::a_conditional_branch_names_both_paths
 discover::tests::a_register_branch_ends_the_walk
 discover::tests::a_register_call_comes_back_to_a_body
+discover::tests::a_resume_point_names_the_body_that_contains_it_and_not_the_closure
 discover::tests::a_start_inside_a_run_gets_its_own_body
 discover::tests::a_test_bit_branch_names_its_target
 discover::tests::only_pointers_into_the_text_are_seeds
