@@ -809,15 +809,14 @@ fn run_one_image(
     // Every store that lands in one address range, with the register file at the store. This is
     // the only instrument that sees inside a block translated whole, where the formatter builds
     // its line without the dispatcher ever entering a body for it.
-    if let Some(range) = std::env::var("MAABAR_STORE_WATCH").ok() {
-        if let Some((start, end)) = range.split_once(':') {
-            if let (Ok(start), Ok(end)) = (
-                u64::from_str_radix(start.trim_start_matches("0x"), 16),
-                u64::from_str_radix(end.trim_start_matches("0x"), 16),
-            ) {
-                translation_core::runtime::arm_store_watch(start, end, 4096);
-            }
-        }
+    if let Ok(range) = std::env::var("MAABAR_STORE_WATCH")
+        && let Some((start, end)) = range.split_once(':')
+        && let (Ok(start), Ok(end)) = (
+            u64::from_str_radix(start.trim_start_matches("0x"), 16),
+            u64::from_str_radix(end.trim_start_matches("0x"), 16),
+        )
+    {
+        translation_core::runtime::arm_store_watch(start, end, 4096);
     }
     // The every-body comparison: an entry state per body, which carries no memory, so it is
     // affordable for every entry where a `BodySnapshot` is not. Off unless asked for.
@@ -1762,6 +1761,55 @@ fn run_loop(
                 hit.registers[20],
                 hit.registers[21]
             );
+        }
+    }
+    // The va_list question: at the call into a formatter, what did the caller put where. The
+    // callee's sp is the base of the register save area on AArch64, so the eight words at sp are
+    // the slots a va_arg walk reads after it exhausts the general registers.
+    if let Some(address) = std::env::var("MAABAR_DUMP_ENTRY")
+        .ok()
+        .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+    {
+        let states = runtime.entry_states();
+        let matching: Vec<_> = states.iter().filter(|state| state.pc == address).collect();
+        eprintln!(
+            "dump-entry 0x{address:x}: {} entry state(s) of {} recorded",
+            matching.len(),
+            states.len()
+        );
+        for state in matching.iter() {
+            eprintln!(
+                "entry sp=0x{:x} flags=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x6=0x{:x} x7=0x{:x}",
+                state.sp,
+                state.flags,
+                state.registers[0],
+                state.registers[1],
+                state.registers[2],
+                state.registers[3],
+                state.registers[4],
+                state.registers[5],
+                state.registers[6],
+                state.registers[7]
+            );
+            if !state
+                .registers
+                .iter()
+                .any(|register| (0x597000..0x599000).contains(register))
+            {
+                continue;
+            }
+            for slot in 0..8u64 {
+                let at = state.sp.wrapping_add(slot * 8);
+                let value = space.memory().read_u64(at).ok();
+                eprintln!(
+                    "  save-area sp+0x{:x} = {}",
+                    slot * 8,
+                    match value {
+                        Some(value) => format!("0x{value:x}"),
+                        None => "not mapped".to_string(),
+                    }
+                );
+            }
         }
     }
     if std::env::var_os("MAABAR_DIVERGE_RANGE").is_some() {
