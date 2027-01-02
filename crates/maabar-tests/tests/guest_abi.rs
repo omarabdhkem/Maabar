@@ -242,6 +242,7 @@ fn the_two_syscall_tables_are_the_same_data() {
         guest_abi::syscall::SYS_RT_SIGRETURN,
         emulator::SYS_RT_SIGRETURN
     );
+    assert_eq!(guest_abi::syscall::SYS_FACCESSAT, emulator::SYS_FACCESSAT);
     assert_eq!(guest_abi::syscall::SYS_SENDFILE, emulator::SYS_SENDFILE);
     assert_eq!(guest_abi::syscall::SYS_SENDMSG, emulator::SYS_SENDMSG);
     assert_eq!(

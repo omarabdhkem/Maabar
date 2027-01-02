@@ -1327,3 +1327,22 @@ fixture header and the header is also included as code by `guest_abi`, where an 
 a dead-code warning. It is now read by name in that test and compared with the emulator's number,
 so the header's value is checked rather than merely listed - a header that named the call at a
 different number would fail, which the text scan alone could not catch.
+
+## The applet sweep: where each one stops
+
+Root holding a subdirectory and three files, pinned busybox, engine `44b68c7f0872` unless
+noted. `exit=0` means the applet ran to its own end.
+
+| applet | result |
+|---|---|
+| `ls -l`, `ls -lR`, `ls -la` | complete (`-la` needs the engine with SMULH, `34bd018`) |
+| `head`, `tail`, `sort`, `grep` | complete |
+| `cp`, `mkdir`, `cat` | complete (`cat` after `sendfile`) |
+| `rm` | complete after `faccessat` |
+| `du`, `find`, `wc`, `stat` | complete (`stat` needs the SMULH engine) |
+| `ln` | stops: syscall 37 `linkat`, refused by name |
+| `df` | exit 1 - completes with a non-zero status, not a refusal |
+| `readlink` | exit 1 - completes with a non-zero status |
+
+This table is the map of what is left: every row that completes is a program that ran to its
+own end, and every row that stops names the syscall or instruction to write next.
