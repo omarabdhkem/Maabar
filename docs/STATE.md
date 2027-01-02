@@ -1321,3 +1321,9 @@ Both were caught by a check and neither by a test that ran a program, which is t
 named table is a second copy of a fact, and every second copy needs a check that compares it to
 the first.** When adding an entry to one, the question is not "does the program work" but "which
 other list says this too".
+
+And a constant that only the text scan can see is a third copy: `SYS_SENDFILE` was added to the
+fixture header and the header is also included as code by `guest_abi`, where an unread constant is
+a dead-code warning. It is now read by name in that test and compared with the emulator's number,
+so the header's value is checked rather than merely listed - a header that named the call at a
+different number would fail, which the text scan alone could not catch.
