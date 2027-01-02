@@ -1745,11 +1745,12 @@ fn run_loop(
         for hit in hits.iter() {
             let bytes = hit.value.to_le_bytes();
             eprintln!(
-                "store 0x{:x} w={} value=0x{:x} {:?} block=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x19=0x{:x} x20=0x{:x} x21=0x{:x}",
+                "store 0x{:x} w={} value=0x{:x} {:?} insn=0x{:x} block=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x19=0x{:x} x20=0x{:x} x21=0x{:x}",
                 hit.address,
                 hit.width,
                 hit.value,
                 &bytes[..hit.width as usize],
+                hit.instruction,
                 hit.pc,
                 hit.registers[0],
                 hit.registers[1],
