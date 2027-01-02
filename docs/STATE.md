@@ -1384,3 +1384,37 @@ is stronger than a step count that moves on its own.
 
 The image is the run at `fe9af83`, which is the code in this tree; `4d29aa4` on top of it is
 this section and the image itself.
+
+## 2 January 2027, 07:35: `busybox stat /` prints a garbled Device/Inode line
+
+Reproduced at `201e5cd` with the pinned image:
+
+```
+$ maabar /tmp/busybox-arm64 --root /tmp/root1 --max-seconds 90 --guest-output \
+        --arg-string busybox --arg-string stat --arg-string /
+  File: /
+  Size: 4096      	Blocks: 8          IO Block: 4096   directory
+Device: fe00h/NULdd	Inode: %65024d	Inode: NUL8522      2
+Access: (0755/drwxr-xr-x)  Uid: ( 1000/ UNKNOWN)   Gid: ( 1000/ UNKNOWN)
+```
+
+The intended format is busybox 1.35 `coreutils/stat.c:723`:
+`"Device: %llxh/%llud\tInode: %-10llu Links: %-5lu"`.
+
+What the bytes say: the decimal device number (65024 = 0xFE00, the same device the `fe00h`
+on that line is) appears *inside the format text* where `%-10llu` was, a NUL byte stands
+where the `62` of `%llud` belongs, and the `Inode:` label appears twice. That is the format
+pointer and the argument slots out of step - printf reading part of its own format as data -
+not a number formatted wrongly. The shape to test is a variadic call whose width argument is
+preceded by a wide integer.
+
+Two limits on the oracles, both measured, and neither is a plan:
+
+- `--interpret` cannot run this image: it refuses `ret x15` (`0xd65f01e0`) at code offset 4.
+  The reference interpreter has to support the instructions this image uses before a case can
+  be asserted against it.
+- `--diverge` runs `stat /` to its own end and reports no divergence, and that is expected
+  rather than informative: `DivergenceReport` is built from the snapshot of the **last** body
+  the run entered (`exec.rs`, `divergence`), replayed for up to `DIVERGENCE_INSTRUCTIONS`.
+  A defect inside printf is long past by then, so this oracle cannot see it. Comparing every
+  body entered, not the last, is a change in its own right.
