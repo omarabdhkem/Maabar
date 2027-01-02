@@ -162,6 +162,19 @@ pub enum MaabarError {
         address: u64,
     },
 
+    /// A run passed the wall-clock bound a test set for it.
+    #[error(
+        "the run passed its wall-clock bound entering the block at {entry:#x} after {steps} \
+         steps: a run that never returns leaves no stop reason, so the block and the step \
+         are what say where it was"
+    )]
+    WallClock {
+        /// The block the run was entering when the bound passed.
+        entry: u64,
+        /// The steps it had taken.
+        steps: usize,
+    },
+
     /// A run asked twice for the same discovered body.
     #[error(
         "the guest stopped again at 0x{address:x}, which this run has already discovered a \

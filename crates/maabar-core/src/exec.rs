@@ -96,6 +96,27 @@ fn discovery_limit() -> usize {
     limit
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only wall-clock bound for a run.
+    ///
+    /// A run that never returns is invisible to a test that only checks pass and fail: the
+    /// suite hangs, someone kills it by hand, and the result is called slow. With a bound
+    /// set, the loop checks the clock between entries and stops with the block it was in
+    /// and the step it had reached, which is the only evidence a hang leaves.
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The wall-clock bound this run applies, if any.
+fn deadline() -> Option<std::time::Instant> {
+    #[cfg(test)]
+    let bound = DEADLINE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let bound = None;
+    bound
+}
+
 /// How a run left the translated code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
@@ -983,6 +1004,14 @@ fn run_loop(
         // guest needs: a body that writes and then returns would return to zero
         // and the chain would end as if the process had finished.
         engine_entries += 1;
+        if let Some(bound) = deadline()
+            && std::time::Instant::now() >= bound
+        {
+            return Err(MaabarError::WallClock {
+                entry: entry_point,
+                steps,
+            });
+        }
         let sp_before = context.sp;
         // The first entry is the process's own and is a chain root; every later one
         // continues a chain, whether it continues after a supervisor call or after a
@@ -2175,6 +2204,23 @@ mod map_tests {
             "and the same syscall count"
         );
         assert_eq!(first.steps, second.steps, "and the same step count");
+    }
+
+    #[test]
+    /// A run that never returns is the one failure a pass/fail test cannot see: it hangs
+    /// the suite. The bound turns it into a stop that names the block and the step.
+    #[test]
+    fn a_run_that_passes_its_wall_clock_bound_stops_with_the_block_it_was_in() {
+        let bytes = corpus("hello-nosym");
+        let image = Image::parse(&bytes).expect("the fixture parses");
+        DEADLINE.with(|bound| bound.set(Some(std::time::Instant::now())));
+        let run = run_image(&image, None, [0; 6]);
+        DEADLINE.with(|bound| bound.set(None));
+        let error = run.expect_err("a bound already passed stops the run");
+        assert!(
+            matches!(error, MaabarError::WallClock { .. }),
+            "the stop names the bound rather than finishing or hanging: {error:?}"
+        );
     }
 
     #[test]
