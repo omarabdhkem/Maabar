@@ -37,6 +37,10 @@ where it stops; the interpreter has no supervisor-call layer, so it stops at the
 image's first svc.
 --diverge replays the last body the run entered on both the translated path and
 the reference interpreter and reports the first instruction where they differ.
+It is the *last* body only, replayed for up to 512 instructions, so it says
+nothing about anything that ran earlier in the run: a defect inside a library
+body is long past by the time the run ends, and no setting of this flag will
+find it. Read a clean --diverge as 'the tail agreed', never as 'the run agreed'.
 --root gives the guest a directory: an openat of a path under it opens the host
 file, O_DIRECTORY opens a listing for getdents64, and a path that would leave the
 root - through .., or through a link - is refused by name. Without --root the
