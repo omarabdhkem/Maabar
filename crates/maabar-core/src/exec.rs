@@ -1483,6 +1483,20 @@ fn run_loop(
                 // supplies the width when it lands on the same address, which is
                 // the one thing the engine's fault record does not carry.
                 let replay = localise(image, entry_address, arguments, MAX_EXECUTION_STEPS);
+                if std::env::var_os("MAABAR_FAULT_MAP").is_some() {
+                    // The question a fault address asks is whether the memory the
+                    // engine reads holds it. Reading it back through the same
+                    // `GuestMemory` the translated blocks consult answers that
+                    // directly: a byte that reads here was mapped when the run
+                    // stopped, whatever the block's own lookup decided.
+                    let address = if context.fault_address_valid != 0 {
+                        context.fault_address
+                    } else {
+                        replay.map_or(0, |fault| fault.address)
+                    };
+                    let byte = unsafe { &*context.memory }.read_width(address, 1);
+                    eprintln!("fault address 0x{address:x} read back through the engine's memory: {byte:?}");
+                }
                 guest_fault = match engine_error {
                     Some(translation_core::EngineError::GuestMemory {
                         address: Some(address),
