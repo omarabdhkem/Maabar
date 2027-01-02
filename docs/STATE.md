@@ -1411,8 +1411,11 @@ preceded by a wide integer.
 Two limits on the oracles, both measured, and neither is a plan:
 
 - `--interpret` cannot run this image: it refuses `ret x15` (`0xd65f01e0`) at code offset 4.
-  The reference interpreter has to support the instructions this image uses before a case can
-  be asserted against it.
+  The gap is in the engine's decoder, not in this repository: at `38ab23c6`,
+  `translation-core/src/arm64.rs` matches `RET X30` only and returns `UnsupportedInstruction`
+  for `ret xN` with N != 30. So the first piece is an engine change (a `Return { register }`
+  form, a Barzek PR) and a pin bump here, before any case can be asserted against the
+  interpreter.
 - `--diverge` runs `stat /` to its own end and reports no divergence, and that is expected
   rather than informative: `DivergenceReport` is built from the snapshot of the **last** body
   the run entered (`exec.rs`, `divergence`), replayed for up to `DIVERGENCE_INSTRUCTIONS`.
