@@ -1481,3 +1481,27 @@ A bundle offered for it declared that same `6a9ed89` as its parent and then carr
 because it was built in a filtered working copy rather than in a second `main`. Applying it
 would have deleted the guest runtime to add one line. The rule was made by hand against the real
 tree instead, and the hash above is a hash of that file.
+
+## 2 January 2027, 10:44: the comparison's blind spot, and the method that closes it
+
+The every-body comparison run at `dc6f876` (with the ASR carry fix) reports **no divergence
+over 9,868 instructions in 4,096 entries, 766 of them stopped at their first store** - and
+`busybox stat /` still prints the garbled `Device:`/`Inode:` line, with the same 293 output
+bytes as before the fix. So the printf defect is not in what the comparison covers, and the
+766 store-skipped bodies are the only place it can be: a function that writes into a buffer
+stops the walk at its first store by construction.
+
+The method that closes it, decided rather than proposed: **one memory copy per body, both
+paths run on their own copy for the whole body, and the comparison covers registers, sp,
+flags and the bytes each side wrote.** That is one pair of copies per storing body instead of
+one pair per instruction - which is what makes `first_divergence_against`'s per-instruction
+approach unaffordable per entry and this one affordable - and it turns a register check into a
+memory check, which is the half a store hides from the current walk.
+
+Two requirements on its report, both learned the hard way today:
+
+- the first disagreeing body comes with **both sides' bytes**, not a count: a count says there
+  is a problem and the bytes say what it is;
+- it states **how many bodies were compared this way and how many still cannot be**, because
+  the coverage number has to stay honest as the method changes. The 766 falling to a smaller
+  number is the next question, not a success.
