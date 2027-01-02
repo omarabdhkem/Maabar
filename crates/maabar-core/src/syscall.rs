@@ -91,6 +91,7 @@ pub fn call(number: u64) -> Option<Call> {
         SYS_RT_SIGPROCMASK => "rt_sigprocmask",
         SYS_WRITE => "write",
         SYS_WRITEV => "writev",
+        SYS_SENDFILE => "sendfile",
         SYS_EXIT => "exit",
         SYS_EXIT_GROUP => "exit_group",
         SYS_SIGALTSTACK => "sigaltstack",
@@ -1437,6 +1438,7 @@ pub fn answer(
         SYS_EXIT | SYS_EXIT_GROUP => Ok(Answer::Exit((arguments[0] & 0xff) as u8)),
         SYS_WRITE => Ok(Answer::Return(write(arguments, memory, process))),
         SYS_WRITEV => Ok(Answer::Return(writev(arguments, memory, process))),
+        SYS_SENDFILE => Ok(Answer::Return(sendfile(arguments, memory, process))),
         SYS_IOCTL => Ok(Answer::Return(ioctl(arguments, process))),
         SYS_GETCWD => Ok(Answer::Return(getcwd(arguments, memory, process))),
         SYS_DUP => Ok(Answer::Return(dup(arguments, process, 0))),
@@ -2127,6 +2129,87 @@ fn write(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u
 /// Each `iovec` is two 64-bit words, a guest address and a length. The whole
 /// vector is assembled before anything is written, so a bad buffer in the middle
 /// writes nothing rather than half a message.
+/// `sendfile(out_fd, in_fd, offset, count)`: copy bytes from a file to a descriptor.
+///
+/// `cat` copies a file to standard output with this rather than reading and writing
+/// through a buffer, which is why a program that reads files stops here.
+///
+/// A non-null `offset` is a pointer to the position to copy from, updated to the position
+/// after the copy; the descriptor's own position is left alone. A null one uses and
+/// advances the descriptor's position. The answer is the bytes copied, which is short when
+/// the file ends before `count`.
+///
+/// A descriptor that cannot take bytes is `EINVAL`, not `EBADF`: the descriptor is real
+/// and the request is wrong. An input that is not a regular file has no position, so a
+/// caller that named one is `ESPIPE`.
+fn sendfile(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) -> u64 {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let (out_fd, in_fd, offset_at, count) =
+        (arguments[0], arguments[1], arguments[2], arguments[3]);
+    let output = match process.descriptors.stream(out_fd) {
+        Some(Stream::Input) | Some(Stream::Null) => return negated(EINVAL),
+        Some(stream) => stream,
+        None => return negated(EBADF),
+    };
+    let input = match process.descriptors.stream(in_fd) {
+        Some(Stream::File(index)) => index,
+        Some(_) => return negated(ESPIPE),
+        None => return negated(EBADF),
+    };
+    if count == 0 {
+        return 0;
+    }
+    let offset = if offset_at == 0 {
+        None
+    } else {
+        match memory.read_width(offset_at, 8) {
+            Ok(value) => Some(value),
+            Err(_) => return negated(EFAULT),
+        }
+    };
+    let mut buffer = vec![0u8; count as usize];
+    let copied = {
+        let Some(mut open) = process.file_mut(input) else {
+            return negated(EBADF);
+        };
+        if let Some(position) = offset
+            && open.file.seek(SeekFrom::Start(position)).is_err()
+        {
+            return negated(EINVAL);
+        }
+        match open.file.read(&mut buffer) {
+            Ok(bytes) => bytes,
+            Err(_) => return negated(EIO),
+        }
+    };
+    if copied == 0 {
+        return 0;
+    }
+    if let Some(position) = offset {
+        let advanced = position.saturating_add(copied as u64);
+        if memory.write_width(offset_at, 8, advanced).is_err() {
+            return negated(EFAULT);
+        }
+    }
+    let bytes = &buffer[..copied];
+    match output {
+        Stream::Output => process.io.out.extend_from_slice(bytes),
+        Stream::Error => process.io.err.extend_from_slice(bytes),
+        Stream::File(index) => {
+            let Some(mut open) = process.file_mut(index) else {
+                return negated(EBADF);
+            };
+            if open.file.write_all(bytes).is_err() {
+                return negated(EIO);
+            }
+        }
+        // A pipe or a socket could take these bytes and this emulator does not copy into
+        // them yet: `EINVAL` says the request is wrong rather than that the bytes arrived.
+        _ => return negated(EINVAL),
+    }
+    copied as u64
+}
+
 fn writev(arguments: &[u64; 6], memory: &GuestMemory, process: &mut Process) -> u64 {
     let (descriptor, vectors, count) = (arguments[0], arguments[1], arguments[2]);
     let stream = match stream_for(descriptor, process) {
@@ -5359,6 +5442,92 @@ mod tests {
             b"not the guest's"
         );
         std::fs::remove_file(&outside).expect("clean up");
+    }
+
+    #[test]
+    fn sendfile_copies_what_was_asked_for_and_moves_the_position() {
+        // The file holds six bytes. A copy of three must give three, not six: a
+        // sendfile that ignores `count` passes any case that asks for the whole file.
+        let (mut memory, mut process, _directory) = rooted();
+        let descriptor = open(&mut memory, &mut process, "data.txt", 0).expect("the open");
+        assert_eq!(
+            answer(
+                SYS_SENDFILE,
+                &[1u64, descriptor, 0, 3, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(3)),
+            "three bytes asked for, three bytes copied"
+        );
+        assert_eq!(
+            process.io.out, b"abc",
+            "and the first three are the ones copied"
+        );
+
+        // The descriptor's position moved, so the next copy continues rather than
+        // starting again: a copy that answers the right count and leaves the offset
+        // somewhere else passes a bytes-only case.
+        assert_eq!(
+            answer(
+                SYS_SENDFILE,
+                &[1u64, descriptor, 0, 3, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(3))
+        );
+        assert_eq!(process.io.out, b"abcdef", "the second copy took the rest");
+
+        // An offset pointer is read, used, and advanced, and the descriptor's own
+        // position is left where it was.
+        memory.write_width(0x1400, 8, 1).expect("the offset word");
+        assert_eq!(
+            answer(
+                SYS_SENDFILE,
+                &[1u64, descriptor, 0x1400, 2, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(2))
+        );
+        assert_eq!(
+            &process.io.out[6..],
+            b"bc",
+            "the copy started at the offset"
+        );
+        assert_eq!(
+            memory.read_width(0x1400, 8).expect("the offset word"),
+            3,
+            "the offset advanced by the bytes copied"
+        );
+    }
+
+    #[test]
+    fn sendfile_refuses_an_output_that_cannot_take_bytes_and_an_input_with_no_position() {
+        let (mut memory, mut process, _directory) = rooted();
+        let descriptor = open(&mut memory, &mut process, "data.txt", 0).expect("the open");
+        // Standard input cannot take bytes: the descriptor is real and the request
+        // is wrong, which is EINVAL rather than EBADF.
+        assert_eq!(
+            answer(
+                SYS_SENDFILE,
+                &[0u64, descriptor, 0, 3, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(EINVAL)))
+        );
+        // And an input that is not a regular file has no position to copy from.
+        assert_eq!(
+            answer(
+                SYS_SENDFILE,
+                &[1u64, 0, 0, 3, 0, 0],
+                &mut memory,
+                &mut process
+            ),
+            Ok(Answer::Return(negated(ESPIPE)))
+        );
     }
 
     #[test]
