@@ -25,12 +25,12 @@ pub mod syscall;
 
 pub use elf::{ElfError, FunctionBody, Image, Segment, Symbol, ThreadLocalStorage};
 pub use error::MaabarError;
-pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
 pub use exec::{
     Access, Fault, GuestFault, InterpretRun, Run, interpret_image, run_image, run_image_observed,
     run_image_traced, run_image_watching, run_image_watching_with_argv, run_image_with_root,
     run_image_with_root_and_permissions, run_image_with_slots, run_image_with_step_ceiling,
 };
+pub use exec::{BREAKPOINT_FAULT, EXCEPTION_FAULT, HALT_FAULT};
 pub use layout::{
     Field, IOVEC, IOVEC_SIZE, STAT, STAT_SIZE, TIMESPEC, TIMESPEC_SIZE, UTSNAME, UTSNAME_SIZE,
 };

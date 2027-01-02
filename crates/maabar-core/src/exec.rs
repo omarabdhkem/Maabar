@@ -1495,7 +1495,9 @@ fn run_loop(
                         replay.map_or(0, |fault| fault.address)
                     };
                     let byte = unsafe { &*context.memory }.read_width(address, 1);
-                    eprintln!("fault address 0x{address:x} read back through the engine's memory: {byte:?}");
+                    eprintln!(
+                        "fault address 0x{address:x} read back through the engine's memory: {byte:?}"
+                    );
                 }
                 guest_fault = match engine_error {
                     Some(translation_core::EngineError::GuestMemory {
@@ -1503,7 +1505,9 @@ fn run_loop(
                         pc: Some(pc),
                     }) => Some(GuestFault {
                         address,
-                        width: replay.filter(|fault| fault.address == address).map_or(0, |fault| fault.width),
+                        width: replay
+                            .filter(|fault| fault.address == address)
+                            .map_or(0, |fault| fault.width),
                         pc: Some(pc),
                         access: access_at(loaded_bodies, pc),
                     }),
@@ -2811,9 +2815,10 @@ fn attribute(
 /// address the bodies do not hold, or a word the decoder refuses, is `Unknown`
 /// rather than a guess.
 fn access_at(loaded_bodies: &[FunctionBody], pc: u64) -> Access {
-    let Some(body) = loaded_bodies.iter().find(|body| {
-        pc >= body.address && pc + 4 <= body.address + body.bytes.len() as u64
-    }) else {
+    let Some(body) = loaded_bodies
+        .iter()
+        .find(|body| pc >= body.address && pc + 4 <= body.address + body.bytes.len() as u64)
+    else {
         return Access::Unknown;
     };
     let at = (pc - body.address) as usize;
@@ -2836,9 +2841,9 @@ fn access_at(loaded_bodies: &[FunctionBody], pc: u64) -> Access {
             load: true,
             ..
         })
-        | Ok(translation_core::arm64::Arm64Instruction::VectorLoadStorePair { load: true, .. }) => {
-            Access::Load
-        }
+        | Ok(translation_core::arm64::Arm64Instruction::VectorLoadStorePair {
+            load: true, ..
+        }) => Access::Load,
         _ => Access::Unknown,
     }
 }

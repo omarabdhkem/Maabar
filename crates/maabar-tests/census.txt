@@ -176,6 +176,7 @@ syscall::tests::an_mmap_protected_none_is_reserved_rather_than_mapped
 syscall::tests::an_open_mode_this_emulator_does_not_implement_is_refused_by_name
 syscall::tests::an_unaligned_or_empty_unmap_is_refused
 syscall::tests::an_unmapped_range_is_not_a_protection_change_either
+syscall::tests::brk_maps_the_page_the_old_break_stands_in
 syscall::tests::brk_moves_the_break_and_maps_what_it_promises
 syscall::tests::dup_ignores_the_second_argument_the_guest_left_in_x1
 syscall::tests::dup_takes_the_lowest_free_descriptor_and_shares_the_stream
