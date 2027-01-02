@@ -1028,7 +1028,10 @@ fn discover_body(
         runtime.enable_trace(capacity);
     }
     runtime.watch_register(watched_register);
-    if diverge {
+    if diverge && std::env::var_os("MAABAR_DIVERGE_RANGE").is_none() {
+        // A range armed by the caller stays armed: arming again here clears the snapshot the
+        // range is meant to keep, which is why a narrowed run reported 57 snapshots taken and
+        // then compared nothing.
         runtime.arm_snapshots();
     }
     Ok(())
@@ -1705,6 +1708,22 @@ fn run_loop(
             }
             eprintln!(
                 "stack-hit: {stack_hits} of 400 entry states carry the pointer on their stack"
+            );
+        }
+        // Entries whose FIRST argument is the pointer: a call that takes the string as x0.
+        for state in states.iter().filter(|state| state.registers[0] == value) {
+            eprintln!(
+                "x0-hit entry 0x{:x} sp=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x19=0x{:x} x20=0x{:x} x21=0x{:x} x30=0x{:x}",
+                state.pc,
+                state.sp,
+                state.registers[0],
+                state.registers[1],
+                state.registers[2],
+                state.registers[3],
+                state.registers[19],
+                state.registers[20],
+                state.registers[21],
+                state.registers[30]
             );
         }
         eprintln!(
