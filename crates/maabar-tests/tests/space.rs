@@ -219,14 +219,18 @@ fn a_store_below_the_stack_names_its_address() {
     let guard = space.layout().guard_base;
     let run = run_image(&image, None, [guard, 0, 0, 0, 0, 0]).expect("run");
     assert_eq!(run.fault, Fault::GuestFault);
+    let fault = run.guest_fault.expect("the fault is located");
     assert_eq!(
-        run.guest_fault,
-        Some(maabar_core::GuestFault {
-            address: guard,
-            width: 8
-        }),
+        (fault.address, fault.width),
+        (guard, 8),
         "the fault is located at the address the guest stored to"
     );
+    assert_eq!(
+        fault.access,
+        maabar_core::Access::Store,
+        "the instruction is a store, and the report says so"
+    );
+    assert!(fault.pc.is_some(), "the engine names the instruction");
 }
 
 #[test]
@@ -752,13 +756,10 @@ fn the_stack_guard_page_still_faults() {
     );
     let run = run_image(&image, None, [guard, 0, 0, 0, 0, 0]).expect("run");
     assert_eq!(run.fault, Fault::GuestFault);
-    assert_eq!(
-        run.guest_fault,
-        Some(maabar_core::GuestFault {
-            address: guard,
-            width: 8
-        })
-    );
+    let fault = run.guest_fault.expect("the fault is located");
+    assert_eq!((fault.address, fault.width), (guard, 8));
+    assert_eq!(fault.access, maabar_core::Access::Store);
+    assert!(fault.pc.is_some());
 }
 
 #[test]

@@ -4474,8 +4474,18 @@ fn brk(arguments: &[u64; 6], memory: &mut GuestMemory, process: &mut Process) ->
         return process.heap_end;
     }
     if requested > process.heap_end {
-        let from = process.heap_end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        // The page the old break stands in is part of the heap: a guest may write
+        // anywhere between the old break and the new one, and the break is not
+        // page-aligned - the image's own heap starts at 0x5dab28. Starting the
+        // mapping at the next page boundary left that page unmapped, and a guest
+        // that wrote into it faulted on an address the emulator had promised it.
+        let mut from = process.heap_end / PAGE_SIZE * PAGE_SIZE;
         let to = requested.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        // A page already mapped is left alone rather than mapped twice: a second
+        // growth from inside the same page starts below what the first one mapped.
+        while from < to && mapped_page(memory, from) {
+            from += PAGE_SIZE;
+        }
         if to > from {
             let pages = vec![0u8; (to - from) as usize];
             if memory.map_region(from, pages).is_err() {
@@ -7491,6 +7501,33 @@ mod tests {
             answer(214, &[0x1000, 0, 0, 0, 0, 0], &mut memory, &mut process),
             Ok(Answer::Return(0x2001)),
             "a break below the heap changes nothing"
+        );
+    }
+
+    /// A heap whose first page is not page-aligned.
+    ///
+    /// The image's own `.bss` ends at 0x5d9608 and its heap starts at 0x5dab28,
+    /// so the break stands in the middle of a page. A growth to 0x5000 has to map
+    /// the page the old break stood in, because the guest may write anywhere from
+    /// the old break up to the new one - and `0x2b28..0x3000` is exactly the range
+    /// that a growth computed from the next page boundary leaves behind.
+    #[test]
+    fn brk_maps_the_page_the_old_break_stands_in() {
+        let (mut memory, mut process) = setup(b"x");
+        process.heap_start = 0x2b28;
+        process.heap_end = 0x2b28;
+        assert_eq!(
+            answer(214, &[0x5000, 0, 0, 0, 0, 0], &mut memory, &mut process),
+            Ok(Answer::Return(0x5000)),
+            "the break moves"
+        );
+        assert!(
+            write_guest(&mut memory, 0x2b28, b"heap"),
+            "the page the old break stood in is mapped, not just the pages after it"
+        );
+        assert!(
+            write_guest(&mut memory, 0x4ffc, b"top"),
+            "and so is the page the new break stands in"
         );
     }
 

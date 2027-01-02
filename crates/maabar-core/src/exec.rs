@@ -175,22 +175,52 @@ pub struct SyscallRecord {
     pub after: [u64; 31],
 }
 
+/// What a faulting access was doing.
+///
+/// The engine records the address and the instruction for a memory access that
+/// failed inside a translated block. The kind is read from the instruction
+/// itself rather than guessed from the address: the same address can be a legal
+/// read and an illegal write, and a report that says "0x5daffe" without saying
+/// which is what made one fault take a window to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Access {
+    /// The instruction is not known, or the fault was not a memory access.
+    #[default]
+    Unknown,
+    /// A read.
+    Load,
+    /// A write.
+    Store,
+}
+
 /// A guest memory fault the emulator could put an address on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestFault {
     /// Guest address of the access that faulted.
     pub address: u64,
-    /// Width of the access in bytes.
+    /// Width of the access in bytes, when the emulator could name it.
     pub width: usize,
+    /// The guest instruction that made the access, when the engine named it.
+    pub pc: Option<u64>,
+    /// What kind of access it was.
+    pub access: Access,
 }
 
 impl fmt::Display for GuestFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "guest fault at 0x{:x}, {} byte(s)",
-            self.address, self.width
-        )
+        write!(formatter, "guest fault at 0x{:x}", self.address)?;
+        if self.width > 0 {
+            write!(formatter, ", {} byte(s)", self.width)?;
+        }
+        if let Some(pc) = self.pc {
+            write!(formatter, ", in the instruction at 0x{pc:x}")?;
+            match self.access {
+                Access::Load => write!(formatter, " (a load)")?,
+                Access::Store => write!(formatter, " (a store)")?,
+                Access::Unknown => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1126,11 +1156,15 @@ fn run_loop(
                 context.sp, context.registers[0], context.registers[30]
             );
         }
-        if engine_entries == 1 {
-            let _ = runtime.call(entry_point, &mut context);
+        // The engine's own error is kept: a memory access that failed inside a
+        // translated block names both the address and the instruction, and the
+        // interpreter replay below is only the fallback for a fault the engine
+        // could not put an address on.
+        let engine_error = if engine_entries == 1 {
+            runtime.call(entry_point, &mut context).err()
         } else {
-            let _ = runtime.resume(entry_point, &mut context);
-        }
+            runtime.resume(entry_point, &mut context).err()
+        };
         sp_by_entry.push((sp_before, context.sp));
         // Each entry is handed the whole allowance, so what this one used is the
         // difference between the allowance and what came back.
@@ -1445,7 +1479,40 @@ fn run_loop(
                 if context.fault_address_valid != 0 {
                     chain_exit = Some(context.fault_address);
                 }
-                guest_fault = localise(image, entry_address, arguments, MAX_EXECUTION_STEPS);
+                // The engine names the address and the instruction; the replay
+                // supplies the width when it lands on the same address, which is
+                // the one thing the engine's fault record does not carry.
+                let replay = localise(image, entry_address, arguments, MAX_EXECUTION_STEPS);
+                if std::env::var_os("MAABAR_FAULT_MAP").is_some() {
+                    // The question a fault address asks is whether the memory the
+                    // engine reads holds it. Reading it back through the same
+                    // `GuestMemory` the translated blocks consult answers that
+                    // directly: a byte that reads here was mapped when the run
+                    // stopped, whatever the block's own lookup decided.
+                    let address = if context.fault_address_valid != 0 {
+                        context.fault_address
+                    } else {
+                        replay.map_or(0, |fault| fault.address)
+                    };
+                    let byte = unsafe { &*context.memory }.read_width(address, 1);
+                    eprintln!(
+                        "fault address 0x{address:x} read back through the engine's memory: {byte:?}"
+                    );
+                }
+                guest_fault = match engine_error {
+                    Some(translation_core::EngineError::GuestMemory {
+                        address: Some(address),
+                        pc: Some(pc),
+                    }) => Some(GuestFault {
+                        address,
+                        width: replay
+                            .filter(|fault| fault.address == address)
+                            .map_or(0, |fault| fault.width),
+                        pc: Some(pc),
+                        access: access_at(loaded_bodies, pc),
+                    }),
+                    _ => replay,
+                };
                 break fault;
             }
             Fault::Breakpoint | Fault::Halt => {
@@ -2741,6 +2808,46 @@ fn attribute(
 /// takes the address from the interpreter's own error. `None` means the
 /// interpreter did not reproduce a memory fault, and the emulator reports the
 /// fault without an address rather than inventing one.
+/// What kind of access the instruction at `pc` makes.
+///
+/// The instruction is read from the loaded body that holds it and decoded, so the
+/// answer comes from the guest's own code rather than from the fault's shape. An
+/// address the bodies do not hold, or a word the decoder refuses, is `Unknown`
+/// rather than a guess.
+fn access_at(loaded_bodies: &[FunctionBody], pc: u64) -> Access {
+    let Some(body) = loaded_bodies
+        .iter()
+        .find(|body| pc >= body.address && pc + 4 <= body.address + body.bytes.len() as u64)
+    else {
+        return Access::Unknown;
+    };
+    let at = (pc - body.address) as usize;
+    let Ok(word) = body.bytes[at..at + 4].try_into() else {
+        return Access::Unknown;
+    };
+    let word = u32::from_le_bytes(word);
+    match translation_core::arm64::decode(word, 0) {
+        Ok(_) if translation_core::instruction_writes_memory(word) => Access::Store,
+        Ok(translation_core::arm64::Arm64Instruction::Load { .. })
+        | Ok(translation_core::arm64::Arm64Instruction::LoadSized { .. })
+        | Ok(translation_core::arm64::Arm64Instruction::LoadStoreRegisterOffset {
+            load: true,
+            ..
+        })
+        | Ok(translation_core::arm64::Arm64Instruction::LoadStoreIndexed { load: true, .. })
+        | Ok(translation_core::arm64::Arm64Instruction::LoadStorePair { load: true, .. })
+        | Ok(translation_core::arm64::Arm64Instruction::VectorLoadStore { load: true, .. })
+        | Ok(translation_core::arm64::Arm64Instruction::VectorLoadStoreRegisterOffset {
+            load: true,
+            ..
+        })
+        | Ok(translation_core::arm64::Arm64Instruction::VectorLoadStorePair {
+            load: true, ..
+        }) => Access::Load,
+        _ => Access::Unknown,
+    }
+}
+
 fn localise(
     image: &Image,
     entry_address: u64,
@@ -2760,9 +2867,12 @@ fn localise(
     let plan: Arc<ReferenceInterpreter> = Arc::clone(interpreted.execution_plan()?);
     let mut space = AddressSpace::from_image(image).ok()?;
     match plan.execute_with_state(arguments, space.memory_mut(), step_budget) {
-        Err(TranslationError::MemoryOutOfBounds { address, width }) => {
-            Some(GuestFault { address, width })
-        }
+        Err(TranslationError::MemoryOutOfBounds { address, width }) => Some(GuestFault {
+            address,
+            width,
+            pc: None,
+            access: Access::Unknown,
+        }),
         _ => None,
     }
 }
